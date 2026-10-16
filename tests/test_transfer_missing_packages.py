@@ -41,7 +41,7 @@ class MissingTransferPackageTests(unittest.TestCase):
             win.show()
             home = win.pages["home"]
             home.set_mode("transfer")
-            assert "install-dependencies" in home.transfer_panel.status.text()
+            assert "pip install -r requirements.txt" in home.transfer_panel.status.text()
             assert win.transfer is None and win.servers is None
             assert not win._transfer_available()
             win._handle_download_complete_action("send", str(root))  # must not raise

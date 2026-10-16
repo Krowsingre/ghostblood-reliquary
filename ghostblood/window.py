@@ -2501,9 +2501,11 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         self.servers = None
         if TransferController is None:
             # Missing package: everything else keeps working and Transfer explains itself.
+            import sys as _sys
+
             home_page.transfer_panel.set_status(
-                "Transfer needs extra packages that are not installed yet. "
-                "Run install-dependencies.bat, then start Ghostblood again."
+                f"Transfer needs a package this Python does not have ({TRANSFER_IMPORT_ERROR}). "
+                f"Run: \"{_sys.executable}\" -m pip install -r requirements.txt"
             )
             home_page.transfer_panel.set_unavailable(TRANSFER_IMPORT_ERROR)
             return
