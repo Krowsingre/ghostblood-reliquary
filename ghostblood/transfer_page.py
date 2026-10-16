@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMenu,
+    QPushButton,
     QWidget,
 )
 
@@ -390,6 +391,14 @@ class TransferPanel(QWidget):
     def set_folder(self, folder: Path) -> None:
         self.folder_label.setText(f"Saved to {folder}")
         self.folder_label.setToolTip(str(folder))
+
+    def set_unavailable(self, reason: str) -> None:
+        """Transfer cannot run (a package is missing): turn its controls off."""
+        self.setAcceptDrops(False)
+        for widget in self.findChildren(QWidget):
+            if isinstance(widget, (QPushButton, QComboBox)):
+                widget.setEnabled(False)
+        self.status.setToolTip(reason)
 
     def set_status(self, text: str) -> None:
         self.status.setText(text)

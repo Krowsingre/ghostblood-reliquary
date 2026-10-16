@@ -389,7 +389,7 @@ class DownloadWorkflowMixin:
             self._open_in_ghostblood(path)
         elif chosen == "external" and path.is_file():
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
-        elif chosen == "send":
+        elif chosen == "send" and self._transfer_available():
             paths = [Path(p) for p in getattr(self, "_completion_paths", [])] or [path]
             self._choose_send_target(paths)
         elif chosen == "folder":

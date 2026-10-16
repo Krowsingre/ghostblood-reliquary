@@ -56,10 +56,15 @@ from .future_features import FUTURE_FEATURES
 from .sigil_rail import SigilRail
 from .themes import build_palette, build_stylesheet, ghostblood_tokens
 from .download_controller import DownloadWorkflowMixin
-from .transfer_controller import TransferController
-from .server_controller import ServerController
+try:
+    from .transfer_controller import TransferController
+    from .server_controller import ServerController
+    
+    TRANSFER_IMPORT_ERROR = ""
+except ImportError as _transfer_import_error:  # a package added for Transfer is not installed yet
+    TransferController = ServerController = server_dialogs = None  # type: ignore[assignment,misc]
+    TRANSFER_IMPORT_ERROR = str(_transfer_import_error)
 from .send_after_download import SendAfterDownloadMixin
-from . import server_dialogs
 from .tool_status import ToolStatusWorker
 
 
@@ -2492,6 +2497,16 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         QShortcut(QKeySequence("Ctrl+Shift+R"), self, activated=rail.toggle)
 
     def _connect_transfer(self, home_page) -> None:
+        self.transfer = None
+        self.servers = None
+        if TransferController is None:
+            # Missing package: everything else keeps working and Transfer explains itself.
+            home_page.transfer_panel.set_status(
+                "Transfer needs extra packages that are not installed yet. "
+                "Run install-dependencies.bat, then start Ghostblood again."
+            )
+            home_page.transfer_panel.set_unavailable(TRANSFER_IMPORT_ERROR)
+            return
         controller = TransferController(
             self.settings,
             self.paths.app_data / "nearby",

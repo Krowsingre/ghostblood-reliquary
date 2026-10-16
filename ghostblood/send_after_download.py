@@ -110,6 +110,8 @@ class SendAfterDownloadMixin:
 
     def _transfer_available(self) -> bool:
         home = self.pages["home"]  # type: ignore[attr-defined]
+        if getattr(self, "transfer", None) is None or getattr(self, "servers", None) is None:
+            return False  # its packages are not installed
         return bool(home._mode_available("transfer"))
 
     # -- hooks used by the download flow -----------------------------------
