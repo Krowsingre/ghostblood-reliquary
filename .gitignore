@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.pyd
+*.so
+.venv/
+venv/
+build/
+dist/
+*.spec.bak
+*.log
+.coverage
+htmlcov/
+.pytest_cache/
+.mypy_cache/
+*.zip

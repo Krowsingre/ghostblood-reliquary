@@ -1,0 +1,53 @@
+{
+  "status": "Update 21 locked-reference runtime component set",
+  "implementation": "The flattened locked launch reference is never rendered by the application. Live launch geometry is mapped from its 1586 x 992 coordinate system.",
+  "derivation": "Static title/frame assets are mechanical transparency extractions from exact locked crops. Progress-bar assets are exact-derived from the supplied completed-bar crop with baked changing text removed. Dynamic inscriptions are rasterized text assets tuned against the supplied close-up so rendering does not depend on host-installed fonts.",
+  "assets": {
+    "central_ornament_transparent_extracted.png": {
+      "sha256": "ce1cef5083a69f999c1499b7e6962032466e2c7fbf614352f2802da8dc29122b",
+      "role": "runtime reusable launch component"
+    },
+    "corner_bottom_left_transparent_extracted.png": {
+      "sha256": "a6a18b19e8a217884dbaa0cd6490dce486d39e2131668b44d19176557dc62258",
+      "role": "runtime reusable launch component"
+    },
+    "corner_bottom_right_transparent_extracted.png": {
+      "sha256": "4d4346f9276d1e57d49f5823f19d4bd6df0ce455091ed04f9501caa05431243c",
+      "role": "runtime reusable launch component"
+    },
+    "corner_top_left_transparent_extracted.png": {
+      "sha256": "3b42f66130bc8d5e46dd755277c096925409ebded195d40d26c630485e4499e2",
+      "role": "runtime reusable launch component"
+    },
+    "corner_top_right_transparent_extracted.png": {
+      "sha256": "21ee192c1b3b9f48f4c43a5c77825cc75db87b59ce761024d6d6071febfbc242",
+      "role": "runtime reusable launch component"
+    },
+    "title_lockup_transparent_extracted.png": {
+      "sha256": "7b256d9a37777e7fc68442f029f448785e0695987a671f72db986209514b1559",
+      "role": "runtime reusable launch component"
+    },
+    "top_center_frame_detail_transparent_extracted.png": {
+      "sha256": "9df375f272d9909d1b9f9d591542372c207927019062cfbdb1e910810cda5790",
+      "role": "runtime reusable launch component"
+    },
+    "loaded_bar_clean_exactderived.png": {
+      "sha256": "e9e64d145e71ba3f759bce2b9edbf13bdd2a8f44aff92ab04315f38f7d464ba4",
+      "role": "exact-derived live progress-bar component"
+    },
+    "loaded_bar_clean_transparent_exactderived.png": {
+      "sha256": "9dbf4e56c3e783ce58a5c964d625571cbc2c2a2317123dd0c076aa1b7b01bda1",
+      "role": "exact-derived live progress-bar component"
+    },
+    "loaded_bar_frame_transparent_exactderived.png": {
+      "sha256": "b65146b029e1849396dc643c67082a99e5e60b550d6f5192e6ab8719eaf45cd2",
+      "role": "exact-derived live progress-bar component"
+    }
+  },
+  "text_assets": {
+    "directory": "text",
+    "count": 110,
+    "combined_sha256": "defdcf32e6552d09f880ac5b7b711f18f6dd6353845997e3bc148d3064112f2d",
+    "note": "Raster inscriptions only. No font file is included or redistributed."
+  }
+}

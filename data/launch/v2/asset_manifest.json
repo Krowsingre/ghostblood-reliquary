@@ -1,0 +1,477 @@
+{
+  "source": "ghostblood_reliquary_launcher.png",
+  "source_dimensions": [
+    1448,
+    1086
+  ],
+  "background_source": "15f92d71-f395-5f6c-ba7b-3e44f0aac0f6.png",
+  "background_dimensions": [
+    2048,
+    682
+  ],
+  "status": "LOCKED canonical Ghostblood Reliquary launcher reference, granular extraction pass v2",
+  "assets": {
+    "ghostblood_launch_locked_reference.png": {
+      "type": "exact full reference",
+      "coordinates": [
+        0,
+        0,
+        1448,
+        1086
+      ]
+    },
+    "ghostblood_launch_background_exact.png": {
+      "type": "exact supplied background asset",
+      "coordinates": [
+        0,
+        0,
+        2048,
+        682
+      ]
+    },
+    "os_bar_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        45,
+        31,
+        1405,
+        103
+      ]
+    },
+    "os_top_left_corner_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        43,
+        26,
+        132,
+        118
+      ]
+    },
+    "os_top_right_corner_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        1260,
+        26,
+        1407,
+        118
+      ]
+    },
+    "os_bottom_left_corner_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        43,
+        898,
+        132,
+        987
+      ]
+    },
+    "os_bottom_right_corner_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        1260,
+        898,
+        1407,
+        987
+      ]
+    },
+    "os_app_icon_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        49,
+        43,
+        103,
+        91
+      ]
+    },
+    "os_title_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        125,
+        43,
+        410,
+        90
+      ]
+    },
+    "os_title_separator_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        103,
+        40,
+        136,
+        96
+      ]
+    },
+    "os_minimize_button_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        1227,
+        43,
+        1276,
+        92
+      ]
+    },
+    "os_close_button_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        1286,
+        43,
+        1348,
+        93
+      ]
+    },
+    "main_title_lockup_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        321,
+        194,
+        1088,
+        593
+      ]
+    },
+    "main_title_word_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        333,
+        350,
+        1093,
+        433
+      ]
+    },
+    "subtitle_word_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        488,
+        432,
+        961,
+        495
+      ]
+    },
+    "ornamental_center_geometry_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        361,
+        140,
+        1086,
+        963
+      ]
+    },
+    "status_tagline_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        494,
+        490,
+        953,
+        538
+      ]
+    },
+    "progress_bar_full_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        347,
+        576,
+        1060,
+        678
+      ]
+    },
+    "progress_bar_left_ornament_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        347,
+        580,
+        417,
+        675
+      ]
+    },
+    "progress_bar_right_ornament_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        990,
+        580,
+        1060,
+        675
+      ]
+    },
+    "progress_bar_center_top_ornament_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        689,
+        564,
+        760,
+        604
+      ]
+    },
+    "progress_bar_center_bottom_ornament_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        686,
+        649,
+        763,
+        688
+      ]
+    },
+    "progress_bar_left_cap_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        386,
+        585,
+        446,
+        669
+      ]
+    },
+    "progress_bar_right_cap_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        954,
+        585,
+        1014,
+        669
+      ]
+    },
+    "progress_bar_fill_sample_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        401,
+        594,
+        944,
+        647
+      ]
+    },
+    "progress_bar_empty_channel_sample_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        944,
+        593,
+        1003,
+        647
+      ]
+    },
+    "progress_bar_frame_center_slice_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        520,
+        578,
+        883,
+        677
+      ]
+    },
+    "progress_bar_frame_left_slice_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        388,
+        578,
+        520,
+        677
+      ]
+    },
+    "progress_bar_frame_right_slice_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        883,
+        578,
+        1017,
+        677
+      ]
+    },
+    "launch_button_full_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        454,
+        678,
+        973,
+        769
+      ]
+    },
+    "launch_button_left_end_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        452,
+        676,
+        512,
+        769
+      ]
+    },
+    "launch_button_right_end_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        915,
+        676,
+        975,
+        769
+      ]
+    },
+    "launch_button_center_slice_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        540,
+        687,
+        884,
+        759
+      ]
+    },
+    "motto_line_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        541,
+        776,
+        915,
+        817
+      ]
+    },
+    "footer_full_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        580,
+        841,
+        869,
+        929
+      ]
+    },
+    "footer_version_text_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        651,
+        886,
+        797,
+        915
+      ]
+    },
+    "footer_center_ornament_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        679,
+        807,
+        768,
+        919
+      ]
+    },
+    "os_app_icon_transparent_extracted.png": {
+      "type": "algorithmic transparent extraction",
+      "source_crop": "os_app_icon_exact.png",
+      "note": "Derived from the exact crop only. Use the exact crop as the fidelity source."
+    },
+    "main_title_lockup_transparent_extracted.png": {
+      "type": "algorithmic transparent extraction",
+      "source_crop": "main_title_lockup_exact.png",
+      "note": "Derived from the exact crop only. Use the exact crop as the fidelity source."
+    },
+    "main_title_word_transparent_extracted.png": {
+      "type": "algorithmic transparent extraction",
+      "source_crop": "main_title_word_exact.png",
+      "note": "Derived from the exact crop only. Use the exact crop as the fidelity source."
+    },
+    "subtitle_word_transparent_extracted.png": {
+      "type": "algorithmic transparent extraction",
+      "source_crop": "subtitle_word_exact.png",
+      "note": "Derived from the exact crop only. Use the exact crop as the fidelity source."
+    },
+    "status_tagline_transparent_extracted.png": {
+      "type": "algorithmic transparent extraction",
+      "source_crop": "status_tagline_exact.png",
+      "note": "Derived from the exact crop only. Use the exact crop as the fidelity source."
+    },
+    "progress_bar_full_transparent_extracted.png": {
+      "type": "algorithmic transparent extraction",
+      "source_crop": "progress_bar_full_exact.png",
+      "note": "Derived from the exact crop only. Use the exact crop as the fidelity source."
+    },
+    "progress_bar_left_ornament_transparent_extracted.png": {
+      "type": "algorithmic transparent extraction",
+      "source_crop": "progress_bar_left_ornament_exact.png",
+      "note": "Derived from the exact crop only. Use the exact crop as the fidelity source."
+    },
+    "progress_bar_right_ornament_transparent_extracted.png": {
+      "type": "algorithmic transparent extraction",
+      "source_crop": "progress_bar_right_ornament_exact.png",
+      "note": "Derived from the exact crop only. Use the exact crop as the fidelity source."
+    },
+    "progress_bar_center_top_ornament_transparent_extracted.png": {
+      "type": "algorithmic transparent extraction",
+      "source_crop": "progress_bar_center_top_ornament_exact.png",
+      "note": "Derived from the exact crop only. Use the exact crop as the fidelity source."
+    },
+    "progress_bar_center_bottom_ornament_transparent_extracted.png": {
+      "type": "algorithmic transparent extraction",
+      "source_crop": "progress_bar_center_bottom_ornament_exact.png",
+      "note": "Derived from the exact crop only. Use the exact crop as the fidelity source."
+    },
+    "launch_button_full_transparent_extracted.png": {
+      "type": "algorithmic transparent extraction",
+      "source_crop": "launch_button_full_exact.png",
+      "note": "Derived from the exact crop only. Use the exact crop as the fidelity source."
+    },
+    "footer_full_transparent_extracted.png": {
+      "type": "algorithmic transparent extraction",
+      "source_crop": "footer_full_exact.png",
+      "note": "Derived from the exact crop only. Use the exact crop as the fidelity source."
+    },
+    "footer_center_ornament_transparent_extracted.png": {
+      "type": "algorithmic transparent extraction",
+      "source_crop": "footer_center_ornament_exact.png",
+      "note": "Derived from the exact crop only. Use the exact crop as the fidelity source."
+    },
+    "os_bar_locked_exactderived.png": {
+      "type": "exact-derived implementation asset",
+      "note": "Exact crop of the approved locked OS-bar treatment from the canonical launcher reference."
+    },
+    "progress_bar_fill_channel_exactderived.png": {
+      "type": "exact-derived implementation asset",
+      "note": "Exact-derived red interior channel crop with no nested progress-frame pixels."
+    },
+    "reliquary_left_flank_exactderived.png": {
+      "type": "exact-derived implementation asset",
+      "note": "Transparent exact-derived left line/diamond treatment flanking RELIQUARY."
+    },
+    "reliquary_right_flank_exactderived.png": {
+      "type": "exact-derived implementation asset",
+      "note": "Transparent exact-derived right line/diamond treatment flanking RELIQUARY."
+    },
+    "progress_bar_left_edge_exactderived.png": {
+      "type": "exact-derived implementation asset",
+      "note": "Derived from locked launch reference for Update 33 progress-bar construction."
+    },
+    "progress_bar_right_edge_exactderived.png": {
+      "type": "exact-derived implementation asset",
+      "note": "Derived from locked launch reference for Update 33 progress-bar construction."
+    },
+    "progress_bar_fill_texture_full_exactderived.png": {
+      "type": "exact-derived implementation asset",
+      "note": "Derived from locked launch reference for Update 33 progress-bar construction."
+    },
+    "progress_bar_empty_track_exactderived.png": {
+      "type": "exact-derived implementation asset",
+      "note": "Derived from locked launch reference for Update 33 progress-bar construction."
+    },
+    "progress_bar_frame_complete_exactderived.png": {
+      "type": "exact-derived implementation asset",
+      "note": "Complete locked progress frame with the previously clipped right ornament restored from the larger canonical reference."
+    },
+    "progress_bar_frame_target_exactderived.png": {
+      "type": "exact-derived hollow frame cleanup",
+      "source_crop": "progress_bar_frame_hollow_exactderived.png",
+      "note": "Update 37 fidelity asset. Preserves the complete frame/end ornaments while removing unrelated background pixels; live channel is clipped to the true transparent interior."
+    },
+    "subtitle_mask_v4.png": {
+      "type": "cleaned alpha-mask implementation asset",
+      "source_crop": "subtitle_mask_v3.png",
+      "note": "Update 45 cleanup. Removes the extracted central-staff contamination above, through, and below the RELIQUARY Q while preserving the Q letterform and tail."
+    }
+  },
+  "current_launch_assets_v3": {
+    "progress_frame": "progress_bar_frame_clean_v3.png",
+    "progress_channel_mask": "progress_bar_channel_mask_v3.png",
+    "progress_empty_channel": "progress_bar_empty_channel_v3.png",
+    "progress_fill_channel": "progress_bar_fill_channel_v3.png",
+    "launch_button": "launch_button_surface_clean_v4.png",
+    "title_mask": "main_title_mask_v3.png",
+    "subtitle_mask": "subtitle_mask_v4.png",
+    "left_flank_mask": "reliquary_left_flank_mask_v3.png",
+    "right_flank_mask": "reliquary_right_flank_mask_v3.png",
+    "footer_tagline_mask": "status_tagline_mask_v3.png",
+    "progress_native_size": [
+      741,
+      102
+    ],
+    "frame_to_button_width_ratio": 1.43,
+    "background": "../ghostblood-home-background.png"
+  }
+}

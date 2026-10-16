@@ -1,0 +1,107 @@
+{
+  "source": "c74a4c8f-e72a-44cf-8317-47ac6f61373c.png",
+  "source_dimensions": [
+    1586,
+    992
+  ],
+  "status": "LOCKED canonical Ghostblood Reliquary launch-screen reference",
+  "method": "Exact pixel crops from the locked source image. No generative regeneration.",
+  "assets": {
+    "ghostblood_launch_locked_reference.png": {
+      "type": "exact full reference",
+      "coordinates": [
+        0,
+        0,
+        1586,
+        992
+      ]
+    },
+    "central_ornament_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        710,
+        160,
+        825,
+        350
+      ]
+    },
+    "title_lockup_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        500,
+        345,
+        1065,
+        485
+      ]
+    },
+    "loaded_unseal_bar_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        150,
+        510,
+        1415,
+        675
+      ]
+    },
+    "footer_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        70,
+        835,
+        1515,
+        930
+      ]
+    },
+    "top_center_frame_detail_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        650,
+        15,
+        930,
+        180
+      ]
+    },
+    "corner_top_left_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        0,
+        0,
+        235,
+        205
+      ]
+    },
+    "corner_top_right_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        1351,
+        0,
+        1586,
+        205
+      ]
+    },
+    "corner_bottom_left_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        0,
+        787,
+        235,
+        992
+      ]
+    },
+    "corner_bottom_right_exact.png": {
+      "type": "exact crop",
+      "coordinates": [
+        1351,
+        787,
+        1586,
+        992
+      ]
+    },
+    "central_ornament_transparent_extracted.png": {
+      "type": "algorithmic transparent extraction",
+      "source_crop": "central_ornament_exact.png",
+      "note": "Derived only from the locked pixels. Use the exact crop as fidelity reference."
+    }
+  },
+  "implementation_note": "The source is a flattened raster render, so title text, progress-bar text, and footer text cannot be separated into true editable layers without reconstructing them. These exact crops are preserved so future code changes can reuse the approved art rather than regenerate it."
+}

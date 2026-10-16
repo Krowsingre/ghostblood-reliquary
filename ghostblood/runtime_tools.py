@@ -1,0 +1,337 @@
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+from .dependency_contract import assess_dependency_version
+from .update_transaction import (
+    active_update_root,
+    last_known_good_copy,
+    recover_interrupted_update,
+)
+
+
+_RUNTIME_ENV = "GHOSTBLOOD_RUNTIME_ROOT"
+_PROFILE_NAMES = ("yt-dlp", "gallery-dl")
+_TOOL_NAMES = ("deno", "ffmpeg", "ffprobe")
+
+
+def sandbox_root(app_data: Path | str) -> Path:
+    """Return Ghostblood's single private media-runtime root."""
+    return Path(app_data) / "runtime"
+
+
+def sandbox_profiles_root(app_data: Path | str) -> Path:
+    return sandbox_root(app_data) / "profiles"
+
+
+def sandbox_tools_root(app_data: Path | str) -> Path:
+    return sandbox_root(app_data) / "tools"
+
+
+def sandbox_profile_dir(app_data: Path | str, handler: str) -> Path:
+    return sandbox_profiles_root(app_data) / str(handler).strip().lower()
+
+
+def sandbox_profile_executable(app_data: Path | str, handler: str) -> Path:
+    normalized = str(handler).strip().lower()
+    suffix = ".exe" if os.name == "nt" else ""
+    return sandbox_profile_dir(app_data, normalized) / f"{normalized}{suffix}"
+
+
+def sandbox_tool_executable(app_data: Path | str, name: str) -> Path:
+    normalized = str(name).strip().lower()
+    suffix = ".exe" if os.name == "nt" else ""
+    return sandbox_tools_root(app_data) / f"{normalized}{suffix}"
+
+
+def _configured_root() -> Path | None:
+    raw = os.environ.get(_RUNTIME_ENV, "").strip()
+    return Path(raw) if raw else None
+
+
+def _candidate_from_root(root: Path, name: str) -> Path | None:
+    normalized = str(name or "").strip().lower()
+    if normalized.endswith(".exe"):
+        normalized = normalized[:-4]
+    if normalized in _PROFILE_NAMES:
+        candidate = root / "profiles" / normalized / (
+            f"{normalized}.exe" if os.name == "nt" else normalized
+        )
+    elif normalized in _TOOL_NAMES:
+        candidate = root / "tools" / (
+            f"{normalized}.exe" if os.name == "nt" else normalized
+        )
+    else:
+        return None
+    return candidate if candidate.is_file() else None
+
+
+def sandbox_which(name: str, *, app_data: Path | str | None = None) -> str | None:
+    """Resolve a Ghostblood media executable only from the private sandbox.
+
+    There is deliberately no system-PATH fallback. Source launches and packaged
+    launches use exactly the same runtime directory and lookup rules.
+    """
+    root = sandbox_root(app_data) if app_data is not None else _configured_root()
+    if root is None:
+        return None
+    candidate = _candidate_from_root(root, name)
+    return str(candidate) if candidate is not None else None
+
+
+
+
+def sandbox_ready_which(
+    name: str,
+    *,
+    app_data: Path | str | None = None,
+    timeout: float = 8.0,
+) -> str | None:
+    """Resolve an executable only when it satisfies this build's contract.
+
+    Management code uses ``sandbox_which`` to inspect or replace even an old
+    private executable. Media execution uses this function so a below-minimum
+    binary can never be selected merely because its file still exists.
+    """
+    resolved = sandbox_which(name, app_data=app_data)
+    if not resolved:
+        return None
+    return (
+        resolved
+        if _program_compatible(Path(resolved), name, timeout=timeout)
+        else None
+    )
+
+
+def private_deno_path(app_data: Path | str | None = None) -> Path | None:
+    resolved = sandbox_ready_which("deno", app_data=app_data)
+    return Path(resolved) if resolved else None
+
+
+def private_ffmpeg_dir(app_data: Path | str | None = None) -> Path | None:
+    ffmpeg = sandbox_ready_which("ffmpeg", app_data=app_data)
+    ffprobe = sandbox_ready_which("ffprobe", app_data=app_data)
+    if not ffmpeg or not ffprobe:
+        return None
+    return Path(ffmpeg).parent
+
+
+def ytdlp_js_runtime_args() -> list[str]:
+    """Build explicit yt-dlp arguments for Ghostblood's private Deno runtime."""
+    deno = private_deno_path()
+    if deno is None:
+        return []
+    return ["--js-runtimes", f"deno:{deno}"]
+
+
+def ytdlp_runtime_args() -> list[str]:
+    """Return all private runtime arguments required by Ghostblood's yt-dlp."""
+    args = ytdlp_js_runtime_args()
+    ffmpeg_dir = private_ffmpeg_dir()
+    if ffmpeg_dir is not None:
+        args.extend(["--ffmpeg-location", str(ffmpeg_dir)])
+    return args
+
+
+def _version_argument(name: str) -> str:
+    return "-version" if str(name).strip().lower() in {"ffmpeg", "ffprobe"} else "--version"
+
+
+def _probe_version(
+    executable: Path,
+    argument: str = "--version",
+    timeout: float = 8.0,
+) -> str:
+    try:
+        completed = subprocess.run(
+            [str(executable), argument],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+            creationflags=(subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if completed.returncode != 0:
+        return ""
+    return next((line.strip() for line in completed.stdout.splitlines() if line.strip()), "")
+
+
+def _run_version(
+    executable: Path,
+    argument: str = "--version",
+    timeout: float = 8.0,
+) -> bool:
+    return bool(_probe_version(executable, argument, timeout=timeout))
+
+
+def _program_compatible(executable: Path, name: str, *, timeout: float = 8.0) -> bool:
+    raw_version = _probe_version(executable, _version_argument(name), timeout=timeout)
+    if not raw_version:
+        return False
+    try:
+        return assess_dependency_version(name, raw_version).compatible
+    except ValueError:
+        return True
+
+
+def sandbox_program_ready(
+    name: str,
+    *,
+    app_data: Path | str | None = None,
+    timeout: float = 8.0,
+) -> bool:
+    """Return True only when a private sandbox program satisfies this build's contract."""
+    return sandbox_ready_which(name, app_data=app_data, timeout=timeout) is not None
+
+
+def sandbox_storage_error(app_data: Path | str) -> str:
+    """Return a readable error when the sandbox cannot be safely written.
+
+    The probe is intentionally contained inside Ghostblood's own runtime folder
+    and is removed before returning. It catches permissions, read-only storage,
+    and path creation failures before a network install begins.
+    """
+    root = sandbox_root(app_data)
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        fd, raw_path = tempfile.mkstemp(prefix=".write-probe-", dir=str(root))
+        os.close(fd)
+        probe = Path(raw_path)
+        replacement = probe.with_suffix(".ok")
+        probe.write_bytes(b"ghostblood-runtime-write-probe")
+        os.replace(probe, replacement)
+        replacement.unlink(missing_ok=True)
+    except OSError as exc:
+        try:
+            if "probe" in locals():
+                probe.unlink(missing_ok=True)
+            if "replacement" in locals():
+                replacement.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return f"Ghostblood cannot write to its private runtime folder: {exc}"
+    return ""
+
+
+def _previous_path(final: Path) -> Path:
+    return final.with_name(f"{final.stem}.previous{final.suffix}")
+
+
+def _recover_executable(final: Path, name: str, app_data: Path | str) -> bool:
+    """Recover a verified executable from the nearest known-good state."""
+    previous = _previous_path(final)
+    final_ok = final.is_file() and _program_compatible(final, name)
+    previous_ok = previous.is_file() and _program_compatible(previous, name)
+    if final_ok:
+        return False
+
+    recovery_source: Path | None = previous if previous_ok else None
+    if recovery_source is None:
+        candidate = last_known_good_copy(app_data, final)
+        if candidate is not None and _program_compatible(candidate, name):
+            recovery_source = candidate
+    if recovery_source is None:
+        return False
+
+    try:
+        final.unlink(missing_ok=True)
+        if recovery_source == previous:
+            os.replace(previous, final)
+        else:
+            shutil.copy2(recovery_source, final)
+        return True
+    except OSError:
+        return False
+
+
+def recover_interrupted_runtime(app_data: Path | str) -> tuple[Path, ...]:
+    """Repair safe remnants from interrupted sandbox updates.
+
+    This runs before every active lookup is published. It restores a verified
+    `.previous` executable when the active copy is missing or invalid and removes
+    only well-known staging/temp artifacts that can never be active media tools.
+    """
+    root = sandbox_root(app_data)
+    profiles_root = sandbox_profiles_root(app_data)
+    tools_root = sandbox_tools_root(app_data)
+    recovered: list[Path] = []
+    root.mkdir(parents=True, exist_ok=True)
+    profiles_root.mkdir(parents=True, exist_ok=True)
+    tools_root.mkdir(parents=True, exist_ok=True)
+
+    for handler in _PROFILE_NAMES:
+        final = sandbox_profile_executable(app_data, handler)
+        if _recover_executable(final, handler, app_data):
+            recovered.append(final)
+        directory = final.parent
+        if directory.is_dir():
+            for candidate in directory.iterdir():
+                name = candidate.name
+                if candidate.is_file() and (
+                    name.startswith(f".{handler}-")
+                    or name == "metadata.tmp"
+                ):
+                    try:
+                        candidate.unlink()
+                    except OSError:
+                        pass
+
+    for tool in _TOOL_NAMES:
+        final = sandbox_tool_executable(app_data, tool)
+        if _recover_executable(final, tool, app_data):
+            recovered.append(final)
+
+    for candidate in root.iterdir():
+        if candidate.is_dir() and candidate.name.startswith(".runtime-setup-"):
+            shutil.rmtree(candidate, ignore_errors=True)
+
+    metadata_tmp = tools_root / "metadata.tmp"
+    try:
+        metadata_tmp.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return tuple(recovered)
+
+
+def configure_sandbox_runtime(app_data: Path | str) -> Path:
+    """Initialize and publish Ghostblood's only media-runtime root.
+
+    Startup touches only the current application-data sandbox. It never scans,
+    imports, or executes older handler-update folders, previous application
+    installations, packaged media-runtime directories, or the operating-system
+    PATH. Safe interrupted-activation recovery is retained because it belongs to
+    the current transactional runtime rather than migration compatibility.
+    """
+    # Never publish a runtime while an interrupted update journal remains.
+    # recover_interrupted_update deliberately leaves an unreadable/corrupt
+    # journal intact, so its continued presence is the authoritative signal
+    # that rollback could not be completed safely.
+    recover_interrupted_update(app_data)
+    if active_update_root(app_data).is_dir():
+        raise RuntimeError(
+            "Ghostblood could not safely recover an interrupted update transaction."
+        )
+    root = sandbox_root(app_data)
+    (root / "profiles").mkdir(parents=True, exist_ok=True)
+    (root / "tools").mkdir(parents=True, exist_ok=True)
+    recover_interrupted_runtime(app_data)
+    os.environ[_RUNTIME_ENV] = str(root.resolve())
+    return root
+
+
+def sandbox_runtime_health(app_data: Path | str) -> dict[str, bool]:
+    """Return the executable presence/health contract for the private sandbox."""
+    app_data = Path(app_data)
+    checks: dict[str, bool] = {}
+    for name in (*_PROFILE_NAMES, *_TOOL_NAMES):
+        checks[name] = sandbox_program_ready(name, app_data=app_data)
+    return checks

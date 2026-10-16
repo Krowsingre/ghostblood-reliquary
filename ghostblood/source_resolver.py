@@ -1,0 +1,1918 @@
+from __future__ import annotations
+
+import html
+import http.cookiejar
+import json
+import re
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, replace
+from enum import Enum
+from html.parser import HTMLParser
+from pathlib import PurePosixPath
+from typing import Any, Callable, Iterable
+from urllib.parse import unquote, urljoin, urlparse
+
+from .profiles import DownloadProfile, is_probable_url
+from .media_capabilities import normalize_capabilities
+from .media_identity import TEMPORARY_QUERY_KEYS, source_item_key, stable_url_identity
+from .runtime_tools import sandbox_ready_which as sandbox_which, ytdlp_runtime_args
+from .site_sessions import SiteSessionStore
+
+
+class ResolutionState(str, Enum):
+    DOWNLOADABLE = "downloadable"
+    AUTHENTICATION_REQUIRED = "authentication_required"
+    MEDIA_UNAVAILABLE = "media_unavailable"
+    UNSUPPORTED = "unsupported"
+    SOURCE_FAILED = "source_resolution_failed"
+    DRM_PROTECTED = "drm_protected"
+    NETWORK_FAILURE = "network_failure"
+    INVALID_URL = "invalid_url"
+    SESSION_EXPIRED = "session_expired"
+    CANCELLED = "cancelled"
+    RUNTIME_FAILURE = "runtime_failure"
+
+
+RESOLUTION_METHODS = (
+    "yt-dlp",
+    "gallery-dl",
+    "direct-media",
+    "hls",
+    "dash",
+    "embedded-media",
+)
+
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+)
+HTML_BYTES_LIMIT = 2 * 1024 * 1024
+PROBE_BYTES_LIMIT = 256 * 1024
+MAX_EMBED_DEPTH = 3
+MAX_EMBED_PAGES = 10
+
+_HLS_EXTENSIONS = {".m3u8", ".m3u"}
+_DASH_EXTENSIONS = {".mpd"}
+_DIRECT_MEDIA_EXTENSIONS = {
+    ".mp4", ".m4v", ".webm", ".mov", ".mkv", ".avi", ".flv", ".ts", ".m2ts",
+    ".mp3", ".m4a", ".aac", ".ogg", ".oga", ".opus", ".wav", ".flac",
+}
+_HLS_CONTENT_TYPES = {
+    "application/vnd.apple.mpegurl",
+    "application/x-mpegurl",
+    "audio/mpegurl",
+    "audio/x-mpegurl",
+}
+_DASH_CONTENT_TYPES = {"application/dash+xml"}
+# Compatibility alias retained for existing callers. Stable media identity is
+# implemented in media_identity.py so resolver refresh and planning share one rule.
+_TEMPORARY_QUERY_KEYS = TEMPORARY_QUERY_KEYS
+_DRM_MARKERS = (
+    "widevine",
+    "com.apple.streamingkeydelivery",
+    "playready",
+    "fairplay",
+    "urn:uuid:edef8ba9",
+    "urn:uuid:9a04f079",
+    "skd://",
+)
+_AUTH_PAGE_MARKERS = (
+    "authentication required",
+    "login required",
+    "log in to continue",
+    "sign in to continue",
+    "you must log in",
+    "please log in",
+    "please sign in",
+    "members only",
+    "members-only",
+    "private video",
+)
+
+
+@dataclass(frozen=True)
+class ResolverDiagnostic:
+    method: str
+    state: ResolutionState
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class ResolvedSource:
+    success: bool
+    state: ResolutionState
+    original_url: str
+    resolved_url: str = ""
+    method: str = ""
+    profile_id: str = ""
+    profile_name: str = ""
+    source_title: str = ""
+    media_title: str = ""
+    artist_name: str = ""
+    is_grouped: bool = False
+    entries: tuple[dict[str, Any], ...] = ()
+    media_items: tuple[dict[str, Any], ...] = ()
+    # Pass 3 keeps discovered logical targets separate from the one execution
+    # item used by the existing workflow. Pass 4 consumes this set to present
+    # explicit one/multiple/all target selection without turning discovery into
+    # an executor decision.
+    target_candidates: tuple[dict[str, Any], ...] = ()
+    requires_target_selection: bool = False
+    has_audio: bool | None = None
+    has_video: bool | None = None
+    capability_evidence: tuple[str, ...] = ()
+    is_live: bool = False
+    protocol: str = ""
+    available_formats: tuple[dict[str, str], ...] = ()
+    request_headers: tuple[tuple[str, str], ...] = ()
+    cookie_file: str = ""
+    temporary_source: bool = False
+    checked_methods: tuple[str, ...] = ()
+    diagnostics: tuple[ResolverDiagnostic, ...] = ()
+    error: str = ""
+
+    @property
+    def headers(self) -> dict[str, str]:
+        return dict(self.request_headers)
+
+    @property
+    def checked_profiles(self) -> tuple[str, ...]:
+        """Compatibility alias used by download/history UI consumers."""
+        return self.checked_methods
+
+    @property
+    def resolution_state(self) -> str:
+        """Stable string form used by queue/session serialization."""
+        return self.state.value
+
+    @property
+    def resolver_method(self) -> str:
+        """UI-facing alias for the normalized resolver method name."""
+        return self.method
+
+
+@dataclass(frozen=True)
+class FetchResponse:
+    url: str
+    status: int
+    content_type: str
+    body: bytes
+    headers: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def text(self) -> str:
+        charset = "utf-8"
+        for name, value in self.headers:
+            if name.casefold() != "content-type":
+                continue
+            match = re.search(r"charset=([^;\s]+)", value, flags=re.IGNORECASE)
+            if match:
+                charset = match.group(1).strip("\"'") or charset
+                break
+        try:
+            return self.body.decode(charset, errors="replace")
+        except LookupError:
+            return self.body.decode("utf-8", errors="replace")
+
+
+RunCapture = Callable[[list[str]], tuple[int, str | list[str]]]
+SplitRunCapture = Callable[[list[str]], tuple[int, str | list[str], str | list[str]]]
+StatusCallback = Callable[[str], None]
+CancelCheck = Callable[[], bool]
+WhichExecutable = Callable[[str], str | None]
+FetchCallback = Callable[[str, dict[str, str], int], FetchResponse]
+
+
+@dataclass(frozen=True)
+class DynamicMediaCandidate:
+    url: str
+    referer: str = ""
+    source: str = ""
+    score: int = 0
+    title: str = ""
+    thumbnail: str = ""
+    duration_seconds: float | None = None
+    width: int | None = None
+    height: int | None = None
+    group_key: str = ""
+
+
+DynamicDiscoverCallback = Callable[
+    [str, dict[str, str], int], tuple[DynamicMediaCandidate, ...]
+]
+DYNAMIC_DISCOVERY_TIMEOUT_MS = 12_000
+MAX_DYNAMIC_DISCOVERY_PAGES = 2
+MAX_DYNAMIC_TARGETS = 12
+
+
+def _output_text(output: str | list[str]) -> str:
+    if isinstance(output, str):
+        return output
+    return "\n".join(str(line) for line in output)
+
+
+def _last_detail(output: str | list[str], fallback: str) -> str:
+    lines = _output_text(output).splitlines()
+    return next((line.strip() for line in reversed(lines) if line.strip()), fallback)
+
+
+def _number(value: Any) -> float | None:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    if parsed < 0 or parsed != parsed or parsed in {float("inf"), float("-inf")}:
+        return None
+    return parsed
+
+
+def _positive_int(value: Any) -> int | None:
+    parsed = _number(value)
+    if parsed is None or parsed <= 0:
+        return None
+    return int(parsed)
+
+
+def _metadata_duration(metadata: dict[str, Any]) -> float | None:
+    for value in (
+        metadata.get("duration"),
+        (metadata.get("format") or {}).get("duration")
+        if isinstance(metadata.get("format"), dict)
+        else None,
+    ):
+        parsed = _number(value)
+        if parsed is not None and parsed > 0:
+            return parsed
+    streams = metadata.get("streams")
+    if isinstance(streams, list):
+        durations = [
+            value
+            for stream in streams
+            if isinstance(stream, dict)
+            for value in [_number(stream.get("duration"))]
+            if value is not None and value > 0
+        ]
+        if durations:
+            return max(durations)
+    return None
+
+
+def _metadata_dimensions(metadata: dict[str, Any]) -> tuple[int | None, int | None]:
+    width = _positive_int(metadata.get("width"))
+    height = _positive_int(metadata.get("height"))
+    if width and height:
+        return width, height
+    streams = metadata.get("streams")
+    if not isinstance(streams, list):
+        return width, height
+    video_streams = [
+        stream
+        for stream in streams
+        if isinstance(stream, dict)
+        and str(stream.get("codec_type") or "").casefold() == "video"
+    ]
+    if not video_streams:
+        return width, height
+    best = max(
+        video_streams,
+        key=lambda stream: (
+            _positive_int(stream.get("width")) or 0
+        ) * (_positive_int(stream.get("height")) or 0),
+    )
+    return _positive_int(best.get("width")), _positive_int(best.get("height"))
+
+
+def _metadata_thumbnail(metadata: dict[str, Any]) -> str:
+    direct = str(metadata.get("thumbnail") or "").strip()
+    if is_probable_url(direct):
+        return direct
+    thumbnails = metadata.get("thumbnails")
+    if isinstance(thumbnails, list):
+        for item in reversed(thumbnails):
+            if not isinstance(item, dict):
+                continue
+            url = str(item.get("url") or "").strip()
+            if is_probable_url(url):
+                return url
+    return ""
+
+
+def _metadata_title(metadata: dict[str, Any]) -> str:
+    for value in (
+        metadata.get("title"),
+        (metadata.get("format") or {}).get("tags", {}).get("title")
+        if isinstance(metadata.get("format"), dict)
+        and isinstance((metadata.get("format") or {}).get("tags"), dict)
+        else None,
+    ):
+        text = str(value or "").strip()
+        if text:
+            return text
+    return ""
+
+
+def _dynamic_target_identity(descriptor: dict[str, Any]) -> tuple[Any, ...]:
+    """Conservatively group alternate representations of one logical target."""
+
+    page = stable_url_identity(str(descriptor.get("page_url") or ""))
+    group_key = str(descriptor.get("group_key") or "").strip()
+    if group_key:
+        return ("browser-group", page, group_key)
+
+    url = stable_url_identity(str(descriptor.get("url") or ""))
+    if url:
+        exact = ("url", url)
+    else:
+        exact = ("url", str(descriptor.get("url") or ""))
+
+    duration = _number(descriptor.get("duration_seconds"))
+    thumbnail = str(descriptor.get("thumbnail") or "").strip()
+    if duration and thumbnail and is_probable_url(thumbnail):
+        # Same poster + effectively identical duration on the same player page is
+        # strong evidence of bitrate/resolution variants of one media item.
+        return (
+            "media-fingerprint",
+            page,
+            round(duration, 1),
+            stable_url_identity(thumbnail),
+        )
+    return exact
+
+
+def _dynamic_variant_rank(descriptor: dict[str, Any]) -> tuple[int, int, int, float, int]:
+    role = str(descriptor.get("manifest_role") or "").casefold()
+    master = 1 if role == "master" else 0
+    formats = len(tuple(descriptor.get("available_formats") or ()))
+    width = _positive_int(descriptor.get("width")) or 0
+    height = _positive_int(descriptor.get("height")) or 0
+    duration = _number(descriptor.get("duration_seconds")) or 0.0
+    score = int(_number(descriptor.get("discovery_score")) or 0)
+    return master, formats, width * height, duration, score
+
+
+def _dynamic_primary_rank(descriptor: dict[str, Any]) -> tuple[int, float, int, int]:
+    duration = _number(descriptor.get("duration_seconds")) or 0.0
+    width = _positive_int(descriptor.get("width")) or 0
+    height = _positive_int(descriptor.get("height")) or 0
+    score = int(_number(descriptor.get("discovery_score")) or 0)
+    # Known-duration targets outrank tiny auxiliary clips. Duration itself is
+    # intentionally only a compatibility fallback until Pass 4 gives the user
+    # explicit target choice.
+    return (1 if duration > 0 else 0), duration, width * height, score
+
+
+def classify_resolution_failure(detail: str) -> ResolutionState:
+    text = str(detail or "").casefold()
+
+    if any(token in text for token in ("cancelled", "canceled")):
+        return ResolutionState.CANCELLED
+    runtime_markers = (
+        "traceback (most recent call last)",
+        "modulenotfounderror",
+        "failed to execute",
+        "unable to execute",
+        "failed to start",
+        "winerror 2",
+        "is not installed",
+        "runtime is missing",
+        "private deno runtime is missing",
+        "ffmpeg not found",
+        "ffprobe not found",
+        "yt-dlp not found",
+        "gallery-dl not found",
+    )
+    executable_missing = any(
+        program in text and any(marker in text for marker in ("not found", "missing", "no such file"))
+        for program in ("ffmpeg", "ffprobe", "deno", "yt-dlp", "gallery-dl")
+    )
+    if any(marker in text for marker in runtime_markers) or executable_missing:
+        return ResolutionState.RUNTIME_FAILURE
+    if any(token in text for token in ("drm protected", "drm-protected", "contains drm", "widevine", "fairplay")):
+        return ResolutionState.DRM_PROTECTED
+    if any(
+        token in text
+        for token in (
+            "authentication required",
+            "login required",
+            "log in to",
+            "sign in to",
+            "sign-in required",
+            "cookies are required",
+            "use --cookies",
+            "use --cookies-from-browser",
+            "members-only",
+            "members only",
+            "private video",
+            "not a bot",
+        )
+    ):
+        return ResolutionState.AUTHENTICATION_REQUIRED
+    if any(token in text for token in ("session expired", "expired session", "token expired", "expired token", "signature has expired")):
+        return ResolutionState.SESSION_EXPIRED
+    if any(
+        token in text
+        for token in (
+            "video unavailable",
+            "media unavailable",
+            "content unavailable",
+            "has been removed",
+            "has been deleted",
+            "not found",
+            "http error 404",
+            "status code 404",
+        )
+    ):
+        return ResolutionState.MEDIA_UNAVAILABLE
+    if any(
+        token in text
+        for token in (
+            "timed out",
+            "timeout",
+            "temporary failure in name resolution",
+            "name or service not known",
+            "connection refused",
+            "connection reset",
+            "network is unreachable",
+            "unable to download webpage",
+        )
+    ):
+        return ResolutionState.NETWORK_FAILURE
+    if any(token in text for token in ("unsupported url", "no suitable extractor", "unsupported site")):
+        return ResolutionState.UNSUPPORTED
+    return ResolutionState.SOURCE_FAILED
+
+
+def _failure_priority(state: ResolutionState) -> int:
+    return {
+        ResolutionState.CANCELLED: 100,
+        ResolutionState.RUNTIME_FAILURE: 95,
+        ResolutionState.DRM_PROTECTED: 90,
+        ResolutionState.SESSION_EXPIRED: 85,
+        ResolutionState.AUTHENTICATION_REQUIRED: 80,
+        ResolutionState.MEDIA_UNAVAILABLE: 70,
+        ResolutionState.NETWORK_FAILURE: 60,
+        ResolutionState.SOURCE_FAILED: 40,
+        ResolutionState.UNSUPPORTED: 20,
+        ResolutionState.INVALID_URL: 5,
+        ResolutionState.DOWNLOADABLE: 0,
+    }[state]
+
+
+def _failure_message(state: ResolutionState) -> str:
+    return {
+        ResolutionState.RUNTIME_FAILURE: "Ghostblood's private media runtime failed before the source could be resolved.",
+        ResolutionState.AUTHENTICATION_REQUIRED: "This source requires authentication before Ghostblood can access its media.",
+        ResolutionState.MEDIA_UNAVAILABLE: "The media is unavailable or has been removed.",
+        ResolutionState.UNSUPPORTED: "Ghostblood could not find a supported media source at this URL.",
+        ResolutionState.SOURCE_FAILED: "Ghostblood could not resolve a downloadable media source from this URL.",
+        ResolutionState.DRM_PROTECTED: "The media source appears to be DRM protected.",
+        ResolutionState.NETWORK_FAILURE: "Ghostblood could not reach the media source because of a network failure.",
+        ResolutionState.INVALID_URL: "Please enter a valid HTTP or HTTPS URL.",
+        ResolutionState.SESSION_EXPIRED: "The saved site session or media token has expired.",
+        ResolutionState.CANCELLED: "Inspection cancelled.",
+        ResolutionState.DOWNLOADABLE: "",
+    }[state]
+
+
+def _entry_url(entry: dict[str, Any]) -> str:
+    for key in ("webpage_url", "original_url", "url"):
+        value = str(entry.get(key) or "").strip()
+        if value.startswith(("http://", "https://")):
+            return value
+    return ""
+
+
+def _resolved_url(payload: dict[str, Any], original_url: str) -> str:
+    for key in ("webpage_url", "original_url", "url"):
+        value = str(payload.get(key) or "").strip()
+        if value.startswith(("http://", "https://")):
+            return value
+    return original_url
+
+
+def _normalized_headers(payload: dict[str, Any]) -> tuple[tuple[str, str], ...]:
+    headers = payload.get("http_headers")
+    if not isinstance(headers, dict):
+        return ()
+    normalized = [
+        (str(name), str(value))
+        for name, value in headers.items()
+        if str(name).strip() and value is not None
+    ]
+    normalized.sort(key=lambda item: item[0].casefold())
+    return tuple(normalized)
+
+
+def _normalized_formats(payload: dict[str, Any]) -> tuple[dict[str, str], ...]:
+    raw_formats = payload.get("formats")
+    if not isinstance(raw_formats, list) or not raw_formats:
+        raw_formats = []
+        for stream in payload.get("streams", []) if isinstance(payload.get("streams"), list) else []:
+            if not isinstance(stream, dict) or stream.get("codec_type") not in {"audio", "video"}:
+                continue
+            raw_formats.append({
+                "format_id": f"stream-{stream.get('index', len(raw_formats))}",
+                "vcodec": stream.get("codec_name", "") if stream.get("codec_type") == "video" else "none",
+                "acodec": stream.get("codec_name", "") if stream.get("codec_type") == "audio" else "none",
+                "width": stream.get("width", ""), "height": stream.get("height", ""),
+                "channels": stream.get("channels", ""), "sample_rate": stream.get("sample_rate", ""),
+                "protocol": payload.get("protocol", ""),
+            })
+        if not raw_formats and (payload.get("vcodec") or payload.get("acodec")):
+            raw_formats = [payload]
+    formats: list[dict[str, str]] = []
+    for item in raw_formats:
+        if not isinstance(item, dict):
+            continue
+        normalized = {
+            "format_id": str(item.get("format_id") or ""),
+            "url": str(item.get("url") or ""),
+            "ext": str(item.get("ext") or ""),
+            "resolution": str(item.get("resolution") or item.get("format_note") or ""),
+            "protocol": str(item.get("protocol") or ""),
+            "vcodec": str(item.get("vcodec") or ""),
+            "acodec": str(item.get("acodec") or ""),
+            "width": str(item.get("width") or ""),
+            "height": str(item.get("height") or ""),
+            "abr": str(item.get("abr") or ""),
+            "channels": str(item.get("channels") or ""),
+            "sample_rate": str(item.get("sample_rate") or ""),
+        }
+        if any(normalized.values()):
+            formats.append(normalized)
+    return tuple(formats)
+
+
+def _payload_is_drm_only(payload: dict[str, Any]) -> bool:
+    if payload.get("has_drm") is True:
+        return True
+    formats = payload.get("formats")
+    if not isinstance(formats, list):
+        return False
+    usable = [item for item in formats if isinstance(item, dict) and item.get("url")]
+    return bool(usable) and all(item.get("has_drm") is True for item in usable)
+
+
+def _ytdlp_result(
+    *,
+    profile: DownloadProfile,
+    original_url: str,
+    payload: dict[str, Any],
+    checked: tuple[str, ...],
+    diagnostics: tuple[ResolverDiagnostic, ...],
+    cookie_file: str = "",
+) -> ResolvedSource:
+    if _payload_is_drm_only(payload):
+        raise PermissionError("DRM protected media")
+
+    live_status = str(payload.get("live_status") or "").strip().lower()
+    is_live = bool(payload.get("is_live")) or live_status == "is_live"
+    media_title = str(payload.get("title") or "").strip()
+    artist_name = str(payload.get("uploader") or "").strip()
+    protocol = str(payload.get("protocol") or "").strip().lower()
+
+    has_entries_field = "entries" in payload
+    raw_entries = payload.get("entries", [])
+    if not isinstance(raw_entries, list):
+        raw_entries = []
+    entries: list[dict[str, str]] = []
+    for index, raw_entry in enumerate(raw_entries, start=1):
+        if not isinstance(raw_entry, dict):
+            continue
+        entry_url = _entry_url(raw_entry)
+        if not entry_url:
+            continue
+        title = str(raw_entry.get("title") or f"Item {index}").strip()
+        entry_artist = str(raw_entry.get("uploader") or artist_name or "").strip()
+        entries.append({"url": entry_url, "title": title, "artist_name": entry_artist, "metadata": raw_entry})
+
+    if has_entries_field and entries:
+        title = str(payload.get("title") or payload.get("playlist_title") or "Media Group").strip()
+        return ResolvedSource(
+            success=True,
+            state=ResolutionState.DOWNLOADABLE,
+            original_url=original_url,
+            resolved_url=_resolved_url(payload, original_url),
+            method=profile.handler,
+            profile_id=profile.id,
+            profile_name=profile.name,
+            source_title=title,
+            media_title=title,
+            artist_name=artist_name,
+            is_grouped=True,
+            entries=tuple(entries),
+            media_items=tuple(entries),
+            is_live=False,
+            protocol=protocol,
+            available_formats=_normalized_formats(payload),
+            request_headers=_normalized_headers(payload),
+            cookie_file=cookie_file,
+            checked_methods=checked,
+            diagnostics=diagnostics,
+        )
+
+    if has_entries_field and not entries:
+        raise ValueError("no downloadable items were found")
+
+    resolved = _resolved_url(payload, original_url)
+    return ResolvedSource(
+        success=True,
+        state=ResolutionState.DOWNLOADABLE,
+        original_url=original_url,
+        resolved_url=resolved,
+        method=profile.handler,
+        profile_id=profile.id,
+        profile_name=profile.name,
+        source_title=media_title,
+        media_title=media_title,
+        artist_name=artist_name,
+        media_items=({"url": original_url, "metadata": payload},),
+        is_grouped=False,
+        is_live=is_live,
+        protocol=protocol,
+        available_formats=_normalized_formats(payload),
+        request_headers=_normalized_headers(payload),
+        cookie_file=cookie_file,
+        temporary_source=_is_temporary_url(resolved),
+        checked_methods=checked,
+        diagnostics=diagnostics,
+    )
+
+
+
+def _gallery_json_payloads(output: str | list[str]) -> list[Any]:
+    """Parse gallery-dl machine output without treating diagnostics as JSON."""
+
+    text = _output_text(output).strip()
+    if not text:
+        return []
+    try:
+        return [json.loads(text)]
+    except json.JSONDecodeError:
+        payloads: list[Any] = []
+        for line in text.splitlines():
+            try:
+                payloads.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+        return payloads
+
+
+def _gallery_item_records(output: str | list[str]) -> list[dict[str, Any]]:
+    """Collect gallery-dl file-message records, whether or not their URL is direct."""
+
+    records: list[dict[str, Any]] = []
+
+    def walk(value: Any) -> None:
+        if isinstance(value, list):
+            if (
+                len(value) >= 3
+                and isinstance(value[0], int)
+                and value[0] == 3
+                and isinstance(value[2], dict)
+            ):
+                target = value[1] if isinstance(value[1], str) else ""
+                records.append({"url": target, "metadata": dict(value[2])})
+                return
+            for item in value:
+                walk(item)
+        elif isinstance(value, dict):
+            for item in value.values():
+                walk(item)
+
+    for payload in _gallery_json_payloads(output):
+        walk(payload)
+    return records
+
+
+def _gallery_metadata_records(output: str | list[str]) -> list[dict[str, Any]]:
+    """Collect direct URL metadata dictionaries from gallery-dl JSON output."""
+
+    records: list[dict[str, Any]] = []
+    for item in _gallery_item_records(output):
+        target = str(item.get("url") or "")
+        metadata = item.get("metadata")
+        if target.startswith(("http://", "https://")) and isinstance(metadata, dict):
+            records.append(dict(metadata, _resolved_media_url=target))
+    return records
+
+
+def _gallery_metadata_text(metadata: dict[str, Any], *keys: str) -> str:
+    for key in keys:
+        value = metadata.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        if isinstance(value, dict):
+            for subkey in ("name", "username", "display_name", "title", "id"):
+                nested = value.get(subkey)
+                if isinstance(nested, str) and nested.strip():
+                    return nested.strip()
+    return ""
+
+
+def _path_extension(url: str) -> str:
+    path = unquote(urlparse(url).path)
+    return PurePosixPath(path).suffix.casefold()
+
+
+def _origin(url: str) -> str:
+    parsed = urlparse(url)
+    if not parsed.scheme or not parsed.netloc:
+        return ""
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def _is_temporary_url(url: str) -> bool:
+    query = urlparse(url).query
+    if not query:
+        return False
+    keys = {item.partition("=")[0].casefold() for item in query.split("&") if item}
+    return bool(keys & _TEMPORARY_QUERY_KEYS)
+
+
+def _manifest_drm(protocol: str, body: str) -> bool:
+    lowered = body.casefold()
+    if any(marker in lowered for marker in _DRM_MARKERS):
+        return True
+    if protocol == "hls" and "#ext-x-key" in lowered and "method=sample-aes" in lowered:
+        return True
+    if protocol == "dash" and "<contentprotection" in lowered:
+        return any(marker in lowered for marker in _DRM_MARKERS)
+    return False
+
+
+def _looks_like_auth_page(text: str) -> bool:
+    lowered = re.sub(r"\s+", " ", text.casefold())
+    return any(marker in lowered for marker in _AUTH_PAGE_MARKERS)
+
+
+def _classify_response(response: FetchResponse) -> str:
+    content_type = response.content_type.casefold().split(";", 1)[0].strip()
+    body_start = response.body[:32768].lstrip()
+    text_start = body_start.decode("utf-8", errors="ignore").casefold()
+    extension = _path_extension(response.url)
+    if extension in _HLS_EXTENSIONS or content_type in _HLS_CONTENT_TYPES or text_start.startswith("#extm3u"):
+        return "hls"
+    if extension in _DASH_EXTENSIONS or content_type in _DASH_CONTENT_TYPES or "<mpd" in text_start:
+        return "dash"
+    if extension in _DIRECT_MEDIA_EXTENSIONS or content_type.startswith(("video/", "audio/")):
+        return "direct-media"
+    if content_type in {"text/html", "application/xhtml+xml", ""} or "<html" in text_start or "<!doctype html" in text_start:
+        return "html"
+    return "unknown"
+
+
+def _merge_headers(*groups: dict[str, str]) -> dict[str, str]:
+    merged: dict[str, str] = {}
+    names: dict[str, str] = {}
+    for group in groups:
+        for name, value in group.items():
+            clean_name = str(name).strip()
+            if not clean_name or value is None:
+                continue
+            lower = clean_name.casefold()
+            prior = names.get(lower)
+            if prior:
+                merged.pop(prior, None)
+            names[lower] = clean_name
+            merged[clean_name] = str(value)
+    return merged
+
+
+def _request_headers_for(url: str, referer: str = "", extra: dict[str, str] | None = None) -> dict[str, str]:
+    base = {
+        "User-Agent": DEFAULT_USER_AGENT,
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    if referer:
+        base["Referer"] = referer
+        origin = _origin(referer)
+        if origin:
+            base["Origin"] = origin
+    return _merge_headers(base, extra or {})
+
+
+class _MediaHTMLParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.media: list[str] = []
+        self.frames: list[str] = []
+        self.scripts: list[str] = []
+        self._inside_script = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = {str(name).casefold(): str(value or "") for name, value in attrs}
+        tag = tag.casefold()
+        if tag in {"video", "audio", "source"} and values.get("src"):
+            self.media.append(values["src"])
+        if tag == "iframe" and values.get("src"):
+            self.frames.append(values["src"])
+        if tag == "meta":
+            key = (values.get("property") or values.get("name") or "").casefold()
+            content = values.get("content", "")
+            if content and key in {
+                "og:video", "og:video:url", "og:video:secure_url", "twitter:player:stream",
+            }:
+                self.media.append(content)
+        if tag == "script":
+            self._inside_script = True
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.casefold() == "script":
+            self._inside_script = False
+
+    def handle_data(self, data: str) -> None:
+        if self._inside_script and data.strip():
+            self.scripts.append(data)
+
+
+def _script_media_urls(text: str) -> list[str]:
+    decoded = html.unescape(text)
+    decoded = decoded.replace("\\/", "/").replace("\\u002F", "/").replace("\\u002f", "/")
+    candidates: list[str] = []
+    patterns = (
+        r"https?://[^\s\"'<>]+?\.(?:m3u8|mpd|mp4|webm|m4v|mp3|m4a)(?:\?[^\s\"'<>]*)?",
+        r"//[^\s\"'<>]+?\.(?:m3u8|mpd|mp4|webm|m4v|mp3|m4a)(?:\?[^\s\"'<>]*)?",
+        r"/[A-Za-z0-9_./%~+\-]+?\.(?:m3u8|mpd|mp4|webm|m4v|mp3|m4a)(?:\?[^\s\"'<>]*)?",
+    )
+    for pattern in patterns:
+        candidates.extend(match.group(0) for match in re.finditer(pattern, decoded, flags=re.IGNORECASE))
+    return candidates
+
+
+class SourceResolver:
+    """Source-neutral resolver shared by inspection, download, and Preview."""
+
+    def __init__(
+        self,
+        *,
+        run_capture: RunCapture,
+        run_capture_split: SplitRunCapture | None = None,
+        status_callback: StatusCallback | None = None,
+        cancel_check: CancelCheck | None = None,
+        which_executable: WhichExecutable = sandbox_which,
+        session_store: SiteSessionStore | None = None,
+        fetch_callback: FetchCallback | None = None,
+        dynamic_discover_callback: DynamicDiscoverCallback | None = None,
+    ) -> None:
+        self._run_capture = run_capture
+        self._run_capture_split = run_capture_split
+        self._status_callback = status_callback or (lambda _text: None)
+        self._cancel_check = cancel_check or (lambda: False)
+        self._which = which_executable
+        self._session_store = session_store
+        self._cookie_jar = session_store.load_cookie_jar() if session_store is not None else http.cookiejar.CookieJar()
+        self._fetch_callback = fetch_callback
+        self._dynamic_discover_callback = dynamic_discover_callback
+        self._dynamic_pages_observed: set[str] = set()
+        self._opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self._cookie_jar))
+        self._pages_fetched = 0
+
+    def _capture(self, args: list[str]) -> tuple[int, str | list[str], str | list[str]]:
+        """Run a resolver command while keeping structured stdout separate from diagnostics."""
+        if self._run_capture_split is not None:
+            return self._run_capture_split(args)
+        code, output = self._run_capture(args)
+        return code, output, ""
+
+    @staticmethod
+    def _capture_detail(
+        stdout: str | list[str], stderr: str | list[str], fallback: str
+    ) -> str:
+        if _output_text(stderr).strip():
+            return _last_detail(stderr, fallback)
+        return _last_detail(stdout, fallback)
+
+    def resolve(self, profiles: Iterable[DownloadProfile], url: str, mode: str) -> ResolvedSource:
+        self._dynamic_pages_observed.clear()
+        result = self._resolve(profiles, url, mode)
+        if not result.success:
+            return result
+        self._status_callback("Tracing essence resonance")
+        items = result.media_items or result.entries or ({"url": result.resolved_url or url, "metadata": {}},)
+        normalized = []
+        identity_metadata: list[dict[str, Any]] = []
+        for item in items:
+            if self._cancel_check():
+                return replace(result, success=False, state=ResolutionState.CANCELLED, error="Inspection cancelled.")
+            metadata = dict(item.get("metadata") or {})
+            capabilities = normalize_capabilities(metadata)
+            inspection = "metadata sufficient"
+            if capabilities.has_audio is None or capabilities.has_video is None:
+                extra, inspection = self._inspect_capabilities(item, result)
+                if extra:
+                    metadata.update(extra)
+                    capabilities = normalize_capabilities(metadata)
+            target = str(item.get("url") or url)
+            headers = dict(result.request_headers)
+            for header_key in ("http_headers", "headers", "_http_headers"):
+                raw_headers = metadata.get(header_key)
+                if isinstance(raw_headers, dict):
+                    headers.update(raw_headers)
+            for key, name in (("referer", "Referer"), ("referrer", "Referer"), ("user_agent", "User-Agent")):
+                if metadata.get(key):
+                    headers.setdefault(name, str(metadata[key]))
+            if isinstance(metadata.get("cookies"), dict):
+                headers.setdefault("Cookie", "; ".join(f"{k}={v}" for k, v in metadata["cookies"].items()))
+            cookie_request = urllib.request.Request(target)
+            self._cookie_jar.add_cookie_header(cookie_request)
+            if cookie_request.get_header("Cookie"):
+                headers.setdefault("Cookie", cookie_request.get_header("Cookie"))
+            safe_headers = tuple(
+                (str(name), str(value))
+                for name, value in headers.items()
+                if "\r" not in str(name) + str(value) and "\n" not in str(name) + str(value)
+            )
+            normalized.append({
+                "direct": bool(item.get("direct")),
+                "handler_backed": bool(item.get("handler_backed")),
+                # Executor authority is resolver-owned. A gallery-dl result
+                # remains gallery-dl-owned unless a resolver explicitly proves
+                # that another profile owns the execution target.
+                "execution_profile_id": str(item.get("execution_profile_id") or "").strip(),
+                "handler_source_url": str(item.get("handler_source_url") or "").strip(),
+                "handler_item_index": int(item.get("handler_item_index") or 0),
+                "independent_target": bool(item.get("independent_target")),
+                # `url` is the resolver's current retrieval target. It may be
+                # replaced after a source refresh and is never the primary
+                # logical identity of a gallery item.
+                "url": target,
+                "item_key": str(item.get("item_key") or "").strip(),
+                "title": str(item.get("title") or metadata.get("title") or result.media_title),
+                "artist_name": str(item.get("artist_name") or metadata.get("uploader") or result.artist_name),
+                "has_audio": capabilities.has_audio, "has_video": capabilities.has_video,
+                "capability_evidence": capabilities.evidence,
+                "capability_inspection": inspection,
+                "available_formats": _normalized_formats(metadata),
+                "is_live": bool(metadata.get("is_live")) or metadata.get("live_status") == "is_live" or result.is_live,
+                "protocol": str(metadata.get("protocol") or result.protocol),
+                "request_headers": safe_headers,
+                "cookie_file": result.cookie_file,
+                "temporary_source": _is_temporary_url(target),
+                "content_type": str(metadata.get("content_type") or ""),
+                "extension": str(metadata.get("extension") or metadata.get("ext") or _path_extension(target)),
+            })
+            identity_metadata.append(metadata)
+        if self._cancel_check():
+            return replace(result, success=False, state=ResolutionState.CANCELLED, error="Inspection cancelled.")
+
+        # Item identity is derived after capability inspection, while extractor
+        # metadata is still available. For gallery-dl this keeps the logical item
+        # stable even when a refresh returns a different signed/CDN media URL.
+        gallery_origin = result.method == "gallery-dl" or result.profile_id == "gallery-dl"
+        if gallery_origin:
+            single_item = len(normalized) == 1
+            for descriptor, metadata in zip(normalized, identity_metadata):
+                descriptor["item_key"] = source_item_key(
+                    original_url=result.original_url,
+                    resolver_method=result.method,
+                    metadata=metadata,
+                    resolved_url=str(descriptor.get("url") or ""),
+                    single_item=single_item,
+                    explicit_key=str(descriptor.get("item_key") or ""),
+                )
+
+            # Collection-level metadata can contain an ID shared by every file.
+            # Such an ID is useful source context but not a per-file identity. If
+            # it produces duplicate keys, fall back only those ambiguous items to
+            # their normalized direct-target identity rather than rejecting an
+            # otherwise enumerable collection. A duplicate after that fallback is
+            # genuinely ambiguous and is left for planning to fail closed.
+            counts: dict[str, int] = {}
+            for descriptor in normalized:
+                current = str(descriptor.get("item_key") or "")
+                counts[current] = counts.get(current, 0) + 1
+            if any(count > 1 for count in counts.values()):
+                for descriptor in normalized:
+                    current = str(descriptor.get("item_key") or "")
+                    if counts.get(current, 0) <= 1 or not descriptor.get("direct"):
+                        continue
+                    descriptor["item_key"] = source_item_key(
+                        original_url=result.original_url,
+                        resolver_method=result.method,
+                        metadata=None,
+                        resolved_url=str(descriptor.get("url") or ""),
+                        single_item=False,
+                    )
+
+        def aggregate(key):
+            values = [item[key] for item in normalized]
+            return values[0] if all(value is values[0] for value in values) else None
+        self._status_callback("Host signature confirmed")
+        return replace(result, media_items=tuple(normalized),
+                       entries=tuple(normalized) if result.is_grouped else result.entries,
+                       has_audio=aggregate("has_audio"), has_video=aggregate("has_video"),
+                       available_formats=normalized[0]["available_formats"] if len(normalized) == 1 else result.available_formats,
+                       capability_evidence=tuple(dict.fromkeys(e for item in normalized for e in item["capability_evidence"])))
+
+    def _inspect_capabilities(self, item: dict, result: ResolvedSource) -> tuple[dict, str]:
+        target = str(item.get("url") or result.resolved_url or result.original_url)
+        if not is_probable_url(target):
+            return {}, "no inspectable URL"
+        direct = bool(item.get("direct")) or result.method in {"direct-media", "hls", "dash"}
+        if direct:
+            executable = self._which("ffprobe")
+            if not executable:
+                return {}, "ffprobe unavailable"
+            headers = dict(result.request_headers)
+            metadata = item.get("metadata") or {}
+            for key in ("http_headers", "headers", "_http_headers"):
+                raw_headers = metadata.get(key)
+                if isinstance(raw_headers, dict):
+                    headers.update(raw_headers)
+            for key, name in (("referer", "Referer"), ("referrer", "Referer"), ("user_agent", "User-Agent")):
+                if metadata.get(key):
+                    headers.setdefault(name, metadata[key])
+            if isinstance(metadata.get("cookies"), dict):
+                headers.setdefault("Cookie", "; ".join(f"{k}={v}" for k, v in metadata["cookies"].items()))
+            request = urllib.request.Request(target)
+            self._cookie_jar.add_cookie_header(request)
+            if request.get_header("Cookie"):
+                headers.setdefault("Cookie", request.get_header("Cookie"))
+            args = [executable, "-v", "error", "-rw_timeout", "15000000",
+                    "-analyzeduration", "5000000", "-probesize", "5000000"]
+            safe_headers = [(str(k), str(v)) for k, v in headers.items()
+                            if "\r" not in str(k) + str(v) and "\n" not in str(k) + str(v)]
+            if safe_headers:
+                args += ["-headers", "".join(f"{k}: {v}\r\n" for k, v in safe_headers)]
+            args += ["-show_streams", "-show_format", "-of", "json", target]
+        else:
+            executable = self._which("yt-dlp")
+            if not executable or self._which("deno") is None:
+                return {}, "metadata inspection runtime unavailable"
+            args = [executable, *ytdlp_runtime_args(), "--no-playlist", "--dump-single-json", "--no-warnings", "--no-colors",
+                    *self._ytdlp_context_args(target, result.headers, result.cookie_file), target]
+        try:
+            code, output, _diagnostics = self._capture(args)
+            if code != 0:
+                return {}, "stream inspection inconclusive"
+            payload = json.loads(_output_text(output))
+            return (payload, "stream inspection completed") if isinstance(payload, dict) else ({}, "invalid inspection metadata")
+        except (OSError, ValueError, TypeError):
+            return {}, "stream inspection inconclusive"
+
+    def _resolve(
+        self,
+        profiles: Iterable[DownloadProfile],
+        url: str,
+        mode: str,
+    ) -> ResolvedSource:
+        original_url = str(url or "").strip()
+        if not is_probable_url(original_url):
+            return ResolvedSource(
+                success=False,
+                state=ResolutionState.INVALID_URL,
+                original_url=original_url,
+                error=_failure_message(ResolutionState.INVALID_URL),
+            )
+
+        profile_list = list(profiles)
+        checked: list[str] = []
+        diagnostics: list[ResolverDiagnostic] = []
+        self._status_callback("Probing beyond the veil")
+
+        direct_kind = self._kind_from_url(original_url)
+        if direct_kind:
+            direct = self._resolve_direct_candidate(
+                profile_list,
+                original_url,
+                original_url,
+                direct_kind,
+                tuple(checked),
+                tuple(diagnostics),
+            )
+            if isinstance(direct, ResolvedSource):
+                return direct
+            diagnostics.append(direct)
+
+        for profile in profile_list:
+            if self._cancel_check():
+                return self._failure_result(original_url, checked, diagnostics, ResolutionState.CANCELLED)
+            if not profile.enabled:
+                continue
+            checked.append(profile.name)
+
+            if not profile.supports_mode(mode):
+                diagnostics.append(ResolverDiagnostic(profile.handler, ResolutionState.UNSUPPORTED, f"{mode} is disabled"))
+                continue
+
+            executable = self._which(profile.handler)
+            if executable is None:
+                diagnostics.append(ResolverDiagnostic(profile.handler, ResolutionState.RUNTIME_FAILURE, f"{profile.handler} is not installed in the Ghostblood sandbox"))
+                return self._failure_result(
+                    original_url, checked, diagnostics, ResolutionState.RUNTIME_FAILURE
+                )
+            if profile.handler == "yt-dlp" and self._which("deno") is None:
+                diagnostics.append(ResolverDiagnostic(
+                    profile.handler,
+                    ResolutionState.SOURCE_FAILED,
+                    "Ghostblood's private Deno runtime is missing. Run update to repair the sandbox.",
+                ))
+                continue
+
+            if profile.handler == "yt-dlp":
+                result = self._resolve_ytdlp(profile, executable, original_url, tuple(checked), tuple(diagnostics))
+            elif profile.handler == "gallery-dl":
+                result = self._resolve_gallery_dl(profile, executable, original_url, tuple(checked), tuple(diagnostics))
+            else:
+                result = ResolverDiagnostic(profile.handler, ResolutionState.SOURCE_FAILED, "unknown resolver method")
+
+            if isinstance(result, ResolvedSource):
+                return result
+            diagnostics.append(result)
+            if result.state is ResolutionState.RUNTIME_FAILURE:
+                return self._failure_result(
+                    original_url, checked, diagnostics, ResolutionState.RUNTIME_FAILURE
+                )
+
+        if self._cancel_check():
+            return self._failure_result(original_url, checked, diagnostics, ResolutionState.CANCELLED)
+
+        self._status_callback("Probing beyond the veil")
+        embedded = self._resolve_embedded(
+            profile_list,
+            original_url,
+            original_url,
+            depth=0,
+            visited=set(),
+            checked=tuple(checked),
+            diagnostics=tuple(diagnostics),
+        )
+        self._persist_cookies()
+        if isinstance(embedded, ResolvedSource):
+            return embedded
+        if embedded is not None:
+            diagnostics.append(embedded)
+
+        state = self._strongest_failure(diagnostics)
+        return self._failure_result(original_url, checked, diagnostics, state)
+
+    def _resolve_ytdlp(
+        self,
+        profile: DownloadProfile,
+        executable: str,
+        url: str,
+        checked: tuple[str, ...],
+        diagnostics: tuple[ResolverDiagnostic, ...],
+        request_headers: dict[str, str] | None = None,
+    ) -> ResolvedSource | ResolverDiagnostic:
+        cookie_path = self._session_store.usable_cookie_file(url) if self._session_store is not None else None
+        args = [
+            executable,
+            *ytdlp_runtime_args(),
+            "--flat-playlist",
+            "--dump-single-json",
+            "--no-warnings",
+            "--no-colors",
+        ]
+        args.extend(
+            self._ytdlp_context_args(
+                url,
+                request_headers or {},
+                str(cookie_path or ""),
+            )
+        )
+        args.append(url)
+        code, output, stderr = self._capture(args)
+        if self._cancel_check():
+            return ResolverDiagnostic(profile.handler, ResolutionState.CANCELLED, "cancelled")
+        if code != 0:
+            detail = self._capture_detail(output, stderr, "source inspection failed")[:220]
+            return ResolverDiagnostic(profile.handler, classify_resolution_failure(detail), detail)
+
+        try:
+            payload = json.loads(_output_text(output))
+        except json.JSONDecodeError:
+            return ResolverDiagnostic(profile.handler, ResolutionState.SOURCE_FAILED, "source metadata was not valid JSON")
+        if not isinstance(payload, dict):
+            return ResolverDiagnostic(profile.handler, ResolutionState.SOURCE_FAILED, "source metadata was not valid")
+
+        try:
+            resolved = _ytdlp_result(
+                profile=profile,
+                original_url=url,
+                payload=payload,
+                checked=checked,
+                diagnostics=diagnostics,
+                cookie_file=str(cookie_path or ""),
+            )
+            if request_headers:
+                merged_headers = _merge_headers(request_headers, resolved.headers)
+                resolved = replace(
+                    resolved,
+                    request_headers=tuple(
+                        sorted(merged_headers.items(), key=lambda item: item[0].casefold())
+                    ),
+                )
+            return resolved
+        except PermissionError as exc:
+            return ResolverDiagnostic(profile.handler, ResolutionState.DRM_PROTECTED, str(exc))
+        except ValueError as exc:
+            return ResolverDiagnostic(profile.handler, ResolutionState.MEDIA_UNAVAILABLE, str(exc))
+
+    def _resolve_gallery_dl(
+        self,
+        profile: DownloadProfile,
+        executable: str,
+        url: str,
+        checked: tuple[str, ...],
+        diagnostics: tuple[ResolverDiagnostic, ...],
+    ) -> ResolvedSource | ResolverDiagnostic:
+        code, output, stderr = self._capture(
+            [
+                executable,
+                "--no-input",
+                "-o",
+                "output.private=true",
+                "--resolve-json",
+                url,
+            ]
+        )
+        if self._cancel_check():
+            return ResolverDiagnostic(profile.handler, ResolutionState.CANCELLED, "cancelled")
+        if code != 0:
+            initial_detail = self._capture_detail(
+                output, stderr, "source inspection failed"
+            )[:220]
+            if classify_resolution_failure(initial_detail) is ResolutionState.RUNTIME_FAILURE:
+                return ResolverDiagnostic(
+                    profile.handler, ResolutionState.RUNTIME_FAILURE, initial_detail
+                )
+
+        # Structured JSON is always parsed from stdout only. gallery-dl warnings
+        # and diagnostics stay on stderr and cannot invalidate otherwise valid
+        # machine output. A direct URL is useful evidence, but it is not a
+        # prerequisite for handler-backed execution.
+        records = _gallery_metadata_records(output) if code == 0 else []
+        handler_backed = not records
+        if handler_backed and code != 0:
+            # Restore the original handler-authority rule: if gallery-dl can
+            # successfully simulate the source, Ghostblood may stage the
+            # original URL through gallery-dl even when preflight cannot
+            # enumerate a direct media URL. Final staging reconciliation and
+            # ffprobe verification remain the safety boundary.
+            fallback_code, fallback_output, fallback_stderr = self._capture(
+                [
+                    executable,
+                    "--no-input",
+                    "-o",
+                    "output.private=true",
+                    "--simulate",
+                    url,
+                ]
+            )
+            if self._cancel_check():
+                return ResolverDiagnostic(profile.handler, ResolutionState.CANCELLED, "cancelled")
+            if fallback_code != 0:
+                detail = self._capture_detail(
+                    fallback_output,
+                    fallback_stderr,
+                    self._capture_detail(output, stderr, "source inspection failed"),
+                )[:220]
+                return ResolverDiagnostic(
+                    profile.handler, classify_resolution_failure(detail), detail
+                )
+
+        metadata = records[0] if records else {}
+        media_title = _gallery_metadata_text(
+            metadata, "title", "filename", "file_name", "name"
+        )
+        artist_name = _gallery_metadata_text(
+            metadata,
+            "artist",
+            "uploader",
+            "author",
+            "creator",
+            "username",
+            "user",
+            "account",
+            "channel",
+            "owner",
+        )
+        media_items = (
+            tuple(
+                {
+                    "url": str(record.get("_resolved_media_url") or url),
+                    "metadata": record,
+                    "direct": True,
+                    # Keep gallery-dl as the execution authority for media it
+                    # resolved. Exact per-item execution is constrained later by
+                    # the same 1-based file range emitted here, so Ghostblood no
+                    # longer has to hand gallery-owned URLs to yt-dlp merely to
+                    # prevent a collection-wide download.
+                    "execution_profile_id": profile.id,
+                    "handler_source_url": url,
+                    "handler_item_index": index,
+                }
+                for index, record in enumerate(records, 1)
+            )
+            if records
+            else (
+                {
+                    "url": url,
+                    "metadata": {},
+                    "direct": False,
+                    "handler_backed": True,
+                    "execution_profile_id": profile.id,
+                    "handler_source_url": url,
+                    "handler_item_index": 0,
+                },
+            )
+        )
+        return ResolvedSource(
+            success=True,
+            state=ResolutionState.DOWNLOADABLE,
+            original_url=url,
+            resolved_url=url,
+            method=profile.handler,
+            profile_id=profile.id,
+            profile_name=profile.name,
+            source_title=media_title,
+            media_title=media_title,
+            artist_name=artist_name,
+            media_items=media_items,
+            is_grouped=len(media_items) > 1,
+            checked_methods=checked,
+            diagnostics=diagnostics,
+        )
+
+    def _resolve_embedded(
+        self,
+        profiles: list[DownloadProfile],
+        original_url: str,
+        page_url: str,
+        *,
+        depth: int,
+        visited: set[str],
+        checked: tuple[str, ...],
+        diagnostics: tuple[ResolverDiagnostic, ...],
+        referer: str = "",
+    ) -> ResolvedSource | ResolverDiagnostic | None:
+        if depth > MAX_EMBED_DEPTH or self._pages_fetched >= MAX_EMBED_PAGES:
+            return None
+        canonical = page_url.split("#", 1)[0]
+        if canonical in visited:
+            return None
+        visited.add(canonical)
+        if self._cancel_check():
+            return ResolverDiagnostic("embedded-media", ResolutionState.CANCELLED, "cancelled")
+
+        try:
+            response = self._fetch(page_url, _request_headers_for(page_url, referer), HTML_BYTES_LIMIT)
+        except urllib.error.HTTPError as exc:
+            detail = f"HTTP Error {exc.code}"
+            if exc.code in {401, 403}:
+                state = (
+                    ResolutionState.SESSION_EXPIRED
+                    if _is_temporary_url(page_url)
+                    else ResolutionState.AUTHENTICATION_REQUIRED
+                )
+                return ResolverDiagnostic("embedded-media", state, detail)
+            if exc.code in {404, 410}:
+                return ResolverDiagnostic("embedded-media", ResolutionState.MEDIA_UNAVAILABLE, detail)
+            return ResolverDiagnostic("embedded-media", ResolutionState.NETWORK_FAILURE, detail)
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            return ResolverDiagnostic("embedded-media", ResolutionState.NETWORK_FAILURE, str(exc))
+
+        self._pages_fetched += 1
+        kind = _classify_response(response)
+        if kind in {"hls", "dash", "direct-media"}:
+            return self._resolved_http_source(
+                profiles,
+                original_url,
+                response.url,
+                kind,
+                referer,
+                response,
+                checked,
+                diagnostics,
+            )
+        if kind != "html":
+            return None
+
+        text = response.text
+        if _looks_like_auth_page(text):
+            return ResolverDiagnostic("embedded-media", ResolutionState.AUTHENTICATION_REQUIRED, "page requires authentication")
+
+        parser = _MediaHTMLParser()
+        try:
+            parser.feed(text)
+        except Exception:
+            pass
+
+        raw_media = [*parser.media]
+        for script in parser.scripts:
+            raw_media.extend(_script_media_urls(script))
+        raw_media.extend(_script_media_urls(text))
+
+        seen_candidates: set[str] = set()
+        for raw in raw_media:
+            candidate = urljoin(response.url, html.unescape(raw.strip()))
+            if not is_probable_url(candidate) or candidate in seen_candidates:
+                continue
+            seen_candidates.add(candidate)
+            kind_hint = self._kind_from_url(candidate)
+            result = self._resolve_direct_candidate(
+                profiles,
+                original_url,
+                candidate,
+                kind_hint,
+                checked,
+                diagnostics,
+                referer=response.url,
+            )
+            if isinstance(result, ResolvedSource):
+                return result
+            if result.state in {ResolutionState.DRM_PROTECTED, ResolutionState.AUTHENTICATION_REQUIRED}:
+                return result
+
+        for raw in parser.frames:
+            frame = urljoin(response.url, html.unescape(raw.strip()))
+            if not is_probable_url(frame):
+                continue
+
+            engine_result = self._resolve_embedded_frame_with_engines(
+                profiles, original_url, frame, checked, diagnostics, response.url
+            )
+            if isinstance(engine_result, ResolvedSource):
+                return engine_result
+            if isinstance(engine_result, ResolverDiagnostic) and engine_result.state in {
+                ResolutionState.DRM_PROTECTED,
+                ResolutionState.AUTHENTICATION_REQUIRED,
+            }:
+                return engine_result
+
+            result = self._resolve_embedded(
+                profiles,
+                original_url,
+                frame,
+                depth=depth + 1,
+                visited=visited,
+                checked=checked,
+                diagnostics=diagnostics,
+                referer=response.url,
+            )
+            if isinstance(result, ResolvedSource):
+                return result
+            if isinstance(result, ResolverDiagnostic) and result.state in {
+                ResolutionState.DRM_PROTECTED,
+                ResolutionState.AUTHENTICATION_REQUIRED,
+            }:
+                return result
+
+        dynamic_result = self._resolve_dynamic_media(
+            profiles,
+            original_url,
+            response.url,
+            checked,
+            diagnostics,
+            referer=referer,
+        )
+        if isinstance(dynamic_result, (ResolvedSource, ResolverDiagnostic)):
+            return dynamic_result
+
+        return ResolverDiagnostic("embedded-media", ResolutionState.UNSUPPORTED, "no embedded media source was found")
+
+    def _resolve_dynamic_media(
+        self,
+        profiles: list[DownloadProfile],
+        original_url: str,
+        page_url: str,
+        checked: tuple[str, ...],
+        diagnostics: tuple[ResolverDiagnostic, ...],
+        *,
+        referer: str = "",
+    ) -> ResolvedSource | ResolverDiagnostic | None:
+        callback = self._dynamic_discover_callback
+        canonical = page_url.split("#", 1)[0]
+        if callback is None or canonical in self._dynamic_pages_observed:
+            return None
+        if len(self._dynamic_pages_observed) >= MAX_DYNAMIC_DISCOVERY_PAGES:
+            return None
+        if self._cancel_check():
+            return ResolverDiagnostic("dynamic-media", ResolutionState.CANCELLED, "cancelled")
+
+        self._dynamic_pages_observed.add(canonical)
+        headers = _request_headers_for(page_url, referer)
+        cookie_request = urllib.request.Request(page_url)
+        self._cookie_jar.add_cookie_header(cookie_request)
+        if cookie_request.get_header("Cookie"):
+            headers.setdefault("Cookie", str(cookie_request.get_header("Cookie")))
+
+        self._status_callback("Delving beyond the veil")
+        try:
+            candidates = callback(page_url, headers, DYNAMIC_DISCOVERY_TIMEOUT_MS)
+        except Exception as exc:
+            detail = str(exc).strip() or exc.__class__.__name__
+            return ResolverDiagnostic(
+                "dynamic-media",
+                ResolutionState.SOURCE_FAILED,
+                f"dynamic media discovery failed: {detail[:180]}",
+            )
+
+        if self._cancel_check():
+            return ResolverDiagnostic("dynamic-media", ResolutionState.CANCELLED, "cancelled")
+        if not candidates:
+            return ResolverDiagnostic(
+                "dynamic-media",
+                ResolutionState.UNSUPPORTED,
+                "runtime observation found no downloadable media request",
+            )
+
+        seen: set[str] = set()
+        resolved_targets: list[tuple[ResolvedSource, dict[str, Any]]] = []
+        protected_result: ResolverDiagnostic | None = None
+        for candidate in candidates[:MAX_DYNAMIC_TARGETS]:
+            target = str(candidate.url or "").strip()
+            if not is_probable_url(target) or target in seen:
+                continue
+            seen.add(target)
+            candidate_referer = str(candidate.referer or page_url).strip()
+            if not is_probable_url(candidate_referer):
+                candidate_referer = page_url
+            kind_hint = self._kind_from_url(target)
+            result = self._resolve_direct_candidate(
+                profiles,
+                original_url,
+                target,
+                kind_hint,
+                checked,
+                diagnostics,
+                referer=candidate_referer,
+            )
+            if isinstance(result, ResolvedSource):
+                descriptor = self._describe_dynamic_target(candidate, result, page_url)
+                resolved_targets.append((result, descriptor))
+                continue
+            if result.state in {
+                ResolutionState.DRM_PROTECTED,
+                ResolutionState.AUTHENTICATION_REQUIRED,
+                ResolutionState.SESSION_EXPIRED,
+            }:
+                protected_result = protected_result or result
+
+        if resolved_targets:
+            grouped: dict[tuple[Any, ...], list[tuple[ResolvedSource, dict[str, Any]]]] = {}
+            order: list[tuple[Any, ...]] = []
+            for pair in resolved_targets:
+                identity = _dynamic_target_identity(pair[1])
+                if identity not in grouped:
+                    grouped[identity] = []
+                    order.append(identity)
+                grouped[identity].append(pair)
+
+            logical_targets: list[tuple[ResolvedSource, dict[str, Any]]] = []
+            for identity in order:
+                variants = grouped[identity]
+                chosen_result, chosen_descriptor = max(
+                    variants,
+                    key=lambda pair: _dynamic_variant_rank(pair[1]),
+                )
+                variant_descriptors = tuple(
+                    {
+                        "url": str(descriptor.get("url") or ""),
+                        "method": str(descriptor.get("method") or ""),
+                        "width": descriptor.get("width"),
+                        "height": descriptor.get("height"),
+                        "resolution": str(descriptor.get("resolution") or ""),
+                        "available_formats": tuple(descriptor.get("available_formats") or ()),
+                    }
+                    for _result, descriptor in variants
+                )
+                chosen_descriptor = {
+                    **chosen_descriptor,
+                    "variant_count": len(variants),
+                    "variants": variant_descriptors,
+                }
+                logical_targets.append((chosen_result, chosen_descriptor))
+
+            primary_result, _primary_descriptor = max(
+                logical_targets,
+                key=lambda pair: _dynamic_primary_rank(pair[1]),
+            )
+            dynamic_diagnostic = ResolverDiagnostic(
+                "dynamic-media",
+                ResolutionState.DOWNLOADABLE,
+                (
+                    f"runtime observation resolved {len(logical_targets)} distinct "
+                    f"downloadable target(s) from {len(resolved_targets)} media candidate(s)"
+                ),
+            )
+            return replace(
+                primary_result,
+                target_candidates=tuple(descriptor for _result, descriptor in logical_targets),
+                requires_target_selection=len(logical_targets) > 1,
+                diagnostics=(*primary_result.diagnostics, dynamic_diagnostic),
+            )
+
+        if protected_result is not None:
+            return protected_result
+
+        return ResolverDiagnostic(
+            "dynamic-media",
+            ResolutionState.UNSUPPORTED,
+            "runtime-observed requests did not resolve to downloadable media",
+        )
+
+    def _describe_dynamic_target(
+        self,
+        candidate: DynamicMediaCandidate,
+        result: ResolvedSource,
+        page_url: str,
+    ) -> dict[str, Any]:
+        item = dict(
+            (result.media_items or result.entries or ({"url": result.resolved_url},))[0]
+        )
+        metadata = dict(item.get("metadata") or {})
+        if candidate.title and not metadata.get("title"):
+            metadata["title"] = candidate.title
+        if candidate.thumbnail and not metadata.get("thumbnail"):
+            metadata["thumbnail"] = candidate.thumbnail
+        if candidate.duration_seconds is not None and not metadata.get("duration"):
+            metadata["duration"] = candidate.duration_seconds
+        if candidate.width and not metadata.get("width"):
+            metadata["width"] = candidate.width
+        if candidate.height and not metadata.get("height"):
+            metadata["height"] = candidate.height
+        if candidate.referer:
+            metadata.setdefault("referer", candidate.referer)
+
+        capabilities = normalize_capabilities(metadata)
+        duration = _metadata_duration(metadata)
+        width, height = _metadata_dimensions(metadata)
+        needs_probe = (
+            capabilities.has_audio is None
+            or capabilities.has_video is None
+            or duration is None
+            or (capabilities.has_video is not False and (not width or not height))
+        )
+        inspection = "runtime metadata sufficient"
+        if needs_probe:
+            extra, inspection = self._inspect_capabilities(
+                {**item, "metadata": metadata, "direct": True},
+                result,
+            )
+            if extra:
+                metadata.update(extra)
+                capabilities = normalize_capabilities(metadata)
+                duration = _metadata_duration(metadata)
+                width, height = _metadata_dimensions(metadata)
+
+        title = _metadata_title(metadata) or candidate.title or result.media_title
+        thumbnail = _metadata_thumbnail(metadata) or candidate.thumbnail
+        formats = _normalized_formats(metadata) or result.available_formats
+        manifest_role = str(metadata.get("manifest_role") or "")
+        target_url = str(item.get("url") or result.resolved_url or candidate.url).strip()
+        return {
+            "url": target_url,
+            "page_url": page_url,
+            "title": str(title or "").strip(),
+            "thumbnail": str(thumbnail or "").strip(),
+            "duration_seconds": duration,
+            "width": width,
+            "height": height,
+            "resolution": f"{width}x{height}" if width and height else "",
+            "has_audio": capabilities.has_audio,
+            "has_video": capabilities.has_video,
+            "capability_evidence": capabilities.evidence,
+            "capability_inspection": inspection,
+            "method": result.method,
+            "profile_id": result.profile_id,
+            "profile_name": result.profile_name,
+            "protocol": result.protocol,
+            "available_formats": formats,
+            "request_headers": result.request_headers,
+            "cookie_file": result.cookie_file,
+            "temporary_source": result.temporary_source,
+            "content_type": str(metadata.get("content_type") or ""),
+            "extension": str(metadata.get("extension") or metadata.get("ext") or _path_extension(target_url)),
+            "manifest_role": manifest_role,
+            "discovery_source": candidate.source,
+            "discovery_score": candidate.score,
+            "group_key": candidate.group_key,
+            "metadata": metadata,
+        }
+
+    def _resolve_embedded_frame_with_engines(
+        self,
+        profiles: list[DownloadProfile],
+        original_url: str,
+        frame_url: str,
+        checked: tuple[str, ...],
+        diagnostics: tuple[ResolverDiagnostic, ...],
+        referer: str,
+    ) -> ResolvedSource | ResolverDiagnostic | None:
+        for profile in profiles:
+            if not profile.enabled or self._which(profile.handler) is None:
+                continue
+            if profile.handler == "yt-dlp":
+                result = self._resolve_ytdlp(
+                    profile,
+                    str(self._which(profile.handler)),
+                    frame_url,
+                    checked,
+                    diagnostics,
+                    request_headers=_request_headers_for(frame_url, referer),
+                )
+            elif profile.handler == "gallery-dl":
+                result = self._resolve_gallery_dl(
+                    profile,
+                    str(self._which(profile.handler)),
+                    frame_url,
+                    checked,
+                    diagnostics,
+                )
+            else:
+                continue
+            if isinstance(result, ResolvedSource):
+                return replace(
+                    result,
+                    original_url=original_url,
+                    method="embedded-media",
+                    temporary_source=(
+                        result.temporary_source or _is_temporary_url(result.resolved_url)
+                    ),
+                )
+            if result.state in {ResolutionState.DRM_PROTECTED, ResolutionState.AUTHENTICATION_REQUIRED}:
+                return result
+        return None
+
+    def _resolve_direct_candidate(
+        self,
+        profiles: list[DownloadProfile],
+        original_url: str,
+        candidate_url: str,
+        kind_hint: str,
+        checked: tuple[str, ...],
+        diagnostics: tuple[ResolverDiagnostic, ...],
+        *,
+        referer: str = "",
+    ) -> ResolvedSource | ResolverDiagnostic:
+        headers = _request_headers_for(candidate_url, referer)
+        try:
+            response = self._fetch(candidate_url, headers, PROBE_BYTES_LIMIT)
+        except urllib.error.HTTPError as exc:
+            detail = f"HTTP Error {exc.code}"
+            if exc.code in {401, 403}:
+                state = (
+                    ResolutionState.SESSION_EXPIRED
+                    if _is_temporary_url(candidate_url)
+                    else ResolutionState.AUTHENTICATION_REQUIRED
+                )
+                return ResolverDiagnostic(kind_hint or "direct-media", state, detail)
+            if exc.code in {404, 410}:
+                return ResolverDiagnostic(kind_hint or "direct-media", ResolutionState.MEDIA_UNAVAILABLE, detail)
+            return ResolverDiagnostic(kind_hint or "direct-media", ResolutionState.NETWORK_FAILURE, detail)
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            return ResolverDiagnostic(kind_hint or "direct-media", ResolutionState.NETWORK_FAILURE, str(exc))
+
+        kind = _classify_response(response)
+        if kind not in {"hls", "dash", "direct-media"}:
+            return ResolverDiagnostic(kind_hint or "direct-media", ResolutionState.UNSUPPORTED, "candidate was not downloadable media")
+        return self._resolved_http_source(
+            profiles,
+            original_url,
+            response.url,
+            kind,
+            referer,
+            response,
+            checked,
+            diagnostics,
+        )
+
+    def _resolved_http_source(
+        self,
+        profiles: list[DownloadProfile],
+        original_url: str,
+        resolved_url: str,
+        kind: str,
+        referer: str,
+        response: FetchResponse,
+        checked: tuple[str, ...],
+        diagnostics: tuple[ResolverDiagnostic, ...],
+    ) -> ResolvedSource | ResolverDiagnostic:
+        body_text = response.body.decode("utf-8", errors="ignore")
+        if kind in {"hls", "dash"} and _manifest_drm(kind, body_text):
+            return ResolverDiagnostic(kind, ResolutionState.DRM_PROTECTED, "manifest declares DRM protected media")
+
+        profile = self._download_profile_for(profiles, "yt-dlp")
+        if profile is None or self._which("yt-dlp") is None:
+            return ResolverDiagnostic(kind, ResolutionState.SOURCE_FAILED, "yt-dlp is not available for resolved streaming media")
+
+        headers = _request_headers_for(resolved_url, referer)
+        self._persist_cookies()
+        cookie_path = self._session_store.usable_cookie_file(resolved_url) if self._session_store is not None else None
+        protocol = {"hls": "m3u8", "dash": "dash", "direct-media": "http"}[kind]
+        manifest_role = ""
+        if kind == "hls":
+            manifest_role = "master" if "#EXT-X-STREAM-INF" in body_text.upper() else "media"
+        return ResolvedSource(
+            success=True,
+            state=ResolutionState.DOWNLOADABLE,
+            original_url=original_url,
+            resolved_url=resolved_url,
+            method=kind,
+            profile_id=profile.id,
+            profile_name=profile.name,
+            protocol=protocol,
+            media_items=({
+                "url": resolved_url,
+                "direct": True,
+                "metadata": {
+                    "content_type": response.content_type,
+                    "manifest_role": manifest_role,
+                },
+            },),
+            request_headers=tuple(sorted(headers.items(), key=lambda item: item[0].casefold())),
+            cookie_file=str(cookie_path or ""),
+            temporary_source=_is_temporary_url(resolved_url),
+            checked_methods=checked,
+            diagnostics=diagnostics,
+        )
+
+    def _fetch(self, url: str, headers: dict[str, str], limit: int) -> FetchResponse:
+        if self._fetch_callback is not None:
+            return self._fetch_callback(url, headers, limit)
+        request_headers = dict(headers)
+        if limit <= PROBE_BYTES_LIMIT:
+            request_headers.setdefault("Range", f"bytes=0-{max(0, limit - 1)}")
+        request = urllib.request.Request(url, headers=request_headers, method="GET")
+        try:
+            with self._opener.open(request, timeout=20) as response:
+                body = response.read(limit)
+                response_headers = tuple((str(name), str(value)) for name, value in response.headers.items())
+                content_type = response.headers.get_content_type() if response.headers else ""
+                return FetchResponse(
+                    url=str(response.geturl() or url),
+                    status=int(getattr(response, "status", 200) or 200),
+                    content_type=str(content_type or ""),
+                    body=body,
+                    headers=response_headers,
+                )
+        finally:
+            self._persist_cookies()
+
+    def _persist_cookies(self) -> None:
+        if self._session_store is None:
+            return
+        try:
+            self._session_store.save_cookie_jar(self._cookie_jar)
+        except OSError:
+            pass
+
+    def _ytdlp_context_args(self, url: str, headers: dict[str, str], cookie_file: str = "") -> list[str]:
+        args: list[str] = []
+        chosen_cookie = cookie_file
+        if not chosen_cookie and self._session_store is not None:
+            stored = self._session_store.usable_cookie_file(url)
+            chosen_cookie = str(stored or "")
+        if chosen_cookie:
+            args.extend(["--cookies", chosen_cookie])
+        for name, value in headers.items():
+            if not str(name).strip() or value is None:
+                continue
+            args.extend(["--add-headers", f"{name}:{value}"])
+        return args
+
+    @staticmethod
+    def _kind_from_url(url: str) -> str:
+        extension = _path_extension(url)
+        if extension in _HLS_EXTENSIONS:
+            return "hls"
+        if extension in _DASH_EXTENSIONS:
+            return "dash"
+        if extension in _DIRECT_MEDIA_EXTENSIONS:
+            return "direct-media"
+        return ""
+
+    @staticmethod
+    def _download_profile_for(profiles: list[DownloadProfile], handler: str) -> DownloadProfile | None:
+        return next((profile for profile in profiles if profile.enabled and profile.handler == handler), None)
+
+    @staticmethod
+    def _strongest_failure(diagnostics: list[ResolverDiagnostic]) -> ResolutionState:
+        if not diagnostics:
+            return ResolutionState.SOURCE_FAILED
+        return max((item.state for item in diagnostics), key=_failure_priority)
+
+    @staticmethod
+    def _failure_result(
+        original_url: str,
+        checked: list[str],
+        diagnostics: list[ResolverDiagnostic],
+        state: ResolutionState,
+    ) -> ResolvedSource:
+        details = [f"{item.method}: {item.detail}" for item in diagnostics if item.detail]
+        message = _failure_message(state)
+        if details and state is not ResolutionState.CANCELLED:
+            message = f"{message}\n\n" + "\n".join(details)
+        return ResolvedSource(
+            success=False,
+            state=state,
+            original_url=original_url,
+            checked_methods=tuple(checked),
+            diagnostics=tuple(diagnostics),
+            error=message,
+        )

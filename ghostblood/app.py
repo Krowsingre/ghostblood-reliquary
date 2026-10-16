@@ -1,0 +1,274 @@
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from PySide6.QtCore import QSettings, QTimer
+from PySide6.QtWidgets import QApplication
+
+from .config import APP_NAME, ORGANIZATION_NAME, WINDOW
+from .launch import LaunchScreen, StartupRuntimeWorker
+from .paths import AppPaths, resource_root
+from .window import GhostbloodWindow
+
+
+PAGE_CHOICES = ("home", "preferences", "guide", "downloads")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Ghostblood Reliquary application")
+    parser.add_argument(
+        "--page",
+        choices=PAGE_CHOICES,
+        default="home",
+        help="Open a specific internal page for development testing.",
+    )
+    parser.add_argument(
+        "--smoke-test",
+        action="store_true",
+        help="Open, exercise the interface, and close automatically.",
+    )
+    parser.add_argument(
+        "--preview-page",
+        action="store_true",
+        help="Open the Preview page for development testing.",
+    )
+    parser.add_argument(
+        "--screenshot",
+        metavar="PATH",
+        help="Save an application screenshot and close.",
+    )
+    return parser
+
+
+def _saved_scale(settings: QSettings) -> float:
+    try:
+        value = float(settings.value("window/scale", 1.0))
+    except (TypeError, ValueError):
+        value = 1.0
+    return max(WINDOW.min_scale, min(WINDOW.max_scale, value))
+
+
+def run(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+
+    QApplication.setOrganizationName(ORGANIZATION_NAME)
+    QApplication.setApplicationName(APP_NAME)
+    QApplication.setStyle("Fusion")
+
+    app = QApplication(sys.argv[:1])
+    app.setQuitOnLastWindowClosed(True)
+    from .dynamic_media import install_dynamic_media_discovery
+
+    dynamic_media = install_dynamic_media_discovery(app)
+    app._ghostblood_dynamic_media = dynamic_media
+
+    # Lightweight storage discovery happens before the launch surface so the
+    # launch uses the same saved interface scale as the main GUI. All runtime
+    # preparation and main-window construction are then reflected by real
+    # startup progress on the launch screen.
+    try:
+        paths = AppPaths.create()
+    except Exception as exc:
+        # Storage discovery happens before the normal startup worker. If that
+        # boundary itself is unavailable, still show the packaged launch surface
+        # and keep Home closed rather than terminating invisibly in the terminal.
+        launch = LaunchScreen(resource_root() / "data", 1.0)
+        launch.show()
+        launch.raise_()
+        launch.activateWindow()
+        launch.set_startup_failure(
+            f"Storage preparation failed: {str(exc) or exc.__class__.__name__}"
+        )
+        return app.exec()
+
+    settings = QSettings(
+        str(paths.settings / "ghostblood.ini"),
+        QSettings.Format.IniFormat,
+    )
+
+    # Build Home once, before launch is shown. Launch is a transparent child
+    # overlay inside this same native window, so GhostbloodWindow.body remains
+    # the one and only visible background and Windows sees one application window
+    # from startup through final handoff.
+    window = GhostbloodWindow(paths, settings, ready_handlers=set())
+    window.show_page("home")
+    window.prepare_launch_overlay()
+    launch = LaunchScreen(
+        paths.packaged_data,
+        _saved_scale(settings),
+        host_window=window,
+    )
+    launch.begin_stage(0, 3)
+    launch.set_progress(1)
+
+    state: dict[str, object] = {
+        "window": window,
+        "worker": None,
+        "unsealing": False,
+    }
+    app._ghostblood_window = window  # keep an explicit lifetime reference
+
+    window.show()
+    app.processEvents()
+    launch.sync_to_host()
+    window.raise_()
+    launch.show()
+    launch.raise_()
+    launch.activateWindow()
+
+    def startup_progress(value: int) -> None:
+        launch.set_progress(value)
+        app.processEvents()
+
+    def after_main_visible(window: GhostbloodWindow) -> None:
+        # The launch always hands its selected transition radio to the real Home
+        # Audio indicator before Home expands its own function bar. Development
+        # page flags are applied only after that complete handoff.
+        if args.preview_page:
+            window.show_page("preview")
+        else:
+            window.show_page(args.page)
+
+        if args.smoke_test:
+            def exercise() -> None:
+                home = window.pages["home"]
+                home.url_bar.setText("https://example.com/media")  # type: ignore[attr-defined]
+                home.audio_radio.setChecked(True)  # type: ignore[attr-defined]
+
+                preferences = window.pages["preferences"]
+                for section in ("general", "downloads", "maintenance", "info"):
+                    preferences.show_section(section)  # type: ignore[attr-defined]
+
+                preferences.show_guide_info_panel("whats_new")  # type: ignore[attr-defined]
+                for topic in (
+                    "Getting Started",
+                    "Audio Downloads",
+                    "Video Downloads",
+                    "Troubleshooting",
+                ):
+                    preferences._update_guide_copy(topic)  # type: ignore[attr-defined]
+                preferences.show_section("downloads")  # type: ignore[attr-defined]
+
+                for page in PAGE_CHOICES:
+                    window.show_page(page)
+
+                window.open_preview_page()
+                window.toggle_preview_page()
+                window.close()
+
+            QTimer.singleShot(100, exercise)
+
+        if args.screenshot:
+            output = Path(args.screenshot).resolve()
+
+            def capture() -> None:
+                output.parent.mkdir(parents=True, exist_ok=True)
+                window.grab().save(str(output))
+                window.close()
+
+            QTimer.singleShot(350, capture)
+
+    def unseal() -> None:
+        if state["unsealing"]:
+            return
+        window = state.get("window")
+        if not isinstance(window, GhostbloodWindow) or not launch.progress_bar.is_ready:
+            return
+        state["unsealing"] = True
+
+        home = window.pages["home"]
+        # Start the footer disintegration at the click boundary, before Home chrome
+        # can render. This prevents even one frame of static Home version text from
+        # appearing beneath the source inscription before the particle handoff.
+        launch.begin_footer_version_morph()
+        app.processEvents()
+
+        # The real BodySurface has been visible since launch began. Reveal only
+        # Home's chrome/page layer beneath the transparent launch overlay; the
+        # background widget itself is never replaced, hidden, faded, or copied.
+        window.reveal_launch_handoff_chrome()
+        app.processEvents()
+        # Recapture live Home geometry after its chrome becomes visible.
+        home.refresh_launch_handoff_targets()  # type: ignore[attr-defined]
+        radio_in_window = home.launch_audio_radio_center_in(window)  # type: ignore[attr-defined]
+        radio_global_center = window.mapToGlobal(radio_in_window)
+        launch.raise_()
+
+        # The centered launch button contracts into a selected radio, moves to
+        # this exact normal Audio position, becomes that live Audio indicator,
+        # and only then does Home's real function bar expand outward from it.
+
+        start_minimized = (
+            args.page == "home"
+            and not args.preview_page
+            and not args.smoke_test
+            and not args.screenshot
+            and settings.value("startup/start_minimized", False, type=bool)
+        )
+
+        def finish_transition() -> None:
+            if start_minimized:
+                window.showMinimized()
+            else:
+                window.raise_()
+                window.activateWindow()
+            after_main_visible(window)
+
+        def begin_home_expansion() -> None:
+            # At this frame the launch overlay already contains the completed
+            # version inscription. Reveal the identical live Home label directly
+            # beneath it, then let the launch overlay disappear with no blink.
+            home.reveal_launch_footer_version()  # type: ignore[attr-defined]
+            home.begin_launch_function_bar_expansion(finish_transition)  # type: ignore[attr-defined]
+
+        launch.begin_retraction(radio_global_center, begin_home_expansion)
+
+    def build_main_window(ready_handlers: object) -> None:
+        launch.begin_stage(94, 99)
+        startup_progress(95)
+        ready = set(ready_handlers if isinstance(ready_handlers, (tuple, list, set)) else ())
+        window.sync_ready_handlers(ready)
+        launch.finish_startup()
+        launch.raise_()
+        launch.activateWindow()
+
+        # Automated development modes still exercise the same launch path. They
+        # wait for the visually interpolated bar to actually reach 100% before
+        # invoking the same Unseal transition a user would.
+        if args.smoke_test or args.screenshot:
+            if launch.progress_bar.is_ready:
+                QTimer.singleShot(80, unseal)
+            else:
+                def auto_unseal() -> None:
+                    QTimer.singleShot(80, unseal)
+
+                launch.progress_bar.ready_reached.connect(auto_unseal)
+
+    def startup_failed(message: str) -> None:
+        launch.set_startup_failure(message)
+        launch.raise_()
+        launch.activateWindow()
+
+    worker = StartupRuntimeWorker(
+        paths,
+        install_initial_components=not (args.smoke_test or args.screenshot),
+    )
+    worker.stage_started.connect(launch.begin_stage)
+    worker.progress_changed.connect(launch.set_progress)
+    worker.stage_completed.connect(launch.complete_stage)
+    worker.completed.connect(build_main_window)
+    worker.failed.connect(startup_failed)
+    state["worker"] = worker
+    app._ghostblood_startup_worker = worker
+
+    def wait_for_startup_worker() -> None:
+        if worker.isRunning():
+            worker.wait()
+
+    app.aboutToQuit.connect(wait_for_startup_worker)
+    launch.unseal_requested.connect(unseal)
+    QTimer.singleShot(0, worker.start)
+
+    return app.exec()

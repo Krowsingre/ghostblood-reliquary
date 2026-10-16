@@ -1,0 +1,29 @@
+GHOSTBLOOD RELIQUARY WINDOWS-NATIVE RELEASE VALIDATION
+
+Run BUILD_AND_TEST_WINDOWS.bat on a 64-bit Windows 10 or Windows 11 development computer.
+
+The script performs the automated Windows stage:
+1. Verifies 64-bit Python and derives the release filename from ghostblood/version.py.
+2. Installs declared application and build dependencies.
+3. Requires yt-dlp, gallery-dl, Deno, FFmpeg, and FFprobe on PATH as developer-only validation fixtures.
+4. Runs the PySide6 GUI/profile suites, the Pass 27 canonical-workflow/runtime-repair suite, the final owned-viewport IExplorerBrowser ownership and desktop-visible-rendering suite, and the real local-media end-to-end suite with strict no-skip enforcement.
+5. Runs source validation and the complete regression suite.
+6. Builds the folder-style Windows application, launches the packaged executable in smoke-test mode, and verifies release contents.
+7. Produces a version-correct distributable ZIP, SHA-256 checksum, validation reports, and build log.
+
+The validation fixtures are never bundled. The final application package intentionally contains no yt-dlp, gallery-dl, Deno, FFmpeg, or FFprobe runtime. Ghostblood's Initial Setup/bootstrap installs those components into the application-data runtime sandbox, and the same sandbox is used whether Ghostblood is launched from source or as the packaged executable.
+
+For v1.2.2 alpha, the successful automated run creates:
+- Ghostblood_Reliquary_v1.2.2_alpha_Windows_x64.zip
+- Ghostblood_Reliquary_v1.2.2_alpha_Windows_x64.zip.sha256
+- windows-native-build.log
+- windows-native-validation\gui-and-profile-tests.json
+- windows-native-validation\pass27-workflow-runtime.json
+- windows-native-validation\pass38-final-explorer-acceptance.json
+- windows-native-validation\native-explorer-browser.json (stable feature-named copy)
+- windows-native-validation\local-media-e2e.json
+
+Automated success does not by itself complete Pass 6. Complete the native GUI, setup, real-site, cancellation, live-recording, playback, and workflow checks in docs\WINDOWS_VALIDATION_PASS6.md before marking the validation pass complete.
+
+For the current Windows Explorer path, use docs\PASS38_FINAL_EXPLORER_ACCEPTANCE.md as the canonical architecture and acceptance checklist. Earlier Explorer pass documents remain historical audit records only. Native Explorer rendering is accepted only after the Pass 38 Windows report and manual visible checks pass.
+For the Pass 24-27 canonical location/runtime repair, also complete docs\PASS27_WORKFLOW_RUNTIME_ACCEPTANCE.md before marking the original browser/Audiochan failure path accepted.
