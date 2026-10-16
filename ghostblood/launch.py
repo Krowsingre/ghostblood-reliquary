@@ -45,12 +45,14 @@ from .function_bar import (
     paint_media_choice_radio_node,
     reliquary_font,
 )
+from .profile_updates import refresh_bundled_profile, set_bundled_profile_root
 from .startup_bootstrap import StartupBootstrapError, perform_startup_bootstrap
 from .version import FOOTER_VERSION
 from .runtime_setup import (
     InitialSetupProgress,
     assess_initial_setup,
-    perform_initial_setup,
+    pending_optional_setup,
+    perform_tolerant_setup,
     record_existing_initial_setup_state,
 )
 
@@ -63,6 +65,7 @@ class StartupRuntimeWorker(QThread):
     progress_changed = Signal(int)
     stage_completed = Signal(int)
     completed = Signal(object)
+    setup_issues = Signal(object)
     failed = Signal(str)
 
     def __init__(
@@ -71,9 +74,11 @@ class StartupRuntimeWorker(QThread):
         parent: QWidget | None = None,
         *,
         install_initial_components: bool = True,
+        offer_optional_tools: bool = True,
     ) -> None:
         super().__init__(parent)
         self.paths = paths
+        self.offer_optional_tools = bool(offer_optional_tools)
         self.install_initial_components = bool(install_initial_components)
 
     def run(self) -> None:
@@ -95,6 +100,7 @@ class StartupRuntimeWorker(QThread):
             self.progress_changed.emit(value)
 
         try:
+            set_bundled_profile_root(Path(self.paths.packaged_data) / "bundled")
             result = perform_startup_bootstrap(self.paths, progress=report)
             self.stage_completed.emit(72)
 
@@ -116,19 +122,50 @@ class StartupRuntimeWorker(QThread):
                     mapped = 72 + round(max(0.0, min(100.0, progress.percent)) * 0.22)
                     self.progress_changed.emit(min(94, mapped))
 
-                setup = perform_initial_setup(
-                    self.paths.app_data,
-                    profiles_file,
-                    progress_callback=setup_progress,
-                )
-                if not setup.success:
-                    detail = setup.message
-                    if setup.state_file is not None:
-                        detail += f"\nInitial Setup state: {setup.state_file}"
-                    self.failed.emit(f"Initial Setup failed: {detail}")
-                    return
-                ready_handlers = setup.assessment.ready_handlers
+                # A missing or failed download never stops the app opening:
+                # each component installs on its own and problems are shown
+                # as a notice after Home appears, with Retry or Continue.
+                try:
+                    # Only yt-dlp is needed before Home. FFmpeg, Deno and
+                    # gallery-dl are offered after Home is showing.
+                    if "yt-dlp" in assessment.ready_handlers:
+                        setup = None
+                        ready_handlers = assessment.ready_handlers
+                    else:
+                        setup = perform_tolerant_setup(
+                            self.paths.app_data,
+                            profiles_file,
+                            progress_callback=setup_progress,
+                            only=("yt-dlp",),
+                        )
+                        ready_handlers = setup.ready_handlers
+                    if setup is not None and setup.failures:
+                        self.setup_issues.emit(setup)
+                    elif self.offer_optional_tools:
+                        offer = pending_optional_setup(
+                            self.paths.app_data,
+                            profiles_file,
+                            core_ready="yt-dlp" in ready_handlers,
+                        )
+                        if offer.failures:
+                            self.setup_issues.emit(offer)
+                except Exception:
+                    ready_handlers = assess_initial_setup(
+                        self.paths.app_data, profiles_file
+                    ).ready_handlers
                 self.progress_changed.emit(94)
+
+            if self.install_initial_components and "yt-dlp" in ready_handlers:
+                # A first install came from the copy shipped with the app, so
+                # look for a newer yt-dlp once. Offline or failed: keep it.
+                try:
+                    refreshed = refresh_bundled_profile(self.paths.app_data)
+                    if refreshed is not None and refreshed.success:
+                        ready_handlers = assess_initial_setup(
+                            self.paths.app_data, profiles_file
+                        ).ready_handlers
+                except Exception:
+                    pass
 
             self.stage_completed.emit(94)
             self.completed.emit(ready_handlers)
@@ -277,6 +314,15 @@ class LaunchProgressBar(FunctionBarSurface):
     _CHANNEL_RIGHT_PX = 680
     _FRAME_TO_BUTTON_WIDTH_RATIO = 1.43
 
+    # Fill speed per 16 ms tick, in percentage points, as (cap, floor, share of
+    # the remaining distance). The bar can never pass the real startup progress;
+    # these only set how quickly it catches up. While a stage is still working
+    # it advances gently; once the work is done it finishes briskly. With no
+    # real work the bar still takes about two seconds, so all three flavor lines
+    # are seen.
+    _OPEN_STAGE_STEP = (0.20, 0.02, 0.03)
+    _CLOSED_STAGE_STEP = (1.00, 0.15, 0.12)
+
     def __init__(self, data_root: Path, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         asset_root = Path(data_root) / "launch" / "v2"
@@ -361,10 +407,12 @@ class LaunchProgressBar(FunctionBarSurface):
 
         remaining = target - self._progress
         if remaining > 0.0005:
-            if self._stage_open and self._hard_floor < 100.0:
-                step = min(0.045, max(0.004, remaining * 0.008))
-            else:
-                step = min(0.30, max(0.055, remaining * 0.060))
+            cap, floor, share = (
+                self._OPEN_STAGE_STEP
+                if self._stage_open and self._hard_floor < 100.0
+                else self._CLOSED_STAGE_STEP
+            )
+            step = min(cap, max(floor, remaining * share))
             self._progress = min(target, self._progress + step)
 
         if self._hard_floor >= 100.0 and self._progress >= 99.82:
@@ -467,6 +515,10 @@ class LaunchActionButton(QWidget):
         super().__init__(parent)
         self._scale = 1.0
         self._flavor_index = 0
+        self._notice = ""
+        self._notice_timer = QTimer(self)
+        self._notice_timer.setSingleShot(True)
+        self._notice_timer.timeout.connect(self.clear_notice)
         self._dot_count = 0
         self._ready = False
         self._unsealing = False
@@ -498,6 +550,18 @@ class LaunchActionButton(QWidget):
         # flavor phrase is currently displayed.
         self._flavor_index = max(0, min(2, int(index)))
         self.update()
+
+    def show_notice(self, message: str, duration_ms: int = 1500) -> None:
+        """Replace the flavor text with a short message while it is live."""
+        self._notice = " ".join(str(message or "").split())
+        self._notice_timer.start(max(300, int(duration_ms)))
+        self.update()
+
+    def clear_notice(self) -> None:
+        self._notice_timer.stop()
+        if self._notice:
+            self._notice = ""
+            self.update()
 
     def set_ready(self) -> None:
         self._selected_radio_mode = False
@@ -547,6 +611,8 @@ class LaunchActionButton(QWidget):
     def _current_phrase(self) -> str:
         if self._failure:
             return self._failure
+        if self._notice:
+            return self._notice
         if self._unsealing:
             return "Unsealing the Reliquary"
         if self._ready:
@@ -660,7 +726,7 @@ class LaunchActionButton(QWidget):
         if self._failure:
             font = reliquary_font(max(10, round(11 * self._scale)), letter_spacing=0.15)
             color = QColor("#D6A9A4")
-        elif self._ready:
+        elif self._ready and not self._notice:
             font = reliquary_font(
                 max(12, round(15 * self._scale)),
                 letter_spacing=max(1.0, 2.2 * self._scale),
@@ -684,7 +750,13 @@ class LaunchActionButton(QWidget):
         # The ellipsis is deliberately excluded from the centered phrase width.
         # Matching right- and left-side groups are anchored to the phrase edges,
         # so 0..3 dots grow outward symmetrically and never move the flavor text.
-        if not self._ready and not self._unsealing and not self._failure and self._dot_count:
+        if (
+            not self._ready
+            and not self._unsealing
+            and not self._failure
+            and not self._notice
+            and self._dot_count
+        ):
             dots = "." * self._dot_count
             gap = max(3, round(4 * self._scale))
             right_x = x + phrase_width + gap
@@ -773,7 +845,13 @@ class FooterDisintegrationLabel(QLabel):
     def _render_text(self, text: str, font: QFont) -> QPixmap:
         if self.width() <= 1 or self.height() <= 1:
             return QPixmap()
-        pixmap = QPixmap(self.size())
+        # Render at the screen's device pixel ratio so the particle text is as
+        # sharp as the static label it settles into on scaled displays.
+        ratio = max(1.0, float(self.devicePixelRatioF()))
+        pixmap = QPixmap(
+            max(1, round(self.width() * ratio)), max(1, round(self.height() * ratio))
+        )
+        pixmap.setDevicePixelRatio(ratio)
         pixmap.fill(Qt.GlobalColor.transparent)
         painter = QPainter(pixmap)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -823,7 +901,7 @@ class FooterDisintegrationLabel(QLabel):
             self._morph_animation = None
             self._morph_active = False
             self.setText(self._target_text)
-            self.setFont(self._target_font)
+            self._apply_target_font(self._target_font)
             self._source_pixmap = QPixmap()
             self._target_pixmap = QPixmap()
             self.update()
@@ -843,8 +921,25 @@ class FooterDisintegrationLabel(QLabel):
         self._source_pixmap = QPixmap()
         self._target_pixmap = QPixmap()
         self.setText(str(target_text))
-        self.setFont(QFont(target_font))
+        self._apply_target_font(QFont(target_font))
         self.update()
+
+    def _apply_target_font(self, font: QFont) -> None:
+        """Make the finished label use the target font even under the app stylesheet.
+
+        The application stylesheet sets ``font-family``/``font-size`` for every
+        widget, which overrides ``setFont``. Without restating the target font in
+        this label's own stylesheet it would fall back to the UI font the moment
+        the morph ends, a visible change from the reformed text.
+        """
+        self.setFont(font)
+        family = font.family().replace("'", "")
+        size = font.pixelSize() if font.pixelSize() > 0 else round(font.pointSizeF() * 96 / 72)
+        weight = 700 if font.weight() >= QFont.Weight.Bold else 400
+        self.setStyleSheet(
+            "color: #77716D; background: transparent; "
+            f"font-family: '{family}'; font-size: {int(size)}px; font-weight: {weight};"
+        )
 
     @staticmethod
     def _clamp01(value: float) -> float:
@@ -873,6 +968,14 @@ class FooterDisintegrationLabel(QLabel):
         disintegration_end = 0.48
         reformation_start = 0.50
 
+        ratio = max(1.0, float(self._source_pixmap.devicePixelRatio()))
+
+        def pixel_rect(rect: QRect) -> QRect:
+            return QRect(
+                round(rect.x() * ratio), round(rect.y() * ratio),
+                max(1, round(rect.width() * ratio)), max(1, round(rect.height() * ratio)),
+            )
+
         for y in range(0, height, tile_h):
             h = min(tile_h, height - y)
             for x in range(0, width, tile_w):
@@ -897,7 +1000,7 @@ class FooterDisintegrationLabel(QLabel):
                     dy = round(direction * drift * (4.0 + seed * 17.0))
                     target_rect = QRect(x + dx, y + dy, w, h)
                     painter.setOpacity(max(0.0, (1.0 - source_break) ** 1.15))
-                    painter.drawPixmap(target_rect, self._source_pixmap, source_rect)
+                    painter.drawPixmap(target_rect, self._source_pixmap, pixel_rect(source_rect))
 
                 # Reformation starts only after the source has fully disintegrated.
                 # Version fragments arrive from the same deterministic field and
@@ -911,7 +1014,7 @@ class FooterDisintegrationLabel(QLabel):
                     dy = round(direction * remaining * (4.0 + seed * 17.0))
                     target_rect = QRect(x + dx, y + dy, w, h)
                     painter.setOpacity(target_form ** 1.10)
-                    painter.drawPixmap(target_rect, self._target_pixmap, source_rect)
+                    painter.drawPixmap(target_rect, self._target_pixmap, pixel_rect(source_rect))
 
         painter.setOpacity(1.0)
         painter.end()
@@ -1250,6 +1353,28 @@ class LaunchScreen(QWidget):
 
     def finish_startup(self) -> None:
         self.progress_bar.finish_startup()
+
+    def show_notice(self, message: str, duration_ms: int = 1500) -> None:
+        """Show a short message in place of the launch bar's flavor text."""
+        self.launch_button.show_notice(message, duration_ms)
+
+    def advance_tab(self, backward: bool = False) -> bool:
+        """Tab through the launch screen: close icon, the ready button, then none."""
+        stops = [self.launch_bar.title_bar.close_button]
+        if self.launch_button.is_ready:
+            stops.append(self.launch_button)
+        focus = QApplication.focusWidget()
+        index = stops.index(focus) if focus in stops else None
+        if index is None:
+            target = stops[-1] if backward else stops[0]
+        elif (backward and index == 0) or (not backward and index == len(stops) - 1):
+            if focus is not None:
+                focus.clearFocus()
+            return True
+        else:
+            target = stops[index + (-1 if backward else 1)]
+        target.setFocus(Qt.FocusReason.TabFocusReason)
+        return True
 
     def set_startup_failure(self, detail: str) -> None:
         self.launch_bar.show_failure("The Reliquary could not be invoked")

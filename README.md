@@ -4,7 +4,7 @@ Pass 3 extends the generic JavaScript media-discovery foundation from v1.2.2 Pas
 
 # v1.2.2 Alpha - Pass 2 generic dynamic media discovery
 
-Pass 2 added the source-neutral Qt WebEngine observation fallback for media exposed only after JavaScript executes. Existing yt-dlp, gallery-dl, direct media, HLS/DASH, static HTML, and recursive iframe paths remain ahead of that fallback. See `docs/PASS2_DYNAMIC_MEDIA_DISCOVERY.md`.
+Pass 2 added the source-neutral page observation fallback (now run in a hidden Edge or Chrome, not an embedded engine) for media exposed only after JavaScript executes. Existing yt-dlp, gallery-dl, direct media, HLS/DASH, static HTML, and recursive iframe paths remain ahead of that fallback. See `docs/PASS2_DYNAMIC_MEDIA_DISCOVERY.md`.
 
 # v1.2.1 Alpha - Pass 38 final Explorer acceptance and cleanup
 

@@ -8,13 +8,14 @@ import urllib.request
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from PySide6.QtCore import QThread, Signal
 
 from .downloader import _discover_dynamic_media, _format_selector, _gallery_resolved_media
 from .profiles import DownloadProfile, ProfileStore
 from .runtime_tools import sandbox_ready_which as sandbox_which, ytdlp_runtime_args
-from .site_sessions import SiteSessionStore
+from .site_sessions import SiteSessionStore, browser_cookie_args
 from .source_resolver import ResolutionState, ResolvedSource, SourceResolver
 
 
@@ -24,6 +25,8 @@ class PreviewInput:
     headers: dict[str, str]
     has_video: bool = False
     has_audio: bool = False
+    vcodec: str = ""
+    acodec: str = ""
 
 
 @dataclass(frozen=True)
@@ -35,6 +38,12 @@ class PreviewResolution:
     is_live: bool = False
     title: str = ""
     source_url: str = ""
+    duration_s: float = 0.0
+
+
+def _is_copyable_video(vcodec: str) -> bool:
+    """H.264 can be passed straight into the preview stream without re-encoding."""
+    return str(vcodec or "").strip().lower().startswith(("avc1", "avc3", "h264"))
 
 
 class PreviewResolver(QThread):
@@ -137,6 +146,11 @@ class PreviewResolver(QThread):
             return None
         if not source.success:
             raise RuntimeError(source.error or "Preview source could not be resolved.")
+        if source.method == "direct-media" and source.resolved_url:
+            # The resolver already found the media itself. Preview it directly
+            # (the downloader would fetch the same address with the same
+            # headers) instead of asking yt-dlp to extract it a second time.
+            return self._resolve_direct(source)
         if source.is_grouped:
             raise RuntimeError("Preview one media item at a time.")
 
@@ -157,11 +171,56 @@ class PreviewResolver(QThread):
             return self._resolve_ytdlp(profile, source, target_url)
         raise RuntimeError("The resolved Preview engine is not supported.")
 
+    def _probe_duration(self, url: str, headers: dict[str, str]) -> float:
+        probe = sandbox_which("ffprobe")
+        if probe is None or self._cancel_requested:
+            return 0.0
+        args = [probe, "-v", "error", "-show_entries", "format=duration", "-of", "json"]
+        if headers:
+            args.extend(
+                ["-headers", "".join(f"{k}: {v}\r\n" for k, v in headers.items())]
+            )
+        args.append(url)
+        try:
+            code, output = self._run_capture(args)
+            if code != 0:
+                return 0.0
+            value = float((json.loads(output).get("format") or {}).get("duration") or 0.0)
+            return value if value > 0 else 0.0
+        except (ValueError, TypeError, OSError):
+            return 0.0
+
+    def _resolve_direct(self, source: ResolvedSource) -> PreviewResolution:
+        url = str(source.resolved_url)
+        headers = source.headers
+        audio_only = source.has_video is False
+        mode = "audio" if (self.mode == "audio" or audio_only) else "video"
+        self.status_changed.emit("Preparing preview")
+        is_live = bool(source.is_live)
+        return PreviewResolution(
+            (
+                PreviewInput(
+                    url=url,
+                    headers=headers,
+                    has_video=source.has_video is not False,
+                    has_audio=source.has_audio is not False,
+                ),
+            ),
+            mode,
+            source.profile_id,
+            source.profile_name,
+            is_live=is_live,
+            title=str(source.media_title or source.source_title or "").strip(),
+            source_url=source.original_url or self.url,
+            duration_s=0.0 if is_live else self._probe_duration(url, headers),
+        )
+
     @staticmethod
     def _context_args(headers: dict[str, str], cookie_file: str) -> list[str]:
         args: list[str] = []
         if cookie_file:
             args.extend(["--cookies", cookie_file])
+        args.extend(browser_cookie_args())
         for name, value in headers.items():
             if str(name).strip() and value is not None:
                 args.extend(["--add-headers", f"{name}:{value}"])
@@ -212,6 +271,10 @@ class PreviewResolver(QThread):
             return None
         live_status = str(payload.get("live_status") or "").strip().lower()
         is_live = source.is_live or bool(payload.get("is_live")) or live_status == "is_live"
+        try:
+            duration_s = 0.0 if is_live else max(0.0, float(payload.get("duration") or 0.0))
+        except (TypeError, ValueError):
+            duration_s = 0.0
         return PreviewResolution(
             tuple(inputs),
             self.mode,
@@ -220,6 +283,7 @@ class PreviewResolver(QThread):
             is_live=is_live,
             title=str(payload.get("title") or source.media_title or source.source_title or "").strip(),
             source_url=source.original_url or self.url,
+            duration_s=duration_s,
         )
 
     @staticmethod
@@ -283,6 +347,8 @@ class PreviewResolver(QThread):
                     headers=self._headers_from_format(value, common_headers),
                     has_video=has_video,
                     has_audio=has_audio,
+                    vcodec=vcodec if has_video else "",
+                    acodec=acodec if has_audio else "",
                 )
             )
             video_added = video_added or has_video
@@ -303,6 +369,13 @@ class PreviewResolver(QThread):
         if executable is None:
             return None
         self.status_changed.emit("Preparing preview")
+        # Preview the item the resolver selected, not whichever name is longest.
+        first = source.media_items[0] if source.media_items else {}
+        try:
+            position = int(first.get("handler_item_index") or 0)
+        except (TypeError, ValueError):
+            position = 0
+        range_args = ["--range", str(position)] if position > 0 else []
         code, output = self._run_capture(
             [
                 executable,
@@ -310,6 +383,7 @@ class PreviewResolver(QThread):
                 "--windows-filenames",
                 "-o",
                 "output.private=true",
+                *range_args,
                 "--resolve-json",
                 target_url,
             ]
@@ -325,7 +399,7 @@ class PreviewResolver(QThread):
         media = _gallery_resolved_media(output.splitlines())
         if not media:
             return None
-        selected = max(media, key=lambda item: len(item.filename))
+        selected = media[0] if position > 0 else max(media, key=lambda item: len(item.filename))
         return PreviewResolution(
             (
                 PreviewInput(
@@ -353,6 +427,7 @@ class PreviewStreamProxy:
         self._thread: threading.Thread | None = None
         self._processes: set[subprocess.Popen[bytes]] = set()
         self._lock = threading.Lock()
+        self._ffmpeg_tail: list[str] = []
 
     @property
     def url(self) -> str:
@@ -363,11 +438,18 @@ class PreviewStreamProxy:
 
     def start(self) -> str:
         if sandbox_which("ffmpeg") is None:
-            raise RuntimeError("Streaming Preview requires FFmpeg in PATH.")
+            raise RuntimeError("Streaming Preview needs Ghostblood's FFmpeg. Install it from the tools setup.")
         proxy = self
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.0"
+
+            def _start_seconds(self) -> float:
+                query = parse_qs(urlsplit(self.path).query)
+                try:
+                    return max(0.0, float((query.get("start") or ["0"])[0]))
+                except (TypeError, ValueError):
+                    return 0.0
 
             def do_HEAD(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
                 if self.path.split("?", 1)[0] != "/preview.ts":
@@ -390,7 +472,7 @@ class PreviewStreamProxy:
                 self.send_header("Accept-Ranges", "none")
                 self.send_header("Connection", "close")
                 self.end_headers()
-                process = proxy._launch_ffmpeg()
+                process = proxy._launch_ffmpeg(self._start_seconds())
                 with proxy._lock:
                     proxy._processes.add(process)
                 try:
@@ -433,11 +515,14 @@ class PreviewStreamProxy:
             if str(name).strip() and value is not None
         )
 
-    def _launch_ffmpeg(self) -> subprocess.Popen[bytes]:
+    def _launch_ffmpeg(self, start_seconds: float = 0.0) -> subprocess.Popen[bytes]:
         executable = sandbox_which("ffmpeg")
         if executable is None:
             raise RuntimeError("FFmpeg is unavailable.")
         args: list[str] = [executable, "-hide_banner", "-loglevel", "error", "-nostdin"]
+        # The stream cannot be range-seeked, so a seek restarts it at the new
+        # time. Live sources have no timeline and always start at the edge.
+        seek = 0.0 if self.resolution.is_live else max(0.0, float(start_seconds))
         for item in self.resolution.inputs:
             is_http = item.url.lower().startswith(("http://", "https://"))
             if is_http:
@@ -445,6 +530,8 @@ class PreviewStreamProxy:
                 header_blob = self._header_blob(item.headers)
                 if header_blob:
                     args.extend(["-headers", header_blob])
+            if seek > 0:
+                args.extend(["-ss", f"{seek:.3f}"])
             args.extend(["-i", item.url])
 
         if self.resolution.mode == "audio":
@@ -463,7 +550,13 @@ class PreviewStreamProxy:
                 video_index,
             )
             args.extend(["-map", f"{video_index}:v:0?", "-map", f"{audio_index}:a:0?"])
-            args.extend(["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency"])
+            video_input = self.resolution.inputs[video_index] if self.resolution.inputs else None
+            if video_input is not None and _is_copyable_video(video_input.vcodec):
+                # Already H.264: pass it through so the picture is the real
+                # quality of the chosen format and no CPU is spent re-encoding.
+                args.extend(["-c:v", "copy"])
+            else:
+                args.extend(["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency"])
 
         args.extend([
             "-c:a", "aac",
@@ -475,12 +568,32 @@ class PreviewStreamProxy:
             "-f", "mpegts",
             "pipe:1",
         ])
-        return subprocess.Popen(
+        process = subprocess.Popen(
             args,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             creationflags=(subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0),
         )
+        threading.Thread(target=self._drain_stderr, args=(process,), daemon=True).start()
+        return process
+
+    def _drain_stderr(self, process: subprocess.Popen[bytes]) -> None:
+        """Keep FFmpeg's last error lines for the diagnostic log."""
+        stream = process.stderr
+        if stream is None:
+            return
+        try:
+            for raw in iter(stream.readline, b""):
+                line = raw.decode("utf-8", "replace").strip()
+                if line:
+                    with self._lock:
+                        self._ffmpeg_tail = (self._ffmpeg_tail + [line])[-8:]
+        except (OSError, ValueError):
+            pass
+
+    def ffmpeg_tail(self) -> str:
+        with self._lock:
+            return " | ".join(self._ffmpeg_tail)
 
     def stop(self) -> None:
         server = self._server

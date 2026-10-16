@@ -57,16 +57,14 @@ class CurrentArchitectureTests(unittest.TestCase):
         self.assertIn("class DownloadProgressTrack(QWidget)", pages)
         self.assertNotIn("QProgressBar", pages)
         self.assertNotIn("QProgressBar#DownloadProgress", themes)
-        self.assertIn(
-            'self.progress_media = ScaledRadioButton("Audio", self.download_card)',
-            pages,
-        )
+        self.assertNotIn("progress_media", pages)
         self.assertIn(
             'self.progress_status = InlineValidationBubble("", self.download_card)',
             pages,
         )
         self.assertIn("radio_shift = FUNCTION_BAR_AUXILIARY_GAP if self._radio_extender_active() else 0", pages)
-        self.assertIn("status_width = 300 if show_download_step else 338", pages)
+        self.assertIn("status_width = (", pages)
+        self.assertIn("(230 if self.download_step_bar.preview_available() else 300)", pages)
         self.assertIn("scaled_rect(scale, 30 - radio_shift, controls_y, status_width, 30)", pages)
         self.assertIn(
             "self.download_button.setGeometry(scaled_rect(scale, 377, button_y, 125, 37))",
@@ -90,7 +88,7 @@ class CurrentArchitectureTests(unittest.TestCase):
         self.assertIn('GhostbloodStoneButton.SECONDARY, "Open Folder"', pages)
         self.assertIn('GhostbloodStoneButton.SECONDARY, "Close"', pages)
         self.assertNotIn("DownloadCompleteDialog(path, self)", window + controller)
-        self.assertIn('self.pages["home"].show_download_complete(path)', controller)
+        self.assertIn('self.pages["home"].show_download_complete(  # type: ignore[attr-defined]', controller)
         self.assertIn("class MediaPlayerPage(QWidget)", player)
         self.assertNotIn("class MediaPlayerPage(ScrollSidebarPage)", player)
         self.assertIn("self.video_widget.setGeometry(self.rect())", player)
@@ -125,7 +123,9 @@ class CurrentArchitectureTests(unittest.TestCase):
         preferences = (PRODUCTION / "preferences.py").read_text(encoding="utf-8")
         self.assertIn('if self._current_page_id != "home":', window)
         self.assertIn('player_page.exit_fullscreen()', window)
-        self.assertIn('# Home Escape is the direct quit command.', window)
+        self.assertIn('# Home Escape quits on a second press within a short', window)
+        self.assertIn('self._quit_on_second_escape()', window)
+        self.assertIn('_key_event_belongs_to_dialog', window)
         self.assertIn('self.close()', window)
         self.assertIn('self.restart_application()', window)
         self.assertIn('self.info_container = QWidget(self)', preferences)
@@ -194,9 +194,14 @@ class CurrentArchitectureTests(unittest.TestCase):
         self.assertIn("def install_initial_setup(", setup)
         self.assertNotIn("ghostblood-handler.spec", build)
         self.assertNotIn("handler_runtime", build)
-        self.assertIn("Media profiles and private runtime tools are intentionally not bundled", build)
+        self.assertIn("Only yt-dlp is bundled", build)
+        self.assertIn("fetch_bundled_ytdlp.py", build)
         self.assertIn("finish_progress_notice", controller)
-        self.assertIn('idle_timeout=120.0', downloader)
+        self.assertIn('_PROCESS_IDLE_TIMEOUT = 120.0', downloader)
+        self.assertIn('idle_timeout=_PROCESS_IDLE_TIMEOUT', downloader)
+        # --print silences yt-dlp progress unless --progress is explicit; without
+        # it the idle timeout above kills every transfer longer than 120 seconds.
+        self.assertRegex(downloader, r'"--progress",\s+"--progress-template"')
         self.assertIn('Waiting for media response', downloader)
 
     def test_v110_update8_ui_and_workflow_corrections(self) -> None:
@@ -608,7 +613,7 @@ class CurrentArchitectureTests(unittest.TestCase):
         ):
             self.assertNotIn(symbol, window + chrome)
 
-        self.assertEqual(pages.count("paint_radio_extender_surface("), 4)
+        self.assertEqual(pages.count("paint_radio_extender_surface("), 6)
         self.assertIn("def scaled_rect", pages)
         self.assertNotIn("def scaled_rect", preview)
         self.assertFalse((PRODUCTION / "ui_geometry.py").exists())
@@ -646,7 +651,7 @@ class CurrentArchitectureTests(unittest.TestCase):
         self.assertIn("class MediaPlayerPage", player)
         self.assertIn("class TitleControlButton", chrome)
         self.assertNotIn("class TitleControlButton", window)
-        self.assertIn("class GhostbloodWindow(DownloadWorkflowMixin, QWidget)", window)
+        self.assertIn("class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget)", window)
         self.assertIn("class DownloadWorkflowMixin", controller)
         self.assertIn("def start_download", controller)
         self.assertIn("def _start_next_queue_item", controller)
@@ -796,11 +801,12 @@ class CurrentArchitectureTests(unittest.TestCase):
         self.assertIn('"profiles": (60, 70)', launch)
         self.assertIn("perform_startup_bootstrap(self.paths, progress=report)", launch)
         self.assertIn("assess_initial_setup(self.paths.app_data, profiles_file)", launch)
-        self.assertIn("perform_initial_setup(", launch)
+        self.assertIn("perform_tolerant_setup(", launch)
         self.assertIn("self.stage_started.emit(72, 94)", launch)
-        self.assertIn("Initial Setup failed:", launch)
+        self.assertNotIn("Initial Setup failed:", launch)
         self.assertIn("self._stage_ceiling - 0.08", launch)
-        self.assertIn("step = min(0.045", launch)
+        self.assertIn("_OPEN_STAGE_STEP", launch)
+        self.assertIn("_CLOSED_STAGE_STEP", launch)
 
         # Update/revert controls stay absent until their real availability
         # conditions exist. Pass 1 does not fake either control.
@@ -1076,15 +1082,14 @@ class MediaSignatureMessageTests(unittest.TestCase):
         self.assertIn("class DynamicMediaCandidate", resolver)
         self.assertIn("def _resolve_dynamic_media(", resolver)
         self.assertIn("dynamic_discover_callback", resolver)
-        self.assertIn("class DynamicMediaDiscoveryBroker", dynamic)
-        self.assertIn("QWebEngineUrlRequestInterceptor", dynamic)
-        self.assertIn("PlaybackRequiresUserGesture", dynamic)
-        self.assertIn("MemoryHttpCache", dynamic)
-        self.assertIn("NoPersistentCookies", dynamic)
+        self.assertIn("def discover_dynamic_media(", dynamic)
+        self.assertIn("HiddenBrowser", dynamic)
+        self.assertIn("Network.requestWillBeSent", dynamic)
+        self.assertNotIn("QtWebEngine", dynamic)
         self.assertIn("dynamic_discover_callback=_discover_dynamic_media", downloader)
         self.assertIn("dynamic_discover_callback=_discover_dynamic_media", preview)
-        self.assertIn("install_dynamic_media_discovery(app)", app)
-        self.assertIn('"PySide6.QtWebEngineCore"', spec)
+        self.assertNotIn("dynamic_media", app)
+        self.assertNotIn("hiddenimports=[\n        \"PySide6.QtWebEngineCore\"", spec)
 
         production_text = (resolver + dynamic + downloader + preview).casefold()
         for forbidden_host in ("abyssplayer", "asmrfree", "fastestplay"):

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import re
 
+from .download_location import avoid_reserved_name
 from .download_queue import QueueItem
 from .media_capabilities import compatibility_error
 from .media_identity import media_url_key, source_item_key
@@ -27,7 +28,7 @@ def media_item_key(url: str) -> str:
 
 def safe_name(value: str) -> str:
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(value or ""))
-    return cleaned.strip().rstrip(". ")[:120] or "Media Group"
+    return avoid_reserved_name(cleaned.strip().rstrip(". ")[:120].rstrip(". ")) or "Media Group"
 
 
 def queue_items_from_source(source: ResolvedSource) -> list[QueueItem]:

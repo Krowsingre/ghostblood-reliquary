@@ -23,8 +23,15 @@ from urllib.parse import unquote, urlparse
 from PySide6.QtCore import QThread, Signal
 
 from .audio_extraction import AUDIO_EXTRACTION_PROGRAMS, extract_audio
+from .console_signals import (
+    POSIX as POSIX_MODE,
+    SHARED_CONSOLE,
+    interrupt_recorder,
+    recorder_spawn_options,
+)
 from .output_contract import OutputContract, inspect_output
 from .media_capabilities import compatibility_error
+from .download_location import avoid_reserved_name
 from .execution_plan import (
     ExecutionPlan,
     PlanningError,
@@ -40,13 +47,26 @@ from .runtime_tools import (
     sandbox_ready_which as sandbox_which,
     ytdlp_runtime_args,
 )
-from .site_sessions import SiteSessionStore
-from .source_resolver import ResolvedSource, ResolutionState, SourceResolver, classify_resolution_failure
+from .site_sessions import SiteSessionStore, browser_cookie_args
+from .source_resolver import (
+    ResolvedSource,
+    ResolutionState,
+    SourceResolver,
+    classify_resolution_failure,
+    decode_header_value as _resolved_header_value,
+    write_header_cookie_file,
+    CANCEL_MESSAGE_RE,
+    names_missing_tool,
+)
+
+
+# Seconds a downloader may stay silent before Ghostblood treats it as hung.
+_PROCESS_IDLE_TIMEOUT = 120.0
 
 
 def _discover_dynamic_media(url: str, headers: dict[str, str], timeout_ms: int):
-    # WebEngine is an optional late-stage discovery capability. Import it only
-    # when SourceResolver has exhausted normal engines and static embed parsing.
+    # Hidden-browser discovery is a late-stage capability. Import it only when
+    # SourceResolver has exhausted normal engines and static embed parsing.
     from .dynamic_media import discover_dynamic_media
 
     return discover_dynamic_media(url, headers, timeout_ms)
@@ -83,6 +103,8 @@ class DownloadRequest:
     execution_plan: ExecutionPlan | None = None
     artist_override: str = ""
     filename_override: str = ""
+    # A stable key lets a returned queue item continue from its partial file.
+    partial_key: str = ""
 
     @property
     def output_contract(self) -> OutputContract:
@@ -163,7 +185,9 @@ def classify_download_failure(
     """
 
     text = str(detail or "").casefold()
-    if any(token in text for token in ("cancelled", "canceled")):
+    # Cancellation is decided by the worker's own flag; here only Ghostblood's
+    # own whole-message wording counts, never a site error that mentions the word.
+    if CANCEL_MESSAGE_RE.fullmatch(text.strip()):
         return DownloadFailureKind.CANCELLED
 
     filesystem_markers = (
@@ -193,11 +217,7 @@ def classify_download_failure(
         "runtime is missing",
         "private deno runtime is missing",
     )
-    executable_missing = any(
-        program in text and any(marker in text for marker in ("not found", "missing", "no such file"))
-        for program in ("ffmpeg", "ffprobe", "deno", "yt-dlp", "gallery-dl")
-    )
-    if any(marker in text for marker in runtime_markers) or executable_missing:
+    if any(marker in text for marker in runtime_markers) or names_missing_tool(text):
         return DownloadFailureKind.RUNTIME
 
     postprocess_markers = (
@@ -277,18 +297,18 @@ def _gallery_output_mode_option() -> str:
 def _gallery_formatted_bytes(value: str) -> int | None:
     """Parse gallery-dl's compact decimal byte strings (for example 72.40M)."""
 
-    match = re.fullmatch(r"\s*([0-9]+(?:\.[0-9]+)?)([kMGTPEZY]?)\s*", value or "")
+    match = re.fullmatch(r"\s*([0-9]+(?:\.[0-9]+)?)([kKMGTPEZY]?)\s*", value or "")
     if not match:
         return None
     number = float(match.group(1))
     suffix = match.group(2)
-    powers = {"": 0, "k": 1, "M": 2, "G": 3, "T": 4, "P": 5, "E": 6, "Z": 7, "Y": 8}
+    powers = {"": 0, "k": 1, "K": 1, "M": 2, "G": 3, "T": 4, "P": 5, "E": 6, "Z": 7, "Y": 8}
     return max(0, int(number * (1000 ** powers[suffix])))
 
 
 def _windows_safe_name(value: str, fallback: str = "download") -> str:
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", value).strip().rstrip(". ")
-    return cleaned[:220] or fallback
+    return avoid_reserved_name(cleaned[:220].rstrip(". ")) or fallback
 
 
 _MEDIA_FILENAME_SUFFIXES = frozenset(
@@ -333,18 +353,6 @@ def _resolved_filename(url: str, metadata: dict[str, Any], index: int) -> str:
     if extension and not Path(filename).suffix:
         filename = f"{filename}.{extension}"
     return _windows_safe_name(filename, f"download-{index + 1}")
-
-
-def _resolved_header_value(value: Any) -> str:
-    text = str(value)
-    if len(text) >= 3 and text[0] in {"b", "B"} and text[1] in {"'", '"'}:
-        try:
-            decoded = ast.literal_eval(text)
-        except (SyntaxError, ValueError):
-            return text
-        if isinstance(decoded, bytes):
-            return decoded.decode("latin-1", errors="replace")
-    return text
 
 
 def _resolved_headers(metadata: dict[str, Any]) -> dict[str, str]:
@@ -483,10 +491,13 @@ class DownloadWorker(QThread):
         self.request = request
         self.session_store = session_store
         self._active_process: subprocess.Popen[str] | None = None
+        self._active_process_mode = SHARED_CONSOLE
         self._shutdown_requested = False
         self._cancel_requested = False
         self._stop_requested = False
         self._staging_root: Path | None = None
+        self._keep_partial = False
+        self._resumed = False
         self._published_output: Path | None = None
         self._current_profile_id = ""
         self._current_profile_name = ""
@@ -499,10 +510,25 @@ class DownloadWorker(QThread):
         self._reported_output_paths: list[Path] = []
 
     def run(self) -> None:
-        self.request.destination.mkdir(parents=True, exist_ok=True)
-        self._prepare_staging_workspace()
         try:
+            # Folder creation can fail (permissions, bad path, full disk); it
+            # must still end in a reported result so Home never stays locked.
+            self.request.destination.mkdir(parents=True, exist_ok=True)
+            self._prepare_staging_workspace()
             result = self._route_and_download()
+            if (
+                self._resumed
+                and not result.success
+                and not result.cancelled
+                and not self._cancel_requested
+            ):
+                # The source refused to continue the partial file (range
+                # refused, 403, 416...). That is not an error: start this item
+                # again from zero.
+                self._resumed = False
+                self._reset_staging_contents()
+                self._emit_progress("Restarting from the beginning")
+                result = self._route_and_download()
             if result.success and not result.cancelled:
                 self._emit_progress("Finalizing output")
                 result = self._reconcile_completed_output(result)
@@ -510,7 +536,7 @@ class DownloadWorker(QThread):
                     self._emit_progress("Binding the ghostblood")
                     error, produced = inspect_output(
                         Path(result.output_path), self.request.output_contract,
-                        executable=sandbox_which("ffprobe"), run_capture=self._run_capture,
+                        executable=sandbox_which("ffprobe"), run_capture=self._run_probe_capture,
                     )
                     result = replace(
                         result,
@@ -546,7 +572,7 @@ class DownloadWorker(QThread):
             self._emit_progress("Cancelling")
             self._cleanup_cancelled_download()
             result = self._cancelled_result(result.checked_profiles)
-        self._cleanup_staging_workspace()
+        self._cleanup_staging_workspace(keep_partial=self._keep_partial and self._cancel_requested)
         self.finished_result.emit(result)
 
     def _prepare_staging_workspace(self) -> None:
@@ -563,6 +589,13 @@ class DownloadWorker(QThread):
                     parent = candidate
             except OSError:
                 parent = None
+        key = "".join(ch for ch in str(self.request.partial_key or "") if ch.isalnum())[:40]
+        if parent is not None and key:
+            stable = parent / f".media-item-{key}"
+            stable.mkdir(parents=True, exist_ok=True)
+            self._resumed = any(stable.iterdir())
+            self._staging_root = stable.resolve()
+            return
         self._staging_root = Path(
             tempfile.mkdtemp(
                 prefix=".media-item-" if parent is not None else "ghostblood-item-",
@@ -570,14 +603,34 @@ class DownloadWorker(QThread):
             )
         ).resolve()
 
-    def _cleanup_staging_workspace(self) -> None:
+    def _reset_staging_contents(self) -> None:
+        root = self._staging_root
+        if root is None:
+            return
+        for child in list(root.iterdir()):
+            if child.is_dir():
+                shutil.rmtree(child, ignore_errors=True)
+            else:
+                try:
+                    child.unlink()
+                except OSError:
+                    pass
+
+    def _cleanup_staging_workspace(self, keep_partial: bool = False) -> None:
         root = self._staging_root
         self._staging_root = None
         if root is None:
             return
-        shutil.rmtree(root, ignore_errors=True)
+        if not keep_partial:
+            shutil.rmtree(root, ignore_errors=True)
+        try:
+            root.with_name(root.name + ".cookies.txt").unlink(missing_ok=True)
+        except OSError:
+            pass
 
-    def cancel(self) -> None:
+    def cancel(self, keep_partial: bool = False) -> None:
+        """Stop this item. With keep_partial the partial file stays for a later resume."""
+        self._keep_partial = bool(keep_partial)
         self._cancel_requested = True
         self.status_changed.emit("Cancelling download")
         self.progress_changed.emit(
@@ -659,16 +712,12 @@ class DownloadWorker(QThread):
         process = self._active_process
         if process is None or process.poll() is not None:
             return
+        if interrupt_recorder(process, self._active_process_mode):
+            return
         try:
-            if os.name == "nt":
-                process.send_signal(getattr(signal, "CTRL_BREAK_EVENT", signal.SIGTERM))
-            else:
-                os.killpg(os.getpgid(process.pid), signal.SIGINT)
+            process.terminate()
         except Exception:
-            try:
-                process.terminate()
-            except Exception:
-                return
+            return
 
     def _process_creation_options(self) -> tuple[int, bool]:
         creationflags = 0
@@ -692,6 +741,14 @@ class DownloadWorker(QThread):
             return 130, []
 
         creationflags, start_new_session = self._process_creation_options()
+        startupinfo = None
+        self._active_process_mode = POSIX_MODE if os.name != "nt" else SHARED_CONSOLE
+        if self.request.is_live:
+            # A live recorder needs a console (kept hidden) so Stop can send it
+            # Ctrl+C; CREATE_NO_WINDOW would leave nothing to signal.
+            live_flags, startupinfo, self._active_process_mode = recorder_spawn_options()
+            if os.name == "nt":
+                creationflags = live_flags
         self._active_process = subprocess.Popen(
             args,
             stdout=subprocess.PIPE,
@@ -701,6 +758,7 @@ class DownloadWorker(QThread):
             errors="replace",
             creationflags=creationflags,
             start_new_session=start_new_session,
+            **({"startupinfo": startupinfo} if startupinfo is not None else {}),
         )
         lines: list[str] = []
         output_queue: queue.Queue[str | None] = queue.Queue()
@@ -807,12 +865,36 @@ class DownloadWorker(QThread):
         finally:
             self._active_process = None
 
+    def _run_probe_capture(self, args: list[str], timeout: int = 90) -> tuple[int, list[str]]:
+        """Run ffprobe and return only stdout, so a warning on stderr cannot break its JSON."""
+        result = self._run_capture(args, timeout, split_stderr=True)
+        return result[0], result[1]
+
     def _run_resolver_capture(
         self, args: list[str], timeout: int = 90
     ) -> tuple[int, list[str], list[str]]:
         result = self._run_capture(args, timeout, split_stderr=True)
         assert len(result) == 3
         return result
+
+    def _default_download_stage(self) -> str:
+        return "Downloading audio" if self.request.mode == "audio" else "Downloading video"
+
+    def _emit_recording_progress(
+        self,
+        *,
+        downloaded_bytes: int | None = None,
+        speed_bytes: float | None = None,
+        filename: str = "",
+    ) -> None:
+        started = self._live_started_at or time.monotonic()
+        self._emit_progress(
+            "Recording",
+            downloaded_bytes=downloaded_bytes,
+            speed_bytes=speed_bytes,
+            filename=filename,
+            elapsed_seconds=max(0, int(time.monotonic() - started)),
+        )
 
     def _emit_progress(
         self,
@@ -867,17 +949,50 @@ class DownloadWorker(QThread):
         index = int(plan.handler_item_index or 0)
         return ["--range", str(index)] if index > 0 else []
 
+    def _gallery_cookie_args(self) -> list[str]:
+        plan = self.request.execution_plan
+        cookie_file = plan.cookie_file if plan is not None else self.request.cookie_file
+        headers = plan.request_headers if plan is not None else self.request.request_headers
+        cookie_header = "; ".join(
+            str(value) for name, value in headers
+            if str(name).strip().casefold() == "cookie" and value
+        )
+        cookie_file = self._request_cookie_file(cookie_file, cookie_header)
+        return (["--cookies", cookie_file] if cookie_file else []) + browser_cookie_args()
+
     def _ytdlp_request_context_args(self) -> list[str]:
         args: list[str] = []
         plan = self.request.execution_plan
         cookie_file = plan.cookie_file if plan is not None else self.request.cookie_file
         headers = plan.request_headers if plan is not None else self.request.request_headers
+        cookie_header = "; ".join(
+            str(value) for name, value in headers
+            if str(name).strip().casefold() == "cookie" and value
+        )
+        cookie_file = self._request_cookie_file(cookie_file, cookie_header)
         if cookie_file:
             args.extend(["--cookies", cookie_file])
+        args.extend(browser_cookie_args())
         for name, value in headers:
+            if str(name).strip().casefold() == "cookie":
+                continue  # never on the command line, where other programs can read it
             if str(name).strip() and value is not None:
                 args.extend(["--add-headers", f"{name}:{value}"])
         return args
+
+    def _request_cookie_file(self, cookie_file: str, cookie_header: str) -> str:
+        """Fold a Cookie header into a private cookie file in the item workspace."""
+        if not cookie_header or self._staging_root is None:
+            return cookie_file
+        try:
+            return write_header_cookie_file(
+                self._staging_root.with_name(self._staging_root.name + ".cookies.txt"),
+                self._download_target_url(),
+                cookie_header,
+                cookie_file,
+            )
+        except OSError:
+            return cookie_file
 
     def _route_and_download(self) -> DownloadResult:
         """Resolve once, download with that result, and re-resolve only if stale.
@@ -1310,9 +1425,35 @@ class DownloadWorker(QThread):
                 failure_kind=DownloadFailureKind.FILESYSTEM.value,
             )
 
-        target = self._unique_publish_path(self.request.destination / relative)
+        # One common place for the typed filename, so every route (yt-dlp,
+        # gallery-dl, direct, audio extraction) honors it. Already-named
+        # outputs are a no-op.
         try:
-            target.parent.mkdir(parents=True, exist_ok=True)
+            renamed = self._apply_filename_override(staged_resolved)
+            if renamed != staged_resolved:
+                staged_resolved = renamed.resolve(strict=True)
+                relative = staged_resolved.relative_to(root)
+        except (OSError, ValueError):
+            pass
+
+        try:
+            with _PUBLISH_LOCK:
+                # Reserve the name while holding the lock so two downloads that
+                # finish together can never publish to the same path.
+                target = self._unique_publish_path(self.request.destination / relative)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with open(target, "xb"):
+                    pass
+        except OSError as exc:
+            return replace(
+                result,
+                success=False,
+                output_verified=False,
+                output_path="",
+                error=f"Ghostblood verified the media but could not publish it: {exc}",
+                failure_kind=DownloadFailureKind.FILESYSTEM.value,
+            )
+        try:
             try:
                 os.replace(staged_resolved, target)
             except OSError as exc:
@@ -1328,6 +1469,11 @@ class DownloadWorker(QThread):
                 finally:
                     temporary.unlink(missing_ok=True)
         except OSError as exc:
+            try:
+                if target.is_file() and target.stat().st_size == 0:
+                    target.unlink()
+            except OSError:
+                pass
             return replace(
                 result,
                 success=False,
@@ -1489,19 +1635,13 @@ class DownloadWorker(QThread):
             eta = _clean_int(fields[5])
             filename = fields[6].strip()
             if self.request.is_live:
-                started = self._live_started_at or time.monotonic()
-                self._emit_progress(
-                    "Recording",
+                self._emit_recording_progress(
                     downloaded_bytes=downloaded,
                     speed_bytes=speed,
                     filename=filename,
-                    elapsed_seconds=max(0, int(time.monotonic() - started)),
                 )
                 return
-            download_stage = state.get(
-                "download_stage",
-                "Downloading audio" if self.request.mode == "audio" else "Downloading video",
-            )
+            download_stage = state.get("download_stage", self._default_download_stage())
             self._emit_ytdlp_transfer_progress(
                 state,
                 download_stage,
@@ -1523,29 +1663,29 @@ class DownloadWorker(QThread):
         match = re.search(r"\[download\]\s+([0-9.]+)%", line)
         if match:
             if self.request.is_live:
-                started = self._live_started_at or time.monotonic()
-                self._emit_progress(
-                    "Recording",
-                    elapsed_seconds=max(0, int(time.monotonic() - started)),
-                )
+                self._emit_recording_progress()
                 return
             self._emit_ytdlp_transfer_progress(
                 state,
-                state.get(
-                    "download_stage",
-                    "Downloading audio" if self.request.mode == "audio" else "Downloading video",
-                ),
+                state.get("download_stage", self._default_download_stage()),
                 percent=float(match.group(1)),
             )
 
     def _download_ytdlp(self, profile: DownloadProfile) -> DownloadResult:
         executable = sandbox_which("yt-dlp")
         if executable is None:
-            return DownloadResult(success=False, error="yt-dlp is not installed in the Ghostblood sandbox.", failure_kind=DownloadFailureKind.RUNTIME.value)
-        if not sandbox_program_ready("deno"):
+            return DownloadResult(success=False, error="yt-dlp is not installed in the Ghostblood sandbox. Restart Ghostblood to retry setup.", failure_kind=DownloadFailureKind.RUNTIME.value)
+        # Deno and FFmpeg are optional: without them yt-dlp still downloads
+        # single-file formats from sites that do not need a JavaScript runtime.
+        has_ffmpeg = sandbox_program_ready("ffmpeg") and sandbox_program_ready("ffprobe")
+        if self.request.mode == "audio" and not self.request.is_live and not has_ffmpeg:
             return DownloadResult(
                 success=False,
-                error="Ghostblood's private Deno runtime is missing. Run update to repair the sandbox.",
+                error=(
+                    "Audio-only downloads need FFmpeg, which is not installed. "
+                    "Install the optional tools from the Ghostblood tools notice "
+                    "(or restart Ghostblood and choose Install)."
+                ),
                 failure_kind=DownloadFailureKind.RUNTIME.value,
             )
 
@@ -1579,6 +1719,13 @@ class DownloadWorker(QThread):
             if plan is not None
             else _format_selector(self.request.mode, self.request.quality, self.request.is_live)
         )
+        if not has_ffmpeg and self.request.mode == "video" and not self.request.is_live:
+            # No FFmpeg means no merging of separate video and audio streams.
+            format_selector = (
+                "worst[ext=mp4]/worst"
+                if self.request.quality == "Lowest"
+                else "best[ext=mp4]/best"
+            )
         args = [
             executable,
             *ytdlp_runtime_args(),
@@ -1594,6 +1741,7 @@ class DownloadWorker(QThread):
             format_selector,
             "-S",
             plan.sort if plan is not None else _quality_sort(self.request.mode, self.request.quality),
+            "--progress",
             "--progress-template",
             "download:__GHOSTBLOOD_PROGRESS__:%(progress._percent_str)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(info.title)s",
             "--print",
@@ -1619,6 +1767,10 @@ class DownloadWorker(QThread):
             if self.request.mode == "audio"
             else ("merge_mp4",)
         )
+        if not has_ffmpeg:
+            processing = tuple(
+                step for step in processing if step not in {"extract_audio", "merge_mp4"}
+            )
         if "extract_audio" in processing:
             args.extend(["-x", "--audio-format", "best"])
         if "merge_mp4" in processing:
@@ -1629,7 +1781,7 @@ class DownloadWorker(QThread):
         state = {
             "title": "",
             "output_path": "",
-            "download_stage": "Downloading audio" if self.request.mode == "audio" else "Downloading video",
+            "download_stage": self._default_download_stage(),
             "protocol": "",
         }
         clock_stop = threading.Event()
@@ -1663,7 +1815,7 @@ class DownloadWorker(QThread):
             code, lines = self._run_process(
                 args,
                 line_callback=lambda line: self._parse_ytdlp_line(line, state),
-                idle_timeout=120.0,
+                idle_timeout=_PROCESS_IDLE_TIMEOUT,
                 idle_callback=lambda _seconds: self._emit_progress("Waiting for media response"),
             )
         finally:
@@ -1948,6 +2100,7 @@ class DownloadWorker(QThread):
             return [
                 gallery_dl,
                 "--no-input",
+                *self._gallery_cookie_args(),
                 "-D",
                 str(target),
                 "--windows-filenames",
@@ -1979,7 +2132,7 @@ class DownloadWorker(QThread):
                 line_callback=lambda line: self._parse_gallery_progress(
                     line, stage, state
                 ),
-                idle_timeout=120.0,
+                idle_timeout=_PROCESS_IDLE_TIMEOUT,
                 idle_callback=lambda _seconds: self._emit_progress("Waiting for media response"),
             )
             if self._cancel_requested:
@@ -2013,7 +2166,7 @@ class DownloadWorker(QThread):
                 line_callback=lambda line: self._parse_gallery_progress(
                     line, stage, state
                 ),
-                idle_timeout=120.0,
+                idle_timeout=_PROCESS_IDLE_TIMEOUT,
                 idle_callback=lambda _seconds: self._emit_progress("Waiting for media response"),
             )
             if self._cancel_requested:
@@ -2044,13 +2197,17 @@ class DownloadWorker(QThread):
         # Every in-progress artifact belongs to this worker's private staging
         # workspace. Cancellation therefore never has to infer which files in
         # the user's destination are safe to delete.
-        self._cleanup_staging_workspace()
+        if not self._keep_partial:
+            self._cleanup_staging_workspace()
 
 
 
 class SourceInspector(QThread):
     status_changed = Signal(str)
     finished_result = Signal(object)
+
+    # Playlist entries are inspected this many at a time.
+    _PARALLEL_INSPECTIONS = 4
 
     def __init__(
         self,
@@ -2064,7 +2221,10 @@ class SourceInspector(QThread):
         self.profile_store = profile_store
         self.url = url
         self.mode = mode
-        self._active_process: subprocess.Popen[str] | None = None
+        # Inspections can run side by side, so every live process is tracked and
+        # cancel() reaches all of them.
+        self._active_processes: set[subprocess.Popen[str]] = set()
+        self._process_lock = threading.Lock()
         self._cancel_requested = False
         self.session_store = session_store
 
@@ -2080,10 +2240,9 @@ class SourceInspector(QThread):
             )
         self.finished_result.emit(result)
 
-    def cancel(self) -> None:
-        self._cancel_requested = True
-        process = self._active_process
-        if process is None or process.poll() is not None:
+    @staticmethod
+    def _terminate_process(process: subprocess.Popen[str]) -> None:
+        if process.poll() is not None:
             return
         try:
             if os.name == "nt":
@@ -2102,9 +2261,18 @@ class SourceInspector(QThread):
             except Exception:
                 pass
 
+    def cancel(self) -> None:
+        self._cancel_requested = True
+        with self._process_lock:
+            processes = list(self._active_processes)
+        for process in processes:
+            self._terminate_process(process)
+
     def _run_capture(
         self, args: list[str], timeout: int = 90, *, split_stderr: bool = False
     ) -> tuple[int, str] | tuple[int, str, str]:
+        if self._cancel_requested:
+            return (130, "", "") if split_stderr else (130, "")
         creationflags = 0
         start_new_session = False
         if os.name == "nt":
@@ -2112,7 +2280,7 @@ class SourceInspector(QThread):
             creationflags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         else:
             start_new_session = True
-        self._active_process = subprocess.Popen(
+        process = subprocess.Popen(
             args,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE if split_stderr else subprocess.STDOUT,
@@ -2122,16 +2290,28 @@ class SourceInspector(QThread):
             creationflags=creationflags,
             start_new_session=start_new_session,
         )
+        with self._process_lock:
+            self._active_processes.add(process)
         try:
-            stdout, stderr = self._active_process.communicate(timeout=timeout)
+            if self._cancel_requested:
+                # cancel() ran between the check above and registration.
+                self._terminate_process(process)
+            stdout, stderr = process.communicate(timeout=timeout)
             if split_stderr:
-                return self._active_process.returncode, stdout, stderr or ""
-            return self._active_process.returncode, stdout
+                return process.returncode, stdout, stderr or ""
+            return process.returncode, stdout
         except subprocess.TimeoutExpired:
-            self.cancel()
+            # A timeout ends only this command. It is not a user cancellation
+            # and must not stop the other inspections.
+            self._terminate_process(process)
+            try:
+                process.communicate(timeout=5)
+            except Exception:
+                pass
             return (124, "", "") if split_stderr else (124, "")
         finally:
-            self._active_process = None
+            with self._process_lock:
+                self._active_processes.discard(process)
 
     def _run_capture_split(
         self, args: list[str], timeout: int = 90
@@ -2149,16 +2329,38 @@ class SourceInspector(QThread):
             which_executable=sandbox_which,
             session_store=self.session_store,
             dynamic_discover_callback=_discover_dynamic_media,
+            max_parallel_inspections=self._PARALLEL_INSPECTIONS,
         )
         return resolver.resolve(self.profile_store.load(), self.url, self.mode)
 
 
-def append_history_record(history_file: Path, section: str, record: dict) -> None:
+def _quarantine_corrupt_history(history_file: Path) -> None:
+    """Keep an unreadable history file beside the new one instead of losing it."""
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    target = history_file.with_name(f"{history_file.stem}.corrupt-{stamp}{history_file.suffix}")
+    counter = 1
+    while target.exists():
+        target = history_file.with_name(
+            f"{history_file.stem}.corrupt-{stamp}-{counter}{history_file.suffix}"
+        )
+        counter += 1
+    try:
+        history_file.replace(target)
+    except OSError:
+        pass
+
+
+def _append_history_record_unlocked(history_file: Path, section: str, record: dict) -> None:
     try:
         data = json.loads(history_file.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except FileNotFoundError:
+        data = {"completed": [], "cancelled": [], "failed": []}
+    except (OSError, ValueError):
+        # Undecodable or malformed JSON: set it aside, never overwrite it.
+        _quarantine_corrupt_history(history_file)
         data = {"completed": [], "cancelled": [], "failed": []}
     if not isinstance(data, dict):
+        _quarantine_corrupt_history(history_file)
         data = {"completed": [], "cancelled": [], "failed": []}
     for key in ("completed", "cancelled", "failed"):
         if not isinstance(data.get(key), list):
@@ -2166,12 +2368,12 @@ def append_history_record(history_file: Path, section: str, record: dict) -> Non
     if section not in data:
         raise ValueError(f"Unknown history section: {section}")
     data[section].append(record)
-    temporary = history_file.with_suffix(".tmp")
+    temporary = history_file.with_name(history_file.name + f".{uuid.uuid4().hex}.tmp")
     temporary.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     temporary.replace(history_file)
 
 
-def update_completed_history_output(
+def _update_completed_history_output_unlocked(
     history_file: Path,
     old_output_path: str | Path,
     new_output_path: str | Path,
@@ -2205,7 +2407,7 @@ def update_completed_history_output(
     if not changed:
         return False
     try:
-        temporary = history_file.with_suffix(".tmp")
+        temporary = history_file.with_name(history_file.name + f".{uuid.uuid4().hex}.tmp")
         temporary.write_text(
             json.dumps(data, indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
@@ -2214,6 +2416,34 @@ def update_completed_history_output(
     except OSError:
         return False
     return True
+
+
+_HISTORY_LOCK = threading.RLock()
+_PUBLISH_LOCK = threading.Lock()
+
+
+def append_history_record(history_file: Path, section: str, record: dict) -> None:
+    with _HISTORY_LOCK:
+        _append_history_record_unlocked(history_file, section, record)
+
+
+def update_completed_history_output(
+    history_file: Path,
+    old_output_path: str | Path,
+    new_output_path: str | Path,
+    *,
+    title: str = "",
+) -> bool:
+    """Update the most recent completed record after a post-download rename."""
+    with _HISTORY_LOCK:
+        return _update_completed_history_output_unlocked(
+            history_file, old_output_path, new_output_path, title=title
+        )
+
+
+def clear_history_file(history_file: Path) -> None:
+    with _HISTORY_LOCK:
+        _clear_history_file_unlocked(history_file)
 
 
 def read_history(history_file: Path) -> dict[str, list[dict]]:
@@ -2228,8 +2458,8 @@ def read_history(history_file: Path) -> dict[str, list[dict]]:
     return output
 
 
-def clear_history_file(history_file: Path) -> None:
-    temporary = history_file.with_suffix(".tmp")
+def _clear_history_file_unlocked(history_file: Path) -> None:
+    temporary = history_file.with_name(history_file.name + f".{uuid.uuid4().hex}.tmp")
     temporary.write_text(
         json.dumps({"completed": [], "cancelled": [], "failed": []}, indent=2) + "\n",
         encoding="utf-8",

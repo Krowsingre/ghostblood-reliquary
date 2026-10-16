@@ -270,7 +270,13 @@ class OutputContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "fake.mp4"
             path.write_bytes(b"not media")
-            for executable, response in [(None, (0, [])), ("probe", (1, [])),
+            # Without ffprobe only the file's existence can be checked.
+            self.assertEqual(
+                verify_output(path, OutputContract("video", "Highest"), executable=None,
+                              run_capture=lambda *a, **k: (0, [])),
+                "",
+            )
+            for executable, response in [("probe", (1, [])),
                                          ("probe", (0, ["not json"])),
                                          ("probe", (0, ['{"streams": []}']))]:
                 self.assertTrue(verify_output(path, OutputContract("video", "Highest"), executable=executable,

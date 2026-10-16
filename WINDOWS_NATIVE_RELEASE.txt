@@ -13,9 +13,9 @@ The script performs the automated Windows stage:
 
 The validation fixtures are never bundled. The final application package intentionally contains no yt-dlp, gallery-dl, Deno, FFmpeg, or FFprobe runtime. Ghostblood's Initial Setup/bootstrap installs those components into the application-data runtime sandbox, and the same sandbox is used whether Ghostblood is launched from source or as the packaged executable.
 
-For v1.2.2 alpha, the successful automated run creates:
-- Ghostblood_Reliquary_v1.2.2_alpha_Windows_x64.zip
-- Ghostblood_Reliquary_v1.2.2_alpha_Windows_x64.zip.sha256
+For v1.2.11 alpha, the successful automated run creates:
+- Ghostblood_Reliquary_v1.2.11_alpha_Windows_x64.zip
+- Ghostblood_Reliquary_v1.2.11_alpha_Windows_x64.zip.sha256
 - windows-native-build.log
 - windows-native-validation\gui-and-profile-tests.json
 - windows-native-validation\pass27-workflow-runtime.json

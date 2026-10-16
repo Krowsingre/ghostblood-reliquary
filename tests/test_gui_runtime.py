@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 from pathlib import Path
@@ -10,11 +11,11 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
-    from PySide6.QtCore import QPoint, QSettings, Qt
-    from PySide6.QtGui import QColor, QFont, QImage
+    from PySide6.QtCore import QEvent, QPoint, QSettings, Qt
+    from PySide6.QtGui import QColor, QFont, QImage, QKeyEvent
     from PySide6.QtTest import QTest
     from PySide6.QtMultimedia import QVideoFrame
-    from PySide6.QtWidgets import QApplication, QMessageBox
+    from PySide6.QtWidgets import QApplication, QDialog, QLineEdit, QMessageBox, QVBoxLayout
 except ModuleNotFoundError as exc:
     raise unittest.SkipTest("PySide6 is required for GUI runtime tests") from exc
 
@@ -216,7 +217,7 @@ class GuiRuntimeTests(unittest.TestCase):
         self.assertNotIn("transfer", locked_topics)
         self.assertNotIn("search", locked_topics)
         self.assertNotIn("preferences", locked_topics)
-        self.assertNotIn("preview", locked_topics)
+        self.assertIn("preview", locked_topics)
         self.assertNotIn("media_player", locked_topics)
 
         preferences.show_guide_info_panel("license")
@@ -260,13 +261,19 @@ class GuiRuntimeTests(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(window._current_page_id, "home")
 
-    def test_home_escape_quits_and_shift_escape_restarts_without_confirmations(self) -> None:
+    def test_home_escape_quits_on_second_press_and_shift_escape_restarts_without_confirmations(self) -> None:
         window = self.build_window()
         self.assertEqual(window._current_page_id, "home")
         with patch.object(window, "close") as close_mock:
             QTest.keyClick(window, Qt.Key.Key_Escape)
             self.app.processEvents()
+            close_mock.assert_not_called()
+            QTest.keyClick(window, Qt.Key.Key_Escape)
+            self.app.processEvents()
             close_mock.assert_called_once_with()
+        # close() was mocked, so the force-quit request must not leak into the
+        # real close in tearDown, which would arm the exit watchdog.
+        window._force_quit_requested = False
         self.assertFalse(window._confirmation_active)
         self.assertEqual(window._confirmation_action, "")
 
@@ -282,6 +289,331 @@ class GuiRuntimeTests(unittest.TestCase):
             restart_mock.assert_called_once_with(window)
         self.assertFalse(window._confirmation_active)
         self.assertEqual(window._confirmation_action, "")
+
+    def test_home_escape_needs_a_second_press_within_the_window(self) -> None:
+        window = self.build_window()
+        with patch.object(window, "close") as close_mock:
+            QTest.keyClick(window, Qt.Key.Key_Escape)
+            self.assertGreater(window._escape_quit_deadline, time.monotonic())
+            # The first press expires, so the next one only arms it again.
+            window._escape_quit_deadline = time.monotonic() - 1.0
+            QTest.keyClick(window, Qt.Key.Key_Escape)
+            self.app.processEvents()
+            close_mock.assert_not_called()
+            # Any other key disarms a pending quit.
+            QTest.keyClick(window, Qt.Key.Key_A)
+            self.assertEqual(window._escape_quit_deadline, 0.0)
+            QTest.keyClick(window, Qt.Key.Key_Escape)
+            self.app.processEvents()
+            close_mock.assert_not_called()
+
+    def test_close_stops_workers_before_removing_partial_files(self) -> None:
+        window = self.build_window()
+        partial = self.paths.temporary / ".media-item-test" / "video.f137.mp4.part"
+        partial.parent.mkdir(parents=True, exist_ok=True)
+        partial.write_bytes(b"partial")
+        seen: dict[str, bool] = {}
+
+        class FakeWorker:
+            running = True
+
+            def isRunning(self) -> bool:
+                return self.running
+
+            def stop_process_for_shutdown(self) -> None:
+                seen["partial_present_when_stopped"] = partial.exists()
+
+            def wait(self, _milliseconds: int) -> bool:
+                self.running = False
+                return True
+
+        window.download_worker = FakeWorker()  # type: ignore[assignment]
+        window._quit_confirmed = True  # the user already chose to quit
+        window.close()
+        self.app.processEvents()
+        self.window = None
+        self.assertTrue(seen["partial_present_when_stopped"])
+        self.assertFalse(partial.exists())
+        self.assertFalse(self.paths.temporary.exists())
+
+    def test_force_quit_arms_an_exit_watchdog_and_still_cleans_up(self) -> None:
+        window = self.build_window()
+        partial = self.paths.temporary / ".media-item-test" / "audio.part"
+        partial.parent.mkdir(parents=True, exist_ok=True)
+        partial.write_bytes(b"partial")
+        with patch("ghostblood.window.threading.Timer") as timer_mock:
+            window.force_quit()
+            self.app.processEvents()
+        self.window = None
+        timer_mock.assert_called_once()
+        self.assertEqual(timer_mock.call_args.args[0], window._FORCE_QUIT_EXIT_SECONDS)
+        timer_mock.return_value.start.assert_called_once_with()
+        self.assertFalse(partial.exists())
+
+    def test_normal_close_does_not_arm_the_exit_watchdog(self) -> None:
+        window = self.build_window()
+        with patch("ghostblood.window.threading.Timer") as timer_mock:
+            window.close()
+            self.app.processEvents()
+        self.window = None
+        timer_mock.assert_not_called()
+
+    def test_escape_hint_appears_in_the_existing_message_area(self) -> None:
+        window = self.build_window()
+        home = window.pages["home"]
+        with patch.object(window, "close"):
+            QTest.keyClick(window, Qt.Key.Key_Escape)
+            self.app.processEvents()
+        window._force_quit_requested = False
+        self.assertTrue(home._progress_visible)
+        self.assertEqual(home.progress_status.text(), "Press Esc again to quit")
+
+    def test_quit_asks_first_while_a_download_is_running(self) -> None:
+        window = self.build_window()
+
+        class RunningWorker:
+            def isRunning(self) -> bool:
+                return True
+
+        window.download_worker = RunningWorker()
+        with patch.object(window, "_stop_workers_for_quit") as stop:
+            window.force_quit()
+            self.app.processEvents()
+        stop.assert_not_called()
+        self.assertTrue(window._confirmation_active)
+        self.assertFalse(window._force_quit_requested)
+        # Confirming is an explicit choice, so the next close goes through.
+        window._quit_confirmed = True
+        window.download_worker = None
+        window.close()
+        self.app.processEvents()
+        self.window = None
+
+    def test_quit_is_immediate_when_nothing_is_running(self) -> None:
+        window = self.build_window()
+        with patch.object(window, "close") as close:
+            window.force_quit()
+        close.assert_called_once()
+        window._force_quit_requested = False
+
+    def _auth_required(self, url):
+        from ghostblood.source_resolver import ResolutionState, ResolvedSource
+
+        return ResolvedSource(
+            success=False,
+            state=ResolutionState.AUTHENTICATION_REQUIRED,
+            original_url=url,
+            error="This source requires authentication before Ghostblood can access its media.",
+        )
+
+    def test_a_login_wall_turns_the_function_bar_into_the_sign_in_card(self) -> None:
+        window = self.build_window()
+        home = window.pages["home"]
+        window._inspection_urls = ["https://www.example.test/private/1"]
+        window._source_inspection_finished(
+            "https://www.example.test/private/1",
+            self._auth_required("https://www.example.test/private/1"),
+        )
+        for _ in range(30):
+            self.app.processEvents()
+            QTest.qWait(20)
+        self.assertTrue(home.sign_in_active())
+        self.assertTrue(home.sign_in.isVisible())
+        self.assertEqual(home.sign_in.heading.text(), "Sign in to example.test")
+        self.assertFalse(home.sign_in.sign_in_button.isEnabled())
+        # The card takes exactly the function bar's width.
+        self.assertEqual(
+            home.sign_in.width(), round(516 * home._scale_factor)
+        )
+        seen = []
+        home.sign_in_submitted.connect(lambda u, p: seen.append((u, p)))
+        home.sign_in.user_edit.setText("me@example.test")
+        home.sign_in.password_edit.setText("hunter2")
+        self.assertTrue(home.sign_in.sign_in_button.isEnabled())
+        from unittest.mock import patch
+
+        from ghostblood.signin_worker import SignInWorker
+
+        with patch.object(SignInWorker, "start"):
+            home.sign_in.sign_in_button.click()
+        self.assertEqual(seen, [("me@example.test", "hunter2")])
+        # Nothing typed stays in the fields.
+        self.assertEqual(home.sign_in.user_edit.text(), "")
+        self.assertEqual(home.sign_in.password_edit.text(), "")
+        home.sign_in.ask_code("Enter the code")
+        self.assertTrue(home.sign_in.code_edit.isVisible())
+        self.assertFalse(home.sign_in.password_edit.isVisible())
+        window._signin_worker = None
+
+    def test_sign_in_card_closes_on_escape_and_restores_home(self) -> None:
+        window = self.build_window()
+        home = window.pages["home"]
+        window._inspection_urls = ["https://www.example.test/private/1"]
+        window._source_inspection_finished(
+            "https://www.example.test/private/1",
+            self._auth_required("https://www.example.test/private/1"),
+        )
+        for _ in range(30):
+            self.app.processEvents()
+            QTest.qWait(20)
+        self.assertTrue(home.sign_in_active())
+        QTest.keyClick(window, Qt.Key.Key_Escape)
+        for _ in range(30):
+            self.app.processEvents()
+            QTest.qWait(20)
+        self.assertFalse(home.sign_in_active())
+        self.assertFalse(home.sign_in.isVisible())
+        self.assertFalse(window._force_quit_requested)
+
+    def test_successful_sign_in_keeps_cookies_in_memory_and_retries_the_link(self) -> None:
+        from unittest.mock import patch
+
+        from ghostblood.site_login import LoginResult, Outcome
+
+        window = self.build_window()
+        url = "https://www.example.test/private/1"
+        window._inspection_urls = [url]
+        window._source_inspection_finished(url, self._auth_required(url))
+        for _ in range(30):
+            self.app.processEvents()
+            QTest.qWait(20)
+        cookies = [{"name": "sid", "value": "SECRET", "domain": ".example.test", "path": "/", "secure": True,
+                    "httpOnly": True, "expires": -1}]
+        with patch.object(window, "_inspect_download_sources") as retry:
+            window._sign_in_finished(LoginResult(Outcome.SIGNED_IN, cookies=cookies))
+            for _ in range(40):
+                self.app.processEvents()
+                QTest.qWait(20)
+        retry.assert_called_once_with([url])
+        self.assertTrue(window.site_session_store.has_session_for(url))
+        usable = window.site_session_store.usable_cookie_file(url)
+        self.assertIn("SECRET", usable.read_text(encoding="utf-8"))
+        self.assertFalse(any(
+            "SECRET" in p.read_text(encoding="utf-8", errors="ignore")
+            for p in self.paths.app_data.rglob("*") if p.is_file() and p != usable
+        ))
+        window.site_session_store.sign_out()
+        self.assertFalse(usable.exists())
+
+    def test_use_my_browser_sign_in_sets_the_browser_for_this_run_only(self) -> None:
+        from unittest.mock import patch
+
+        from ghostblood.site_sessions import browser_cookie_args, set_browser_cookie_source
+
+        window = self.build_window()
+        url = "https://www.example.test/private/1"
+        window._inspection_urls = [url]
+        window._source_inspection_finished(url, self._auth_required(url))
+        for _ in range(30):
+            self.app.processEvents()
+            QTest.qWait(20)
+        try:
+            with patch("ghostblood.download_controller.installed_cookie_browsers", return_value=["edge"]), \
+                    patch.object(window, "_inspect_download_sources") as retry:
+                window._sign_in_use_browser()
+                for _ in range(40):
+                    self.app.processEvents()
+                    QTest.qWait(20)
+            retry.assert_called_once_with([url])
+            self.assertEqual(browser_cookie_args(), ["--cookies-from-browser", "edge"])
+            # Refused again: the choice is dropped and the user is told why.
+            window._inspection_urls = [url]
+            window._source_inspection_finished(url, self._auth_required(url))
+            self.assertEqual(browser_cookie_args(), [])
+        finally:
+            set_browser_cookie_source("")
+            window.pages["home"].request_progress_acknowledgement  # keep the attribute referenced
+
+    def test_sign_in_card_offers_the_browsers_first_and_explains_the_limits(self) -> None:
+        from unittest.mock import patch
+
+        from ghostblood.site_sessions import browser_cookie_args, set_browser_cookie_source
+
+        window = self.build_window()
+        home = window.pages["home"]
+        url = "https://www.example.test/private/1"
+        window._inspection_urls = [url]
+        try:
+            with patch("ghostblood.download_controller.installed_cookie_browsers",
+                       return_value=["firefox", "edge", "chrome"]), \
+                    patch.object(window, "_inspect_download_sources") as retry:
+                window._source_inspection_finished(url, self._auth_required(url))
+                for _ in range(30):
+                    self.app.processEvents()
+                    QTest.qWait(20)
+                card = home.sign_in
+                self.assertTrue(card.browser_combo.isVisible())
+                self.assertFalse(card.user_edit.isVisible())
+                self.assertEqual(card.selected_browser(), "firefox")
+                self.assertEqual(
+                    [card.browser_combo.itemText(i) for i in range(card.browser_combo.count())],
+                    ["Firefox", "Edge", "Chrome"],
+                )
+                self.assertIn("no browser is guaranteed", card.note.text())
+                self.assertIn("Firefox", card.note.text())
+                self.assertEqual(card.sign_in_button.text(), "Use Firefox")
+                # Switch to typing details and back.
+                card.browser_button.click()
+                self.assertTrue(card.user_edit.isVisible())
+                card.browser_button.click()
+                self.assertTrue(card.browser_combo.isVisible())
+                card.browser_combo.setCurrentIndex(2)
+                card.sign_in_button.click()
+                for _ in range(40):
+                    self.app.processEvents()
+                    QTest.qWait(20)
+            retry.assert_called_once_with([url])
+            self.assertEqual(browser_cookie_args(), ["--cookies-from-browser", "chrome"])
+        finally:
+            set_browser_cookie_source("")
+
+    def test_escape_hint_does_not_disturb_a_running_operation(self) -> None:
+        window = self.build_window()
+        home = window.pages["home"]
+        home.begin_progress("Downloading video")
+        self.app.processEvents()
+        cancel_before = home._cancel_enabled
+        with patch.object(window, "close"):
+            QTest.keyClick(window, Qt.Key.Key_Escape)
+            self.app.processEvents()
+        self.assertEqual(home.progress_status.text(), "Press Esc again to quit")
+        self.assertTrue(home._progress_visible)
+        self.assertEqual(home._cancel_enabled, cancel_before)
+        # Once the hint expires the operation's own stage text returns.
+        home._transient_status_until = 0.0
+        home._render_ellipsis()
+        self.assertTrue(home.progress_status.text().startswith("Downloading video"))
+
+    def test_dialogs_keep_their_own_escape_and_tab_behaviour(self) -> None:
+        window = self.build_window()
+        dialog = QDialog(window)
+        layout = QVBoxLayout(dialog)
+        first = QLineEdit(dialog)
+        second = QLineEdit(dialog)
+        layout.addWidget(first)
+        layout.addWidget(second)
+        dialog.show()
+        first.setFocus()
+        self.app.processEvents()
+
+        with patch.object(window, "close") as close_mock:
+            for _ in range(2):
+                self.app.sendEvent(
+                    first,
+                    QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier),
+                )
+            close_mock.assert_not_called()
+        self.assertEqual(window._escape_quit_deadline, 0.0)
+
+        before = window._tab_focus_step
+        self.app.sendEvent(
+            first,
+            QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Tab, Qt.KeyboardModifier.NoModifier),
+        )
+        self.app.processEvents()
+        self.assertEqual(window._tab_focus_step, before)
+        self.assertIs(dialog.focusWidget(), second)
+        dialog.close()
 
     def test_guide_preserves_standard_frame_and_even_three_panel_composition(self) -> None:
         window = self.build_window()
@@ -353,6 +685,407 @@ class GuiRuntimeTests(unittest.TestCase):
         self.assertEqual(window._current_page_id, "preview")
         self.assertIs(window.page_stack.currentWidget(), window.pages["preview"])
 
+    def _preview_window(self, urls: list[str], context: str = "home"):
+        window = self.build_window(PREVIEW_UNLOCK_BIT)
+        prepared: list[tuple[int, str | None, int]] = []
+        window._prepare_preview_item = (  # type: ignore[method-assign]
+            lambda index, quality=None, start_ms=0: prepared.append((index, quality, start_ms))
+        )
+        window.open_preview_page()
+        entries = [(f"Video {i + 1}", url) for i, url in enumerate(urls)]
+        window._begin_preview_session(entries, "High", context, "video")
+        self.app.processEvents()
+        return window, prepared
+
+    def test_preview_controls_buffering_text_and_errors_sit_on_the_video(self) -> None:
+        window, _prepared = self._preview_window(["https://example.test/a"])
+        page = window.preview_page
+        page.resize(900, 520)
+        page.apply_scale(1.0)
+        self.app.processEvents()
+        page.set_loading(True)
+        self.app.processEvents()
+        status = page.status_label
+        surface = page.canvas
+        # Buffering text: bottom-left with equal left and bottom padding.
+        self.assertEqual(status.text()[:9], "Preparing")
+        self.assertEqual(status.x(), surface.height() - (status.y() + status.height()))
+        page.set_loading(False)
+        self.assertTrue(page.status_label.isHidden())
+        page.set_error("This video is private.")
+        self.assertFalse(page.error_label.isHidden())
+        self.assertEqual(page.error_label.text(), "This video is private.")
+        self.assertEqual(page.last_error, "This video is private.")
+        # Single video: no previous/next controls.
+        self.assertTrue(page.previous_button.isHidden())
+        self.assertTrue(page.next_button.isHidden())
+
+    def test_preview_click_on_the_picture_does_not_pause(self) -> None:
+        window, _prepared = self._preview_window(["https://example.test/a"])
+        page = window.preview_page
+        page.resize(900, 520)
+        page.apply_scale(1.0)
+        page.set_stream("http://127.0.0.1:9/preview.ts", "video", duration_s=60.0)
+        self.app.processEvents()
+        with patch.object(page.player, "pause") as pause, patch.object(page.player, "play") as play, \
+                patch.object(page, "_load_stream") as reload:
+            QTest.mouseClick(page.chrome, Qt.MouseButton.LeftButton, pos=page.chrome.rect().center())
+            QTest.mouseClick(page.canvas.view.viewport(), Qt.MouseButton.LeftButton)
+            self.app.processEvents()
+            pause.assert_not_called()
+            play.assert_not_called()
+            # Space (and K) still toggle playback; the Play button is the other way.
+            self.assertTrue(page.handle_key(int(Qt.Key.Key_Space)))
+            self.assertTrue(page.handle_key(int(Qt.Key.Key_K)))
+            self.assertFalse(page.play_button.icon().isNull())
+        page.clear_media()
+
+    def test_preview_player_controls_collapse_speed_and_keys(self) -> None:
+        window, _prepared = self._preview_window(["https://example.test/a"])
+        page = window.preview_page
+        page.resize(900, 520)
+        page.apply_scale(1.0)
+        page.set_stream("http://127.0.0.1:9/preview.ts", "video", duration_s=100.0)
+        self.app.processEvents()
+        # Every control is drawn, not missing an image asset.
+        for button in (
+            page.play_button, page.volume_button, page.fullscreen_button,
+            page.mini_button, page.collapse_button, page.expand_button,
+        ):
+            self.assertFalse(button.icon().isNull(), button.toolTip())
+        self.assertFalse(page.collapsed)
+        self.assertFalse(page.capsule.isHidden())
+        page.collapse_button.click()
+        self.assertTrue(page.collapsed)
+        self.assertTrue(page.capsule.isHidden())
+        self.assertFalse(page.expand_button.isHidden())
+        self.assertFalse(page.progress_line.isHidden())
+        page.expand_button.click()
+        self.assertFalse(page.collapsed)
+        self.assertFalse(page.capsule.isHidden())
+        # Speed.
+        page.set_speed(1.5)
+        self.assertEqual(page.speed_button.text(), "1.5×")
+        self.assertAlmostEqual(page.player.playbackRate(), 1.5)
+        page.handle_key(int(Qt.Key.Key_BracketRight))
+        self.assertEqual(page._speed, 2.0)
+        page.handle_key(int(Qt.Key.Key_BracketLeft))
+        page.handle_key(int(Qt.Key.Key_BracketLeft))
+        self.assertEqual(page._speed, 1.25)
+        # Seek keys, volume wheel, mute.
+        page._seek_to_ms(30_000)
+        page.handle_key(int(Qt.Key.Key_L))
+        self.assertEqual(page.current_position_ms, 40_000)
+        page.handle_key(int(Qt.Key.Key_5))
+        self.assertEqual(page.current_position_ms, 50_000)
+        page.handle_key(int(Qt.Key.Key_Home))
+        self.assertEqual(page.current_position_ms, 0)
+        page.volume_slider.setValue(50)
+        page._wheel_volume(120)
+        self.assertEqual(page.volume_slider.value(), 55)
+        page.handle_key(int(Qt.Key.Key_C))
+        self.assertTrue(page.collapsed)
+        page.handle_key(int(Qt.Key.Key_C))
+        page.clear_media()
+
+    def test_preview_miniplayer_moves_the_video_and_returns(self) -> None:
+        window, _prepared = self._preview_window(["https://example.test/a"])
+        page = window.preview_page
+        page.resize(900, 520)
+        page.apply_scale(1.0)
+        page.set_stream("http://127.0.0.1:9/preview.ts", "video", duration_s=100.0)
+        self.app.processEvents()
+        asked = []
+        page.expand_requested.connect(lambda: asked.append(True))
+        page.mini_button.click()
+        self.assertTrue(page.miniplayer_open)
+        self.assertTrue(page.miniplayer.isVisible())
+        self.assertFalse(page.mini_note.isHidden())
+        # Leaving the page keeps it playing in the miniplayer.
+        with patch.object(page.player, "pause") as pause:
+            page.close_page()
+            pause.assert_not_called()
+        page.miniplayer.expand_button.click()
+        self.assertFalse(page.miniplayer_open)
+        self.assertFalse(page.miniplayer.isVisible())
+        self.assertEqual(asked, [True])
+        page.enter_miniplayer()
+        page.clear_media()
+        self.assertFalse(page.miniplayer_open)
+        self.assertFalse(page.miniplayer.isVisible())
+
+    def test_preview_scrubber_needs_a_duration_and_hides_for_live(self) -> None:
+        window, _prepared = self._preview_window(["https://example.test/a"])
+        page = window.preview_page
+        page.set_stream("http://127.0.0.1:9/preview.ts", "video", duration_s=185.0)
+        self.assertFalse(page.position_slider.isHidden())
+        self.assertEqual(page.position_slider.maximum(), 185_000)
+        self.assertEqual(page.duration_label.text(), "3:05")
+        page.clear_media()
+        page.set_live(True)
+        page.set_stream("http://127.0.0.1:9/preview.ts", "video", duration_s=0.0)
+        self.assertTrue(page.position_slider.isHidden())
+        self.assertEqual(page.elapsed_label.text(), "LIVE")
+        self.assertEqual(page.download_button.text(), "Record")
+        page.clear_media()
+
+    def test_preview_seek_restarts_the_stream_at_the_new_time(self) -> None:
+        window, _prepared = self._preview_window(["https://example.test/a"])
+        page = window.preview_page
+        page.set_stream("http://127.0.0.1:9/preview.ts", "video", duration_s=300.0)
+        page._seek_to_ms(90_000)
+        self.assertIn("start=90.000", page.media_url.toString())
+        self.assertEqual(page.current_position_ms, 90_000)
+        page._seek_to_ms(0)
+        self.assertNotIn("start=", page.media_url.toString())
+        page.clear_media()
+
+    def test_preview_cycles_the_queue_and_resets_quality_to_the_queue_default(self) -> None:
+        window, prepared = self._preview_window(
+            ["https://example.test/a", "https://example.test/b", "https://example.test/c"]
+        )
+        page = window.preview_page
+        self.assertFalse(page.next_button.isHidden())
+        self.assertEqual(prepared[-1][:2], (0, "High"))
+        # Change video 1's quality: it is re-resolved at that quality.
+        page._quality_chosen("Low")
+        self.assertEqual(prepared[-1][:2], (0, "Low"))
+        self.assertEqual(page.current_quality, "Low")
+        self.assertEqual(window._preview_overrides, {"https://example.test/a": "Low"})
+        # Next video opens at the queue-wide quality, wrapping around at the ends.
+        page.cycle(1)
+        self.assertEqual(page.current_index, 1)
+        self.assertEqual(page.current_quality, "High")
+        self.assertEqual(prepared[-1][:2], (1, "High"))
+        page.cycle(-1)
+        self.assertEqual(page.current_index, 0)
+        self.assertEqual(page.current_quality, "High")
+        page.cycle(-1)
+        self.assertEqual(page.current_index, 2)
+        # The earlier change is still remembered for the download.
+        self.assertEqual(window._preview_overrides, {"https://example.test/a": "Low"})
+        # Choosing the queue quality again removes the override.
+        page.set_current_item(0)
+        page._quality_chosen("Low")
+        page._quality_chosen("High")
+        self.assertEqual(window._preview_overrides, {})
+
+    def test_preview_download_confirms_changed_quality_then_starts_from_home(self) -> None:
+        window, _prepared = self._preview_window(
+            ["https://example.test/a", "https://example.test/b"]
+        )
+        started: list[bool] = []
+        window.start_download = lambda: started.append(True)  # type: ignore[method-assign]
+        page = window.preview_page
+        page._quality_chosen("Lowest")
+        self.assertEqual(window._current_page_id, "preview")
+        asked: list[str] = []
+
+        def decline(_parent, _title, text, *_args):
+            asked.append(text)
+            return QMessageBox.StandardButton.Cancel
+
+        with patch.object(QMessageBox, "question", side_effect=decline):
+            page.download_button.click()
+        self.assertIn("Video 1: Lowest", asked[0])
+        self.assertNotIn("Video 2", asked[0])
+        self.assertEqual(started, [])
+        self.assertEqual(window._current_page_id, "preview")
+
+        with patch.object(
+            QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes
+        ):
+            page.download_button.click()
+        self.assertEqual(started, [True])
+        self.assertEqual(window._current_page_id, "home")
+        # The change survives for the download.
+        self.assertEqual(window._preview_overrides, {"https://example.test/a": "Lowest"})
+
+    def test_preview_download_without_changes_does_not_ask(self) -> None:
+        window, _prepared = self._preview_window(["https://example.test/a"])
+        started: list[bool] = []
+        window.start_download = lambda: started.append(True)  # type: ignore[method-assign]
+        with patch.object(QMessageBox, "question") as question:
+            window.preview_page.download_button.click()
+        question.assert_not_called()
+        self.assertEqual(started, [True])
+        self.assertEqual(window._current_page_id, "home")
+
+    def test_preview_back_discards_quality_changes(self) -> None:
+        window, _prepared = self._preview_window(["https://example.test/a"])
+        window.preview_page._quality_chosen("Low")
+        self.assertTrue(window._preview_overrides)
+        window.preview_page.close_button.click()
+        self.assertEqual(window._preview_overrides, {})
+        self.assertEqual(window._current_page_id, "home")
+
+    def test_preview_download_from_the_quality_step_confirms_the_step(self) -> None:
+        self.settings.setValue("downloads/ask_quality", True)
+        window = self.build_window(PREVIEW_UNLOCK_BIT)
+        home = window.pages["home"]
+        window._prepare_preview_item = lambda *a, **k: None  # type: ignore[method-assign]
+        window._pending_queue_items = [
+            QueueItem(url="https://example.test/a", title="First"),
+            QueueItem(url="https://example.test/b", title="Second"),
+        ]
+        home.begin_download_quality_step("High")
+        self.app.processEvents()
+        confirmed: list[str] = []
+        home.download_step_bar.quality_confirmed.connect(confirmed.append)
+        window.preview_from_download_step("High")
+        self.app.processEvents()
+        self.assertEqual(window._current_page_id, "preview")
+        self.assertEqual(window.preview_page.item_count, 2)
+        window.preview_page.download_button.click()
+        self.app.processEvents()
+        self.assertEqual(window._current_page_id, "home")
+        self.assertEqual(confirmed, ["High"])
+
+    def test_launch_applies_preview_quality_changes_to_those_videos_only(self) -> None:
+        window = self.build_window(PREVIEW_UNLOCK_BIT)
+        window._pending_queue_items = [
+            QueueItem(url="https://example.test/a", title="First"),
+            QueueItem(url="https://example.test/b", title="Second"),
+        ]
+        window._pending_download_quality = "High"
+        window._preview_overrides = {"https://example.test/a": "Lowest"}
+        window._start_next_queue_item = lambda: None  # type: ignore[method-assign]
+        window._launch_pending_queue(Path(self.temporary.name))
+        run = window.queue_run
+        self.assertEqual([item.quality for item in run.items], ["Lowest", ""])
+        self.assertEqual(window._preview_overrides, {})
+
+
+    def _snatch_result(self, count: int):
+        from ghostblood.source_resolver import ResolutionState, ResolvedSource, ResolverDiagnostic
+
+        def descriptor(index: int) -> dict:
+            return {
+                "url": f"https://cdn.example.test/file{index}.mp4",
+                "title": f"Clip {index}",
+                "method": "direct-media",
+                "protocol": "http",
+                "request_headers": (("Referer", "https://page.example.test/"),),
+                "has_audio": True,
+                "has_video": True,
+                "metadata": {},
+            }
+
+        candidates = tuple(descriptor(i) for i in range(1, count + 1))
+        return ResolvedSource(
+            success=True,
+            state=ResolutionState.DOWNLOADABLE,
+            original_url="https://page.example.test/f/clip.mp4",
+            resolved_url=candidates[0]["url"],
+            method="direct-media",
+            profile_id="yt-dlp",
+            profile_name="yt-dlp",
+            protocol="http",
+            media_items=({"url": candidates[0]["url"], "direct": True, "metadata": {}},),
+            target_candidates=candidates if count > 1 else (),
+            requires_target_selection=count > 1,
+            has_audio=True,
+            has_video=True,
+            diagnostics=(ResolverDiagnostic("yt-dlp", ResolutionState.UNSUPPORTED, "Unsupported URL"),),
+        )
+
+    def _snatch_window(self, count: int):
+        window = self.build_window(0)  # Preview is not unlocked: this must still work.
+        played: list[int] = []
+        window._preview_resolved = lambda res, token=None: played.append(res.inputs[0].url)  # type: ignore[method-assign]
+        window._inspect_next_download_source = lambda: None  # type: ignore[method-assign]
+        window._inspection_urls = ["https://page.example.test/f/clip.mp4"]
+        window._inspection_index = 0
+        window._source_inspection_finished(
+            "https://page.example.test/f/clip.mp4", self._snatch_result(count)
+        )
+        self.app.processEvents()
+        return window, played
+
+    def test_found_file_is_confirmed_in_preview_even_when_preview_is_locked(self) -> None:
+        window, played = self._snatch_window(1)
+        self.assertEqual(window._current_page_id, "preview")
+        self.assertEqual(played, ["https://cdn.example.test/file1.mp4"])
+        page = window.preview_page
+        self.assertFalse(page.download_button.isHidden())
+        self.assertTrue(page.download_button.isEnabled())
+        self.assertTrue(page.all_button.isHidden())
+        page.download_button.click()
+        self.assertEqual(window._current_page_id, "home")
+        self.assertEqual(
+            [item.resolved_url for item in window._inspection_items], ["https://cdn.example.test/file1.mp4"]
+        )
+        self.assertEqual(window._inspection_index, 1)
+
+    def test_several_found_files_can_be_scrolled_and_one_downloaded(self) -> None:
+        window, played = self._snatch_window(3)
+        page = window.preview_page
+        self.assertEqual(page.item_count, 3)
+        self.assertFalse(page.all_button.isHidden())
+        page.cycle(1)
+        page.cycle(1)
+        self.assertEqual(page.current_index, 2)
+        self.assertEqual(played[-1], "https://cdn.example.test/file3.mp4")
+        page.download_button.click()
+        self.assertEqual(
+            [item.resolved_url for item in window._inspection_items], ["https://cdn.example.test/file3.mp4"]
+        )
+
+    def test_download_all_toggle_takes_every_found_file(self) -> None:
+        window, _played = self._snatch_window(3)
+        page = window.preview_page
+        page.all_button.click()
+        self.assertTrue(page.download_all)
+        self.assertEqual(page.download_button.text(), "Download all")
+        page.download_button.click()
+        self.assertEqual(
+            [item.resolved_url for item in window._inspection_items],
+            [f"https://cdn.example.test/file{i}.mp4" for i in (1, 2, 3)],
+        )
+
+    def test_declining_a_found_file_gives_its_own_message_and_downloads_nothing(self) -> None:
+        window, _played = self._snatch_window(1)
+        window.preview_page.close_button.click()
+        self.app.processEvents()
+        self.assertEqual(window._current_page_id, "home")
+        self.assertEqual(window._inspection_items, [])
+        self.assertIsNone(window._snatch)
+        log = window.message_log_file.read_text(encoding="utf-8")
+        self.assertIn("declined the file found", log)
+
+    def test_recognised_sites_and_direct_urls_do_not_ask(self) -> None:
+        from dataclasses import replace
+
+        from ghostblood.download_controller import snatch_needs_confirmation
+
+        result = self._snatch_result(1)
+        self.assertTrue(snatch_needs_confirmation(result))
+        self.assertFalse(snatch_needs_confirmation(replace(result, diagnostics=())))
+        self.assertFalse(snatch_needs_confirmation(replace(result, method="gallery-dl")))
+        self.assertFalse(snatch_needs_confirmation(replace(result, method="yt-dlp")))
+        self.assertTrue(snatch_needs_confirmation(self._snatch_result(2)))
+
+    def test_message_log_is_redacted_rotated_and_named_in_the_failure_dialog(self) -> None:
+        window = self.build_window(0)
+        window._append_message_log("fetch https://a.test/v.mp4?token=SECRET failed")
+        text = window.message_log_file.read_text(encoding="utf-8")
+        self.assertNotIn("SECRET", text)
+        self.assertIn("https://a.test/v.mp4?<redacted>", text)
+        window.message_log_file.write_text("x" * 1_100_000, encoding="utf-8")
+        window._append_message_log("after rotation")
+        self.assertTrue(window.message_log_file.with_name("message-log.1.txt").exists())
+        self.assertIn("after rotation", window.message_log_file.read_text(encoding="utf-8"))
+        shown: list[str] = []
+        with patch.object(QMessageBox, "critical", side_effect=lambda _p, _t, text: shown.append(text)):
+            window.active_request = object()  # type: ignore[assignment]
+            from ghostblood.downloader import DownloadResult
+
+            window._validated_download_result = lambda r: r  # type: ignore[method-assign]
+            window._history_enabled = lambda: False  # type: ignore[method-assign]
+            window._download_finished(DownloadResult(success=False, error="boom"))
+        self.assertIn(str(window.message_log_file), shown[0])
+
+
     def test_future_features_reveal_as_lightweight_placeholders(self) -> None:
         mask = CONVERSION_UNLOCK_BIT | TRANSFER_UNLOCK_BIT | SEARCH_UNLOCK_BIT
         window = self.build_window(mask)
@@ -369,8 +1102,13 @@ class GuiRuntimeTests(unittest.TestCase):
             home.set_mode(mode)
             self.app.processEvents()
             self.assertEqual(home.current_mode, mode)
-            self.assertFalse(home.future_label.isHidden())
-            self.assertEqual(home.future_label.text(), message)
+            if mode == "transfer":
+                self.assertFalse(home.transfer_panel.isHidden())
+                self.assertTrue(home.future_label.isHidden())
+            else:
+                self.assertFalse(home.future_label.isHidden())
+                self.assertEqual(home.future_label.text(), message)
+                self.assertTrue(home.transfer_panel.isHidden())
             self.assertTrue(home.download_button.isHidden())
             self.assertTrue(home.url_bar.isHidden())
 
@@ -415,6 +1153,7 @@ class GuiRuntimeTests(unittest.TestCase):
             "Default Download Folder",
             "Confirm Download Quality",
             "Accelerate Compatible Downloads",
+            "Simultaneous Downloads",
             "Validate Downloads",
             "Start in Minimized Mode",
             "Check for Updates",
@@ -649,6 +1388,34 @@ class GuiRuntimeTests(unittest.TestCase):
             self.assertEqual(plan.filename, "Track")
             self.assertTrue(plan.filename_editable)
 
+    def test_queued_items_get_their_own_location_plan_and_name(self) -> None:
+        window = self.build_window()
+        home = window.pages["home"]
+        window._pending_download_mode = "video"
+        window._pending_queue_items = [
+            QueueItem(url="https://test.example/a", title="A"),
+            QueueItem(url="https://test.example/b", title="B"),
+        ]
+        with patch.object(home, "begin_download_location_step") as location:
+            window._download_quality_selected("High")
+        plans = location.call_args[0][0]
+        self.assertEqual([p.original_filename for p in plans], ["A", "B"])
+        base = Path(self.temporary.name)
+        chosen = [
+            plans[0].with_destination(base / "x").with_metadata(
+                artist_name="", filename="Renamed A"
+            ),
+            plans[1].with_destination(base / "y"),
+        ]
+        with patch.object(window, "_complete_inline_download_setup") as complete:
+            window._download_location_selected(chosen)
+        complete.assert_called_once()
+        first, second = window._pending_queue_items
+        self.assertEqual(first.destination, str(base / "x"))
+        self.assertEqual(second.destination, str(base / "y"))
+        self.assertEqual(first.filename_override, "Renamed A")
+        self.assertEqual(second.filename_override, "")
+
     def test_unknown_source_requires_inline_continue(self) -> None:
         window = self.build_window()
         home = window.pages["home"]
@@ -707,7 +1474,7 @@ class GuiRuntimeTests(unittest.TestCase):
         self.assertTrue(home.download_button.isEnabled())
         self.assertTrue(home.url_bar.isVisible())
         self.assertTrue(home.download_button.property("cancel"))
-        self.assertFalse(home.audio_radio.isVisible())
+        self.assertTrue(home.audio_radio.isVisible())
         self.assertFalse(home.video_radio.isVisible())
 
         home.download_button.click()
@@ -801,8 +1568,8 @@ class GuiRuntimeTests(unittest.TestCase):
         self.assertEqual(home.download_card.geometry(), initial_card)
         self.assertEqual(home.progress_status.text(), "Choose download quality")
         self.assertFalse(home.progress_status.isHidden())
-        self.assertFalse(home.progress_media.isHidden())
-        self.assertTrue(home.audio_radio.isHidden())
+        self.assertFalse(home.audio_radio.isHidden())
+        self.assertEqual(home.audio_radio.text(), "")
         self.assertTrue(home.video_radio.isHidden())
         self.assertTrue(home.download_button.isHidden())
         self.assertTrue(home.download_step_bar.quality_combo.isEnabled())
@@ -811,7 +1578,7 @@ class GuiRuntimeTests(unittest.TestCase):
         self.assertFalse(home.download_card.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents))
         home._sync_download_validation()
         self.app.processEvents()
-        self.assertTrue(home.audio_radio.isHidden())
+        self.assertFalse(home.audio_radio.isHidden())
         self.assertTrue(home.video_radio.isHidden())
 
         home.finish_download_step()
@@ -823,6 +1590,415 @@ class GuiRuntimeTests(unittest.TestCase):
         self.assertFalse(home.audio_radio.isHidden())
         self.assertFalse(home.video_radio.isHidden())
         self.assertFalse(home.download_button.isHidden())
+
+    def test_message_display_swaps_only_video_for_the_message(self) -> None:
+        window = self.build_window()
+        home = window.pages["home"]
+        window.show()
+        self.app.processEvents()
+        self.assertFalse(home.audio_radio.isHidden())
+        self.assertFalse(home.video_radio.isHidden())
+        self.assertEqual(home.audio_radio.text(), "Audio")
+        home.video_radio.setChecked(True)
+        home.begin_progress("Downloading")
+        self.app.processEvents()
+        self.assertFalse(home.audio_radio.isHidden())
+        self.assertEqual(home.audio_radio.text(), "")
+        self.assertTrue(home.video_radio.isHidden())
+        self.assertFalse(home.progress_status.isHidden())
+        self.assertTrue(home.video_radio.isChecked())
+        home.end_progress("Ready")
+        self.app.processEvents()
+        self.assertFalse(home.audio_radio.isHidden())
+        self.assertEqual(home.audio_radio.text(), "Audio")
+        self.assertFalse(home.video_radio.isHidden())
+        self.assertTrue(home.progress_status.isHidden())
+        self.assertTrue(home.video_radio.isChecked())
+
+    def _focus_name(self, window) -> str:
+        home = window.pages["home"]
+        focus = self.app.focusWidget()
+        names = {
+            "path-bar": home.url_bar,
+            "audio": home.audio_radio,
+            "video": home.video_radio,
+            "download": home.download_button,
+            "menu": window.title_bar.menu_button,
+        }
+        for name, widget in names.items():
+            if focus is widget or (widget is not None and widget.isAncestorOf(focus)):
+                return name
+        return ""
+
+    def test_setup_notice_offers_retry_or_continue_without_blocking_home(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        window = self.build_window()
+        failure = SimpleNamespace(component="ffmpeg", label="FFmpeg and FFprobe", message="offline", core=False)
+        result = SimpleNamespace(
+            failures=(failure,),
+            core_ready=True,
+            ready_handlers=("yt-dlp",),
+            notice=lambda: "Downloads are ready. Not installed: FFmpeg and FFprobe.",
+        )
+        window.offer_setup_retry(result)
+        self.app.processEvents()
+        self.assertEqual(window._profile_update_phase, "setup-offer")
+        self.assertEqual(window._setup_missing, ("ffmpeg",))
+
+        # Continue dismisses it and leaves Home usable.
+        window._profile_update_action_selected("cancel")
+        self.assertEqual(window._profile_update_phase, "setup-offer")  # reset runs after the hide animation
+
+        # Retry starts only the missing components.
+        window._reset_profile_update_flow()
+        window._profile_update_phase = "setup-offer"
+        with patch("ghostblood.window.SetupRetryWorker") as worker_cls:
+            window._profile_update_action_selected("confirm")
+        self.assertEqual(worker_cls.call_args.args[2], ("ffmpeg",))
+        self.assertEqual(window._profile_update_phase, "setup-installing")
+
+    def test_queue_bar_replaces_music_slot_and_lists_queue(self) -> None:
+        window = self.build_window()
+        home = window.pages["home"]
+        self.assertFalse(home.queue_bar.isVisible())
+        for url in ("https://example.com/a", "https://example.org/b", "https://example.net/c"):
+            home.url_bar.setText(url)
+            home.add_download_url()
+        self.app.processEvents()
+        self.assertTrue(home.queue_bar.isVisible())
+        self.assertFalse(home.mini_music_player.isVisible())
+        self.assertIn("3 of 3", home.queue_bar.track_marquee.text)
+        self.assertIn("example.net/c", home.queue_bar.track_marquee.text)
+
+        # Duplicate adds do not change the queue.
+        home.url_bar.setText("https://example.com/a")
+        home.add_download_url()
+        self.assertEqual(len(home._queued_source_urls), 3)
+        home.end_progress("Ready")
+        home.url_bar.clear()
+        self.app.processEvents()
+
+        # Previous/Next browse; the title removes the shown waiting item.
+        home.queue_bar.previous_button.click()
+        self.assertIn("2 of 3", home.queue_bar.track_marquee.text)
+        home.queue_bar.title_button.click()
+        self.assertEqual(
+            home._queued_source_urls, ["https://example.com/a", "https://example.net/c"]
+        )
+
+        # Nothing is removable while a run is in progress.
+        home.begin_progress("Downloading")
+        self.app.processEvents()
+        self.assertFalse(home.queue_bar.title_button.isEnabled())
+        home.end_progress("Ready")
+
+        # After a partial run only unfinished items stay, with their status.
+        home.keep_unfinished_sources([("https://example.net/c", "failed")])
+        self.assertEqual(home._queued_source_urls, ["https://example.net/c"])
+        self.assertIn("Failed", home.queue_bar.track_marquee.text)
+        home.clear_download_urls()
+        self.app.processEvents()
+        self.assertFalse(home.queue_bar.isVisible())
+
+    def test_tab_cycle_has_a_none_stop_at_the_end(self) -> None:
+        window = self.build_window()
+        window.activateWindow()
+        window.focus_home_start()
+        self.app.processEvents()
+        steps = window._tab_focus_steps()
+        self.assertIsNone(QApplication.focusWidget())
+        for _ in range(len(steps)):
+            window._advance_tab_focus_cycle()
+        self.assertEqual(self._focus_name(window), "menu")
+        window._advance_tab_focus_cycle()
+        self.assertIsNone(QApplication.focusWidget())
+        window._advance_tab_focus_cycle()
+        self.assertEqual(self._focus_name(window), "path-bar")
+        window._advance_tab_focus_cycle(backward=True)
+        self.assertIsNone(QApplication.focusWidget())
+        window._advance_tab_focus_cycle(backward=True)
+        self.assertEqual(self._focus_name(window), "menu")
+
+    def test_title_control_focus_is_colour_only(self) -> None:
+        window = self.build_window()
+        button = window.title_bar.menu_button
+        source = (PROJECT_ROOT / "ghostblood" / "chrome.py").read_text(encoding="utf-8")
+        self.assertNotIn("drawRoundedRect(\n                self.rect().adjusted(inset", source)
+        button.setFocus(Qt.FocusReason.TabFocusReason)
+        self.app.processEvents()
+        focused = button.icon_color().name()
+        button.clearFocus()
+        self.assertNotEqual(focused, button.icon_color().name())
+        self.assertNotEqual(focused, "#6f211f")
+
+    def test_launch_escape_warning_replaces_flavor_text_then_returns(self) -> None:
+        window = self.build_window()
+        window.prepare_launch_overlay()
+        launch = LaunchScreen(self.paths.packaged_data, 1.0, host_window=window)
+        launch.sync_to_host()
+        launch.show()
+        self.app.processEvents()
+        window.launch_screen = launch
+        window._quit_on_second_escape()
+        button = launch.launch_button
+        self.assertEqual(button._current_phrase(), "Press Esc again to quit")
+        button.clear_notice()
+        self.assertIn(button._current_phrase(), button._FLAVORS)
+
+        # Tab on the launch screen: close icon, then none, then the close icon again.
+        launch.advance_tab()
+        self.assertIs(QApplication.focusWidget(), launch.launch_bar.title_bar.close_button)
+        launch.advance_tab()
+        self.assertIsNone(QApplication.focusWidget())
+        launch.advance_tab()
+        self.assertIs(QApplication.focusWidget(), launch.launch_bar.title_bar.close_button)
+        launch.close()
+
+    def test_tab_cycle_is_ordered_contextual_and_reversible(self) -> None:
+        window = self.build_window()
+        home = window.pages["home"]
+        window.activateWindow()
+        home.url_bar.setText("https://example.com/watch")
+        self.app.processEvents()
+
+        window.focus_home_start()
+        self.app.processEvents()
+        self.assertEqual(self._focus_name(window), "")
+        window._advance_tab_focus_cycle()
+        self.app.processEvents()
+        self.assertEqual(self._focus_name(window), "path-bar")
+        steps = [name for name, _w in window._tab_focus_steps()]
+        # No mini player is unlocked, so it is not a stop.
+        self.assertEqual(steps, ["path-bar", "media-choice", "primary-action", "navigation"])
+
+        seen = []
+        for _ in range(4):
+            window._advance_tab_focus_cycle()
+            self.app.processEvents()
+            seen.append(self._focus_name(window))
+        self.assertEqual(seen, ["audio", "download", "menu", ""])
+        self.assertFalse(window.navigation_panel._open)
+
+        window._advance_tab_focus_cycle(backward=True)
+        self.app.processEvents()
+        self.assertEqual(self._focus_name(window), "menu")
+        window._advance_tab_focus_cycle(backward=True)
+        self.app.processEvents()
+        self.assertEqual(self._focus_name(window), "download")
+
+    def test_navigation_only_highlights_until_enter(self) -> None:
+        window = self.build_window()
+        window.activateWindow()
+        window.title_bar.menu_button.setFocus()
+        self.app.processEvents()
+        self.assertFalse(window.navigation_panel._open)
+        QTest.keyClick(window.title_bar.menu_button, Qt.Key.Key_Return)
+        QTest.qWait(260)
+        self.app.processEvents()
+        self.assertTrue(window.navigation_panel._open)
+        self.assertTrue(window._focus_in_navigation_panel())
+        # Escape backs out of the open menu onto its button instead of quitting.
+        window.navigation_panel.close_panel()
+
+    def test_other_pages_keep_normal_focus_order(self) -> None:
+        window = self.build_window()
+        window.show_page("preferences")
+        self.app.processEvents()
+        self.assertIsNone(window._tab_focus_steps())
+
+    def test_preview_is_core_without_any_unlock(self) -> None:
+        window = self.build_window(unlock_mask=0)
+        home = window.pages["home"]
+        self.assertTrue(window.preview_unlocked())
+        self.assertTrue(window.preview_enabled())
+        home._show_download_step("High")
+        QTest.qWait(300)
+        self.app.processEvents()
+        self.assertTrue(home.download_step_bar.preview_available())
+        self.assertIn("preview", [name for name, _w in window._tab_focus_steps()])
+
+    def test_location_step_names_and_places_each_queued_item(self) -> None:
+        window = self.build_window()
+        bar = window.pages["home"].folder_picker.location_bar \
+            if hasattr(window.pages["home"].folder_picker, "location_bar") \
+            else window.pages["home"].folder_picker
+        base = Path(self.temporary.name)
+        plans = [
+            DownloadLocationPlan(
+                source_url=f"https://example.test/{n}", media_mode="video",
+                destination_directory=base / "one", item_count=1,
+                original_filename=f"name{n}",
+            )
+            for n in range(3)
+        ]
+        bar.configure_items(plans)
+        self.assertEqual((bar.item_count(), bar.item_index()), (3, 0))
+        bar.filename_edit.setText("first")
+        bar.item_next_button.click()
+        self.assertEqual(bar.item_index(), 1)
+        bar.filename_edit.setText("second")
+        bar.item_prev_button.click()
+        self.assertEqual(bar.filename_edit.text(), "first")
+        emitted = []
+        bar.item_next_button.click()
+        bar._commit_item()
+        self.assertEqual(
+            [p.filename for p in bar._item_plans[:2]], ["first", "second"]
+        )
+
+    def test_queue_starts_only_after_every_item_is_confirmed(self) -> None:
+        window = self.build_window()
+        bar = window.pages["home"].folder_picker
+        base = Path(self.temporary.name)
+        plans = [
+            DownloadLocationPlan(
+                source_url=f"https://example.test/{n}", media_mode="video",
+                destination_directory=base, item_count=1, original_filename=f"n{n}",
+            )
+            for n in range(3)
+        ]
+        bar.configure_items(plans)
+        emitted = []
+        bar.selection_confirmed.connect(emitted.append)
+        self.assertEqual(bar.confirm_button.text(), "Next")
+        bar.confirm_button.click()
+        self.assertEqual((emitted, bar.item_index()), ([], 1))
+        bar.confirm_button.click()
+        self.assertEqual((emitted, bar.item_index()), ([], 2))
+        self.assertEqual(bar.confirm_button.text(), "Confirm")
+        bar.confirm_button.click()
+        self.assertEqual(len(emitted), 1)
+        self.assertEqual(len(emitted[0]), 3)
+
+    def test_finished_queue_uses_the_completion_card_not_a_dialog(self) -> None:
+        from ghostblood.download_queue import QueueRun
+
+        window = self.build_window()
+        home = window.pages["home"]
+        base = Path(self.temporary.name)
+        files = []
+        items = []
+        for n in range(2):
+            f = base / f"q{n}.mp4"
+            f.write_bytes(b"x")
+            files.append(f)
+            item = QueueItem(url=f"https://test.example/{n}", title=f"q{n}")
+            item.output_path = str(f)
+            item.status = "completed"
+            items.append(item)
+        window.queue_run = QueueRun(
+            items=items, destination=base, name="q", quality="High", media_mode="video",
+            counts={"completed": 2, "failed": 0, "cancelled": 0},
+        )
+        with patch("ghostblood.download_controller.QMessageBox") as box:
+            window._finish_queue()
+            QTest.qWait(600)
+            self.app.processEvents()
+        box.information.assert_not_called()
+        self.assertTrue(home._completion_active)
+        self.assertEqual(home.download_complete.heading.text(), "Downloads complete")
+        self.assertEqual(home.download_complete.file_label.text(), "2 downloads")
+
+    def test_artist_carries_over_between_queued_items_as_editable_text(self) -> None:
+        window = self.build_window()
+        bar = window.pages["home"].folder_picker
+        base = Path(self.temporary.name)
+        plans = [
+            DownloadLocationPlan(
+                source_url=f"https://example.test/{n}", media_mode="video",
+                destination_directory=base, item_count=1, original_filename=f"n{n}",
+                artist_name="Own Artist" if n == 2 else "",
+            )
+            for n in range(3)
+        ]
+        bar.configure_items(plans)
+        bar.artist_edit.setText("Band")
+        bar.item_next_button.click()
+        self.assertEqual(bar.artist_edit.text(), "Band")
+        bar.artist_edit.setText("Other")
+        bar.item_next_button.click()
+        self.assertEqual(bar.artist_edit.text(), "Own Artist")
+        bar.item_prev_button.click()
+        self.assertEqual(bar.artist_edit.text(), "Other")
+        bar.item_prev_button.click()
+        self.assertEqual(bar.artist_edit.text(), "Band")
+
+    def test_completion_card_is_plain_and_hides_the_queue_bar(self) -> None:
+        window = self.build_window()
+        home = window.pages["home"]
+        home._queued_source_urls = ["https://a.example/x", "https://b.example/y"]
+        home._queue_changed()
+        f = Path(self.temporary.name) / "done2.mp4"
+        f.write_bytes(b"x")
+        home.show_download_complete(f)
+        QTest.qWait(700)
+        self.app.processEvents()
+        self.assertTrue(home.queue_bar.isHidden())
+        self.assertEqual(home.download_complete._body_left(), 0)
+        self.assertEqual(home.download_complete.width(), home.download_card.width())
+        self.assertEqual(home.download_complete.x(), home.download_card.x())
+
+    def test_completion_panel_matches_function_bar_width(self) -> None:
+        window = self.build_window()
+        home = window.pages["home"]
+        f = Path(self.temporary.name) / "done.mp4"
+        f.write_bytes(b"x")
+        home.show_download_complete(f)
+        QTest.qWait(700)
+        self.app.processEvents()
+        panel = home.download_complete
+        scale = home._scale_factor
+        body = panel.width() - panel._body_left()
+        self.assertAlmostEqual(body, home.download_card.width(), delta=2)
+        self.assertFalse(panel.external_button.isVisible())
+        self.assertEqual(
+            [panel.internal_button.text(), panel.folder_button.text(), panel.close_button.text()],
+            ["Open in Reliquary", "Open Folder", "Close"],
+        )
+        for button in (panel.internal_button, panel.folder_button, panel.close_button):
+            self.assertLessEqual(button.geometry().right(), panel.width())
+        panel.close_button.click()
+        QTest.qWait(600)
+        self.assertFalse(home._completion_active)
+
+    def test_home_starts_with_nothing_focused(self) -> None:
+        window = self.build_window()
+        window.show_page("home")
+        window.focus_home_start()
+        self.app.processEvents()
+        self.assertEqual(window._tab_focus_step, "")
+
+    def test_preview_is_an_optional_step_of_the_quality_prompt(self) -> None:
+        window = self.build_window(unlock_mask=PREVIEW_UNLOCK_BIT)
+        home = window.pages["home"]
+        self.assertTrue(window.preview_unlocked())
+        self.assertTrue(window.preview_enabled())
+        self.assertFalse(home.download_step_bar.isVisible())
+        home._show_download_step("High")
+        QTest.qWait(300)
+        self.app.processEvents()
+        bar = home.download_step_bar
+        self.assertTrue(bar.preview_available())
+        steps = [name for name, _w in window._tab_focus_steps()]
+        self.assertEqual(steps, ["quality", "preview", "cancel", "confirm", "navigation"])
+        asked = []
+        home.download_step_preview_requested.connect(asked.append)
+        bar.preview_button.click()
+        self.assertEqual(asked, ["High"])
+        # The step hands off to the Preview page; closing it returns to the step.
+        self.assertEqual(window._current_page_id, "preview")
+        window._close_preview_page()
+        self.app.processEvents()
+        self.assertEqual(window._current_page_id, "home")
+        self.assertEqual(home._download_step_mode, "quality")
+
+        self.settings.setValue("preview/enabled", "false")
+        window._sync_preview_availability()
+        self.app.processEvents()
+        self.assertFalse(bar.preview_available())
+        self.assertNotIn("preview", [name for name, _w in window._tab_focus_steps()])
 
     def test_url_attempt_history_navigates_only_submitted_urls(self) -> None:
         window = self.build_window()

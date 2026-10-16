@@ -358,10 +358,16 @@ class StreamingResolverTests(unittest.TestCase):
                 encoding="utf-8",
             )
             store = SiteSessionStore(root / "site-sessions")
-            installed = store.import_cookie_file(source)
-            self.assertEqual(installed, root / "site-sessions" / "cookies.txt")
-            self.assertEqual(store.usable_cookie_file("https://www.example.test/video"), installed)
+            self.assertEqual(store.import_cookie_file(source), 1)
+            # Cookies live in memory; engines get a short-lived private file.
+            self.assertFalse((root / "site-sessions" / "cookies.txt").exists())
+            usable = store.usable_cookie_file("https://www.example.test/video")
+            self.assertIsNotNone(usable)
+            self.assertIn("sessionid\tabc123", usable.read_text(encoding="utf-8"))
             self.assertIsNone(store.usable_cookie_file("https://other.test/video"))
+            store.sign_out()
+            self.assertFalse(usable.exists())
+            self.assertIsNone(store.usable_cookie_file("https://www.example.test/video"))
 
 
 if __name__ == "__main__":
@@ -808,3 +814,185 @@ class GalleryHandlerBackedResolverTests(unittest.TestCase):
         self.assertNotIn('"--dump-json"', text)
         self.assertIn('"--simulate"', text)
 
+
+
+class PreviewStreamArgumentTests(unittest.TestCase):
+    @staticmethod
+    def _args(vcodec: str, *, live: bool = False, start: float = 0.0) -> list[str]:
+        from unittest.mock import patch
+
+        from ghostblood import preview_stream as ps
+
+        resolution = ps.PreviewResolution(
+            inputs=(ps.PreviewInput("https://example.test/v.mp4", {}, True, True, vcodec, "aac"),),
+            mode="video",
+            profile_id="p",
+            profile_name="P",
+            is_live=live,
+            duration_s=120.0,
+        )
+        proxy = ps.PreviewStreamProxy(resolution)
+        with patch.object(ps, "sandbox_which", return_value="ffmpeg"), patch.object(
+            ps.subprocess, "Popen"
+        ) as popen:
+            proxy._launch_ffmpeg(start)
+        return list(popen.call_args.args[0])
+
+    def test_h264_is_passed_through_and_other_codecs_are_encoded(self) -> None:
+        copied = self._args("avc1.640028")
+        self.assertIn("copy", copied)
+        self.assertNotIn("libx264", copied)
+        encoded = self._args("vp9")
+        self.assertIn("libx264", encoded)
+        self.assertNotIn("copy", encoded)
+
+    def test_seek_restarts_the_stream_at_the_requested_time(self) -> None:
+        args = self._args("avc1", start=42.5)
+        self.assertIn("-ss", args)
+        self.assertEqual(args[args.index("-ss") + 1], "42.500")
+        self.assertLess(args.index("-ss"), args.index("-i"))
+        self.assertNotIn("-ss", self._args("avc1", start=0.0))
+        self.assertNotIn("-ss", self._args("avc1", live=True, start=42.5))
+
+
+class PageUrlRoutingTests(unittest.TestCase):
+    URL = "https://files.example.test/f/Some-Session-Name.mp4"
+
+    @staticmethod
+    def _resolver(fetch, capture):
+        from ghostblood.source_resolver import SourceResolver
+
+        return SourceResolver(
+            run_capture=capture,
+            which_executable=lambda name: "/bin/" + name,
+            fetch_callback=fetch,
+        )
+
+    @staticmethod
+    def _html(url, *_args):
+        return FetchResponse(
+            url=url,
+            status=200,
+            content_type="text/html; charset=utf-8",
+            body=b"<!doctype html><html><body>file page</body></html>",
+            headers=(),
+        )
+
+    def test_a_page_url_ending_in_mp4_is_not_assumed_to_be_media(self) -> None:
+        calls: list[str] = []
+
+        def capture(args):
+            calls.append(args[0].rsplit("/", 1)[-1])
+            return 1, "ERROR: Unsupported URL: " + self.URL
+
+        result = self._resolver(self._html, capture).resolve(default_profiles(), self.URL, "video")
+        self.assertFalse(result.success)
+        self.assertEqual(result.state, ResolutionState.UNSUPPORTED)
+        # Both engines were consulted, and the probe said what it saw.
+        self.assertIn("yt-dlp", calls)
+        self.assertIn("gallery-dl", calls)
+        details = {item.method: item.detail for item in result.diagnostics}
+        self.assertIn("web page", details["direct-media"])
+
+    def test_b_real_direct_media_still_resolves_without_engines(self) -> None:
+        def fetch(url, *_args):
+            return FetchResponse(
+                url=url, status=200, content_type="video/mp4", body=b"\x00\x00\x00\x18ftypmp42", headers=()
+            )
+
+        def capture(args):
+            if "ffprobe" in args[0]:
+                return 1, ""
+            raise AssertionError("an engine was called for a plain direct URL")
+
+        result = self._resolver(fetch, capture).resolve(default_profiles(), self.URL, "video")
+        self.assertTrue(result.success)
+        self.assertEqual(result.method, "direct-media")
+        self.assertEqual(result.diagnostics, ())
+        # An octet-stream answer for a .mp4 address is still media.
+        def octet(url, *_args):
+            return FetchResponse(
+                url=url, status=200, content_type="application/octet-stream", body=b"\x00\x01", headers=()
+            )
+
+        again = self._resolver(octet, capture).resolve(default_profiles(), self.URL, "video")
+        self.assertTrue(again.success)
+
+    def test_c_timeouts_are_not_reported_as_unsupported(self) -> None:
+        def fetch(url, *_args):
+            raise TimeoutError("timed out")
+
+        def capture(args):
+            return 1, "ERROR: Unable to download webpage: The read operation timed out"
+
+        result = self._resolver(fetch, capture).resolve(default_profiles(), self.URL, "video")
+        self.assertFalse(result.success)
+        self.assertEqual(result.state, ResolutionState.NETWORK_FAILURE)
+
+    def test_d_one_engine_not_recognising_a_url_keeps_the_others_and_their_details(self) -> None:
+        def capture(args):
+            if args[0].endswith("yt-dlp"):
+                return 1, "ERROR: Unsupported URL: " + self.URL
+            return 1, "[site][error] HttpError: 503 Service Unavailable"
+
+        result = self._resolver(self._html, capture).resolve(default_profiles(), self.URL, "video")
+        methods = [item.method for item in result.diagnostics]
+        self.assertIn("yt-dlp", methods)
+        self.assertIn("gallery-dl", methods)
+        self.assertNotEqual(result.state, ResolutionState.UNSUPPORTED)
+
+    def test_e_log_lines_name_each_attempt_and_hide_secrets(self) -> None:
+        from ghostblood.diagnostics import redact_text, resolution_lines
+
+        def capture(args):
+            return 1, "ERROR: Unsupported URL: " + self.URL + "?token=SECRET"
+
+        result = self._resolver(self._html, capture).resolve(default_profiles(), self.URL, "video")
+        lines = resolution_lines("d7", self.URL + "?token=SECRET", result)
+        text = "\n".join(lines)
+        self.assertIn("[d7] Resolution failed", lines[0])
+        for method in ("direct-media", "yt-dlp", "gallery-dl"):
+            self.assertIn(method, text)
+        self.assertNotIn("SECRET", text)
+        cleaned = redact_text("Cookie: sid=abc; Authorization: Bearer xyz")
+        self.assertNotIn("abc", cleaned)
+        self.assertNotIn("xyz", cleaned)
+        self.assertEqual(redact_text("see https://a.test/p?k=v#f"), "see https://a.test/p?<redacted>")
+
+
+class DirectPreviewTests(unittest.TestCase):
+    """A found media address previews directly; yt-dlp is not asked again."""
+
+    def test_direct_media_source_previews_without_ytdlp(self) -> None:
+        from unittest.mock import patch
+
+        from ghostblood.preview_stream import PreviewResolver
+        from ghostblood.source_resolver import ResolutionState, ResolvedSource
+
+        source = ResolvedSource(
+            success=True,
+            state=ResolutionState.DOWNLOADABLE,
+            original_url="https://host.example/f/clip.mp4",
+            resolved_url="https://cdn.example/clip.mp4?t=1",
+            method="direct-media",
+            profile_id="yt-dlp",
+            profile_name="yt-dlp",
+            media_title="Clip",
+            request_headers=(("Referer", "https://host.example/"),),
+        )
+
+        class Store:
+            def load(self):
+                return default_profiles()
+
+        resolver = PreviewResolver(Store(), "https://host.example/f/clip.mp4", "video", "High")
+        with patch("ghostblood.preview_stream.SourceResolver") as cls, \
+                patch.object(PreviewResolver, "_probe_duration", return_value=42.0), \
+                patch.object(PreviewResolver, "_resolve_ytdlp") as ytdlp:
+            cls.return_value.resolve.return_value = source
+            result = resolver._resolve()
+        ytdlp.assert_not_called()
+        self.assertEqual(result.inputs[0].url, "https://cdn.example/clip.mp4?t=1")
+        self.assertEqual(result.inputs[0].headers, {"Referer": "https://host.example/"})
+        self.assertEqual(result.duration_s, 42.0)
+        self.assertEqual(result.title, "Clip")

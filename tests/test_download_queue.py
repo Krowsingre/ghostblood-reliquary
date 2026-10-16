@@ -13,6 +13,27 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 class DownloadQueueTests(unittest.TestCase):
 
+    def test_item_quality_is_optional_and_validated(self) -> None:
+        self.assertEqual(QueueItem(url='https://example.test/a').quality, '')
+        self.assertEqual(QueueItem(url='https://example.test/a', quality='Low').quality, 'Low')
+        self.assertEqual(QueueItem(url='https://example.test/a', quality='Bogus').quality, '')
+        self.assertEqual(
+            QueueItem(url='https://example.test/a', quality='High').to_display_dict()['quality'],
+            'High',
+        )
+
+    def test_item_destination_overrides_the_queue_destination(self) -> None:
+        from pathlib import Path
+        from ghostblood.download_queue import QueueRun
+
+        plain = QueueItem(url='https://example.test/a')
+        own = QueueItem(url='https://example.test/b', destination=' /other/place ')
+        self.assertEqual(own.destination, '/other/place')
+        run = QueueRun(items=[plain, own], destination=Path('/base'), name='q',
+                       quality='High', media_mode='video')
+        self.assertEqual(run.destination_for(plain), Path('/base'))
+        self.assertEqual(run.destination_for(own), Path('/other/place'))
+
     def test_single_download_is_a_one_item_queue(self) -> None:
         with tempfile.TemporaryDirectory() as temp_name:
             destination = Path(temp_name)

@@ -5,6 +5,8 @@ import json
 import os
 import shutil
 import sys
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from collections.abc import Callable
 from pathlib import Path
@@ -16,7 +18,7 @@ from PySide6.QtGui import (
     QColor, QCloseEvent, QCursor, QDesktopServices, QKeyEvent
 )
 from PySide6.QtWidgets import (
-    QApplication, QGraphicsDropShadowEffect, QMenu, QMessageBox, QStackedWidget, QWidget
+    QApplication, QDialog, QGraphicsDropShadowEffect, QMenu, QMessageBox, QStackedWidget, QToolTip, QWidget
 )
 
 from .acceleration import ACCELERATION_LEVELS
@@ -26,6 +28,7 @@ from .preferences import PreferencesPage
 from .video_player import MediaPlayerPage
 from .chrome import BodySurface, NavigationPanel, ScaleTransitionOverlay, TitleBar
 from .paths import AppPaths
+from .diagnostics import MAX_LOG_BYTES, redact_text
 from .preview import PreviewPage
 from .preview_stream import PreviewResolution, PreviewResolver, PreviewStreamProxy
 from .profiles import ProfileStore, SUPPORTED_HANDLERS, is_probable_url
@@ -42,14 +45,21 @@ from .runtime_setup import (
     RuntimeInstallProgress,
     RuntimeInstallResult,
     RuntimeInstallWorker,
+    SetupRetryWorker,
+    TolerantSetupResult,
 )
 from .site_sessions import SiteSessionStore
 from .downloader import DownloadRequest, DownloadWorker, SourceInspector
 from .download_queue import QueueItem, QueueRun
-from .unlocks import ALL_UNLOCK_BITS, COOLDOWN_UNLOCK_BIT, MUSIC_UNLOCK_BIT, PREVIEW_UNLOCK_BIT
+from .unlocks import ALL_UNLOCK_BITS, COOLDOWN_UNLOCK_BIT, MUSIC_UNLOCK_BIT
 from .future_features import FUTURE_FEATURES
 from .themes import build_palette, build_stylesheet, ghostblood_tokens
 from .download_controller import DownloadWorkflowMixin
+from .transfer_controller import TransferController
+from .server_controller import ServerController
+from .send_after_download import SendAfterDownloadMixin
+from . import server_dialogs
+from .tool_status import ToolStatusWorker
 
 
 # Passwords are represented only by one-way hashes. Persistent settings store
@@ -67,10 +77,10 @@ _PASSCODE_COOLDOWN_SECONDS = 5 * 60
 _DEV_ENABLE_COMMAND = "DEVon"
 _DEV_DISABLE_COMMAND = "DEVoff"
 _PROFILE_UPDATE_COMMAND = "update"
-_FUNCTIONAL_SECRET_BITS = (MUSIC_UNLOCK_BIT, PREVIEW_UNLOCK_BIT, COOLDOWN_UNLOCK_BIT)
+_FUNCTIONAL_SECRET_BITS = (MUSIC_UNLOCK_BIT, COOLDOWN_UNLOCK_BIT)
 _PASSWORD_SLOT_LABELS = {
     0: "Media Player",
-    2: "Preview",
+    2: "Preview (now built in)",
     5: "keylock disengaged.",
 }
 _PASSWORD_SLOT_LABELS.update(
@@ -80,7 +90,7 @@ _PASSWORD_SLOT_LABELS.update(
     }
 )
 
-class GhostbloodWindow(DownloadWorkflowMixin, QWidget):
+class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
     def __init__(
         self,
         paths: AppPaths,
@@ -133,12 +143,19 @@ class GhostbloodWindow(DownloadWorkflowMixin, QWidget):
         report_startup(95)
         self.site_session_store = SiteSessionStore(self.paths.site_sessions)
         self.download_worker: DownloadWorker | None = None
+        self._parallel_plan = None
+        self._parallel_workers: dict[int, DownloadWorker] = {}
+        self._parallel_requests: dict[int, DownloadRequest] = {}
+        self._parallel_progress: dict[int, object] = {}
+        self._parallel_stops: dict[int, str] = {}
+        self._parallel_finishing = False
         self.source_inspector: SourceInspector | None = None
         self._inspection_urls: list[str] = []
         self._inspection_index = 0
         self._inspection_items: list[QueueItem] = []
         self._inspection_profiles: list[str] = []
         self._inspection_titles: list[str] = []
+        self._inspection_notes: list[str] = []
         self.active_request: DownloadRequest | None = None
         self._pending_history_request: DownloadRequest | None = None
         self._pending_queue_items: list[QueueItem] = []
@@ -148,7 +165,18 @@ class GhostbloodWindow(DownloadWorkflowMixin, QWidget):
         self.queue_run: QueueRun | None = None
         self.preview_worker: PreviewResolver | None = None
         self.preview_stream_proxy: PreviewStreamProxy | None = None
+        self._preview_items: list[tuple[str, str]] = []
+        self._preview_index = 0
+        self._preview_queue_quality = "Highest"
+        self._preview_context = "home"
+        self._preview_media_mode = "video"
+        self._preview_overrides: dict[str, str] = {}
+        self._preview_token = 0
+        self._preview_start_ms = 0
+        self._snatch: dict | None = None
         self._tab_focus_step: str | None = None
+        self._escape_quit_deadline = 0.0
+        self._force_quit_requested = False
         self._unlock_mask = self._restored_unlock_mask()
 
         self.setWindowTitle(f"{APP_NAME} {APP_VERSION}")
@@ -171,8 +199,11 @@ class GhostbloodWindow(DownloadWorkflowMixin, QWidget):
         self._confirmation_active = False
         self._confirmation_transitioning = False
         self._confirmation_action = ""
+        self._quit_confirmed = False
         self._runtime_health_worker: RuntimeHealthWorker | None = None
         self._runtime_install_worker: RuntimeInstallWorker | None = None
+        self._setup_retry_worker: SetupRetryWorker | None = None
+        self._setup_missing: tuple[str, ...] = ()
         self._profile_update_check_worker: ProfileUpdateCheckWorker | None = None
         self._profile_update_install_worker: ProfileUpdateInstallWorker | None = None
         self._profile_update_snapshots: dict[str, ProfileUpdateSnapshot] = {}
@@ -253,6 +284,7 @@ class GhostbloodWindow(DownloadWorkflowMixin, QWidget):
             ),
         }
         report_startup(97)
+        self.pages["preferences"].tool_status_requested.connect(self._refresh_tool_status)  # type: ignore[attr-defined]
         self.pages["home"].configure_visual_assets(self.paths.packaged_data)  # type: ignore[attr-defined]
         self.pages["home"].mini_music_player.error_message.connect(self._show_music_error)  # type: ignore[attr-defined]
         self.pages["home"].password_submitted.connect(self._handle_password_submission)  # type: ignore[attr-defined]
@@ -270,16 +302,29 @@ class GhostbloodWindow(DownloadWorkflowMixin, QWidget):
         self.pages["home"].download_step_cancelled.connect(  # type: ignore[attr-defined]
             self._cancel_inline_download_setup
         )
+        self.pages["home"].download_step_preview_requested.connect(  # type: ignore[attr-defined]
+            self.preview_from_download_step
+        )
         self.pages["home"].download_completion_action.connect(  # type: ignore[attr-defined]
             self._handle_download_complete_action
         )
+        home_page = self.pages["home"]
+        home_page.sign_in_submitted.connect(self._sign_in_submitted)  # type: ignore[attr-defined]
+        home_page.sign_in_code_submitted.connect(self._sign_in_code_submitted)  # type: ignore[attr-defined]
+        home_page.sign_in_browser_requested.connect(self._sign_in_use_browser)  # type: ignore[attr-defined]
+        home_page.parallel_row_action.connect(self._parallel_row_action)  # type: ignore[attr-defined]
+        home_page.parallel_cancel_all.connect(self._parallel_cancel_all)  # type: ignore[attr-defined]
+        self._connect_transfer(home_page)
+        home_page.sign_in_cancelled.connect(self._sign_in_cancelled)  # type: ignore[attr-defined]
         self.pages["home"].download_completion_rename.connect(  # type: ignore[attr-defined]
             self._handle_download_complete_rename
         )
         self.pages["home"].set_unlock_mask(self._unlock_mask)  # type: ignore[attr-defined]
+        self._sync_preview_availability()
         self.pages["preferences"].set_unlock_mask(self._effective_unlock_mask())  # type: ignore[attr-defined]
         self.pages["preferences"].configure_visual_assets(self.paths.packaged_data)  # type: ignore[attr-defined]
         self.pages["player"].configure_visual_assets(self.paths.packaged_data)  # type: ignore[attr-defined]
+        self.pages["preview"].configure_visual_assets(self.paths.packaged_data)  # type: ignore[attr-defined]
         report_startup(99)
         for page in self.pages.values():
             self.page_stack.addWidget(page)
@@ -299,6 +344,9 @@ class GhostbloodWindow(DownloadWorkflowMixin, QWidget):
         self.pages["home"].message_logged.connect(self._append_message_log)  # type: ignore[attr-defined]
 
         preferences_page = self.pages["preferences"]
+        preferences_page.allow_preview_toggle.toggled.connect(  # type: ignore[attr-defined]
+            lambda _checked: QTimer.singleShot(0, self._sync_preview_availability)
+        )
         preferences_page.stop_preview_toggle.toggled.connect(  # type: ignore[attr-defined]
             lambda _checked: self._sync_preview_preferences()
         )
@@ -312,7 +360,11 @@ class GhostbloodWindow(DownloadWorkflowMixin, QWidget):
         self.preview_page = self.pages["preview"]
         self.preview_page.prepare_requested.connect(self.prepare_preview)  # type: ignore[attr-defined]
         self.preview_page.download_requested.connect(self._download_from_preview)  # type: ignore[attr-defined]
+        self.preview_page.item_requested.connect(self._preview_item_requested)  # type: ignore[attr-defined]
+        self.preview_page.quality_requested.connect(self._preview_quality_requested)  # type: ignore[attr-defined]
         self.preview_page.close_requested.connect(self._close_preview_page)  # type: ignore[attr-defined]
+        self.preview_page.expand_requested.connect(lambda: self.show_page("preview"))
+        self.preview_page.diagnostic.connect(self._log_preview_diagnostic)
         self.preview_page.error_reported.connect(self._append_message_log)  # type: ignore[attr-defined]
 
         self._current_page_id = "home"
@@ -411,81 +463,265 @@ class GhostbloodWindow(DownloadWorkflowMixin, QWidget):
             return
         self.navigation_panel.close_panel()
 
-    def _tab_focus_steps(self) -> list[tuple[str, QWidget]]:
-        """Return the currently available Tab-navigation cycle."""
+    def _tab_focus_steps(self) -> list[tuple[str, QWidget]] | None:
+        """Return Home's Tab cycle for what is on screen right now.
+
+        Order: address bar, Audio/Video, the action buttons, the mini player,
+        then the menu button last. Only controls that are shown and enabled
+        take part. ``None`` means the normal Qt focus order applies (other pages,
+        and Home states that have their own controls such as the folder picker).
+        """
         home = self.pages.get("home")
         if home is None or self._current_page_id != "home":
-            return [("navigation", self.navigation_panel.menu_bar)]
-
-        steps: list[tuple[str, QWidget]] = [
-            ("navigation", self.navigation_panel.menu_bar),
-        ]
-
-        url_bar = getattr(home, "url_bar", None)
-        if isinstance(url_bar, QWidget) and url_bar.isVisible() and url_bar.isEnabled():
-            steps.append(("path-bar", url_bar))
-
-        radio_target = getattr(home, "alt_radio_target", lambda: None)()
+            return None
         if (
-            isinstance(radio_target, QWidget)
-            and radio_target.isVisible()
-            and radio_target.isEnabled()
+            getattr(home, "_folder_picker_active", False)
+            or getattr(home, "_folder_picker_transitioning", False)
+            or getattr(home, "_completion_active", False)
+            or getattr(home, "_completion_transitioning", False)
+            or getattr(home, "_application_confirmation_visible", False)
+            or getattr(home, "_launch_handoff_phase", "")
         ):
-            steps.append(("media-choice", radio_target))
+            return None
 
-        primary = getattr(home, "download_button", None)
-        if isinstance(primary, QWidget) and primary.isVisible() and primary.isEnabled():
-            steps.append(("primary-action", primary))
+        def usable(widget: object) -> bool:
+            return (
+                isinstance(widget, QWidget)
+                and widget.isVisible()
+                and widget.isEnabled()
+            )
+
+        steps: list[tuple[str, QWidget]] = []
+        step_bar = getattr(home, "download_step_bar", None)
+        if step_bar is not None and step_bar.isVisible():
+            for name, attribute in (
+                ("quality", "quality_combo"),
+                ("preview", "preview_button"),
+                ("cancel", "cancel_button"),
+                ("confirm", "confirm_button"),
+            ):
+                widget = getattr(step_bar, attribute, None)
+                if usable(widget):
+                    steps.append((name, widget))
+        else:
+            url_bar = getattr(home, "url_bar", None)
+            if usable(url_bar):
+                steps.append(("path-bar", url_bar))
+            radio_target = getattr(home, "alt_radio_target", lambda: None)()
+            if usable(radio_target):
+                steps.append(("media-choice", radio_target))
+            primary = getattr(home, "download_button", None)
+            if usable(primary):
+                steps.append(("primary-action", primary))
 
         mini_player = getattr(home, "mini_music_player", None)
-        if isinstance(mini_player, QWidget) and mini_player.isVisible() and mini_player.isEnabled():
+        if usable(mini_player):
             preferred = getattr(mini_player, "play_button", mini_player)
-            if isinstance(preferred, QWidget):
+            if usable(preferred):
                 steps.append(("mini-music-player", preferred))
 
+        steps.append(("navigation", self.title_bar.menu_button))
         return steps
 
+    def _navigation_buttons(self) -> list[QWidget]:
+        panel = self.navigation_panel
+        return [
+            button
+            for button in getattr(panel, "_all_buttons", ())
+            if isinstance(button, QWidget) and button.isVisible() and button.isEnabled()
+        ]
+
+    def _focus_in_navigation_panel(self) -> bool:
+        focus = QApplication.focusWidget()
+        panel = self.navigation_panel
+        return bool(
+            focus is not None and panel._open and (focus is panel or panel.isAncestorOf(focus))
+        )
+
     def _activate_tab_focus_step(self, step_name: str, widget: QWidget) -> None:
-        if step_name == "navigation":
-            self.navigation_panel.open_panel()
-
-            def select_navigation() -> None:
-                self.navigation_panel.preferences_button.setFocus(
-                    Qt.FocusReason.ShortcutFocusReason
-                )
-
-            QTimer.singleShot(0, select_navigation)
-            return
-
         if self.navigation_panel._open or self.navigation_panel.isVisible():
             self.navigation_panel.close_panel()
 
-        widget.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        # The menu button is only highlighted; Enter opens the menu.
+        widget.setFocus(Qt.FocusReason.TabFocusReason)
         if step_name == "path-bar":
             try:
                 widget.setCursorPosition(len(widget.text()))
             except AttributeError:
                 pass
 
-    def _advance_tab_focus_cycle(self) -> None:
+    def open_navigation_from_keyboard(self) -> None:
+        """Enter on the highlighted menu button: open it and select its first item."""
+        panel = self.navigation_panel
+        panel.open_panel()
+
+        def select_first() -> None:
+            buttons = self._navigation_buttons()
+            target = buttons[0] if buttons else panel.preferences_button
+            target.setFocus(Qt.FocusReason.TabFocusReason)
+
+        QTimer.singleShot(0, select_first)
+
+    def _advance_tab_focus_cycle(self, backward: bool = False) -> bool:
+        """Move focus one stop. Returns False if Qt's own order should be used."""
+        # Inside the open menu, Tab walks its items; leaving either end closes
+        # it and returns to the main cycle.
+        if self._focus_in_navigation_panel():
+            buttons = self._navigation_buttons()
+            focus = QApplication.focusWidget()
+            if buttons and focus in buttons:
+                position = buttons.index(focus) + (-1 if backward else 1)
+                if 0 <= position < len(buttons):
+                    buttons[position].setFocus(Qt.FocusReason.TabFocusReason)
+                    return True
+                self.navigation_panel.close_panel()
+                steps = self._tab_focus_steps()
+                if not steps:
+                    return False
+                if not backward:
+                    self._focus_nothing()
+                    return True
+                target = steps[-1]
+                self._tab_focus_step = target[0]
+                self._activate_tab_focus_step(*target)
+                return True
+
         steps = self._tab_focus_steps()
         if not steps:
-            return
-        names = [name for name, _widget in steps]
-        if self._tab_focus_step in names:
-            index = (names.index(self._tab_focus_step) + 1) % len(steps)
+            return False
+        focus = QApplication.focusWidget()
+        index: int | None = None
+        for position, (_name, widget) in enumerate(steps):
+            if focus is not None and (focus is widget or widget.isAncestorOf(focus)):
+                index = position
+                break
+        if index is None:
+            index = len(steps) - 1 if backward else 0
+            target = steps[index]
+        elif (backward and index == 0) or (not backward and index == len(steps) - 1):
+            # One stop past either end is "none": nothing is focused, so the
+            # user can Tab off everything before the cycle starts over.
+            self._focus_nothing()
+            return True
         else:
-            index = 0
-        step_name, widget = steps[index]
-        self._tab_focus_step = step_name
-        self._activate_tab_focus_step(step_name, widget)
+            target = steps[index + (-1 if backward else 1)]
+        self._tab_focus_step = target[0]
+        self._activate_tab_focus_step(*target)
+        return True
+
+    def _focus_nothing(self) -> None:
+        """Leave every control unfocused (the cycle's "none" stop)."""
+        self._tab_focus_step = ""
+        focus = QApplication.focusWidget()
+        if focus is not None:
+            focus.clearFocus()
+        # Keep the key filter's own window active without a focused child.
+        self.activateWindow()
+
+    def focus_home_start(self) -> None:
+        """Home opens with nothing focused: the "none" stop in the Tab list."""
+        if self.pages.get("home") is None:
+            return
+        self._focus_nothing()
+
+    # Seconds in which a second Escape press on Home confirms quitting.
+    _ESCAPE_QUIT_WINDOW = 1.5
+
+    def _key_event_belongs_to_dialog(self, watched) -> bool:
+        """True when a key press is meant for a dialog or pop-up, not the main window.
+
+        The application-wide filter sees every key press in the process. Dialogs,
+        message boxes, file pickers and menus keep their own Escape and Tab
+        behaviour; the application shortcuts only apply to the main window.
+        """
+        if (
+            QApplication.activeModalWidget() is not None
+            or QApplication.activePopupWidget() is not None
+        ):
+            return True
+        # A real key press reaches the filter twice: first on the native window
+        # (not a QWidget), then on the focused widget. The active window covers
+        # the first sighting and the widget's own window covers the second.
+        active = QApplication.activeWindow()
+        if active is not None and active is not self and isinstance(active, QDialog):
+            return True
+        if isinstance(watched, QWidget):
+            top_level = watched.window()
+            return top_level is not self and isinstance(top_level, QDialog)
+        return False
+
+    def force_quit(self) -> None:
+        """Stop whatever is running, remove partial files, and close the app.
+
+        Unlike a normal close this does not depend on workers finishing: if a
+        background thread does not stop in time, the process is ended anyway
+        after the partial files have been removed.
+        """
+        if self._guard_quit_while_working("close"):
+            return
+        self._force_quit_requested = True
+        self.close()
+
+    def _work_in_progress(self) -> bool:
+        """True while a download, recording or queue would be lost by quitting."""
+        worker = self.download_worker
+        return bool(
+            (worker is not None and worker.isRunning())
+            or getattr(self, "queue_run", None) is not None
+        )
+
+    def _guard_quit_while_working(self, action: str) -> bool:
+        """Ask before quitting or restarting over unfinished downloads.
+
+        Returns True when the request was held back for confirmation.
+        """
+        if self._quit_confirmed or not self._work_in_progress():
+            return False
+        if self._confirmation_active or self._confirmation_transitioning:
+            return True
+        self.show_application_confirmation(action)
+        restarting = action == "restart"
+        self.app_confirmation.configure_confirmation(
+            "Restart while downloading?" if restarting else "Quit while downloading?",
+            "A download is still running. Leaving now stops it and deletes the partial file.",
+            confirm_text="Restart" if restarting else "Quit",
+            cancel_text="Keep going",
+        )
+        return True
+
+    def _quit_on_second_escape(self) -> None:
+        """Quit on a second Escape press shortly after the first on Home."""
+        now = time.monotonic()
+        if now <= self._escape_quit_deadline:
+            self._escape_quit_deadline = 0.0
+            QToolTip.hideText()
+            self.force_quit()
+            return
+        self._escape_quit_deadline = now + self._ESCAPE_QUIT_WINDOW
+        hint = "Press Esc again to quit"
+        duration_ms = int(self._ESCAPE_QUIT_WINDOW * 1000)
+        home = self.pages.get("home")
+        # The hint belongs in Home's existing message area. Only when that area
+        # is not on screen (launch handoff) does a tooltip stand in for it.
+        launch = getattr(self, "launch_screen", None)
+        if launch is not None and launch.isVisible():
+            # While the launch screen is up, the hint takes the place of its
+            # flavor text for as long as the warning is live.
+            launch.show_notice(hint, duration_ms)
+        elif home is None or not home.show_transient_status(hint, duration_ms):  # type: ignore[attr-defined]
+            QToolTip.showText(
+                self.mapToGlobal(self.rect().center()), hint, self, QRect(), duration_ms
+            )
 
     def eventFilter(self, watched, event) -> bool:
-        if event.type() in {QEvent.Type.KeyPress, QEvent.Type.KeyRelease}:
+        if (
+            event.type() in {QEvent.Type.KeyPress, QEvent.Type.KeyRelease}
+            and not self._key_event_belongs_to_dialog(watched)
+        ):
             try:
                 key = event.key()
                 is_alt = key == Qt.Key.Key_Alt
-                is_tab = key == Qt.Key.Key_Tab
+                is_tab = key in {Qt.Key.Key_Tab, Qt.Key.Key_Backtab}
             except AttributeError:
                 key = None
                 is_alt = False
@@ -496,6 +732,13 @@ class GhostbloodWindow(DownloadWorkflowMixin, QWidget):
                 if hasattr(event, "modifiers")
                 else Qt.KeyboardModifier.NoModifier
             )
+
+            if (
+                event.type() == QEvent.Type.KeyPress
+                and key != Qt.Key.Key_Escape
+                and key not in {Qt.Key.Key_Shift, Qt.Key.Key_Control, Qt.Key.Key_Alt, Qt.Key.Key_Meta}
+            ):
+                self._escape_quit_deadline = 0.0
 
             if event.type() == QEvent.Type.KeyPress and not event.isAutoRepeat():
                 player_page = self.pages.get("player") if hasattr(self, "pages") else None
@@ -543,12 +786,27 @@ class GhostbloodWindow(DownloadWorkflowMixin, QWidget):
                     return True
 
                 plain_escape = key == Qt.Key.Key_Escape and modifiers == Qt.KeyboardModifier.NoModifier
+                if plain_escape and self._focus_in_navigation_panel():
+                    # Escape first backs out of the open menu, onto its button.
+                    self.navigation_panel.close_panel()
+                    self.title_bar.menu_button.setFocus(Qt.FocusReason.TabFocusReason)
+                    return True
                 if plain_escape:
                     if (
                         self._confirmation_action == "profile-update"
                         and self._profile_update_phase in {"checking", "installing"}
                         and self._profile_update_active()
                     ):
+                        return True
+                    if self._current_page_id == "preview" and self.preview_page.fullscreen_open:  # type: ignore[attr-defined]
+                        self.preview_page.exit_fullscreen()  # type: ignore[attr-defined]
+                        return True
+                    if (
+                        self._current_page_id == "preview"
+                        and self._snatch is not None
+                        and not (self._confirmation_active or self._confirmation_transitioning)
+                    ):
+                        self._close_preview_page()
                         return True
                     if self._current_page_id != "home":
                         if (
@@ -562,11 +820,13 @@ class GhostbloodWindow(DownloadWorkflowMixin, QWidget):
                             self.show_home()
                     elif self._confirmation_active or self._confirmation_transitioning:
                         self.hide_application_confirmation()
+                    elif self.pages["home"].sign_in_active():  # type: ignore[attr-defined]
+                        self.cancel_sign_in()
                     else:
-                        # Home Escape is the direct quit command. Close/restart
-                        # motion polish is deferred and must not reintroduce a
-                        # confirmation step.
-                        self.close()
+                        # Home Escape quits on a second press within a short
+                        # window. The first press only shows a hint, so one
+                        # stray key cannot end a running session.
+                        self._quit_on_second_escape()
                     return True
             disallowed = (
                 Qt.KeyboardModifier.ControlModifier
@@ -583,19 +843,29 @@ class GhostbloodWindow(DownloadWorkflowMixin, QWidget):
                 self.pages["home"].set_alt_preview(active)  # type: ignore[attr-defined]
                 return True
 
-            plain_tab = is_tab and not (
+            if is_tab and not (
                 modifiers
                 & (
                     Qt.KeyboardModifier.ControlModifier
                     | Qt.KeyboardModifier.AltModifier
-                    | Qt.KeyboardModifier.ShiftModifier
                     | Qt.KeyboardModifier.MetaModifier
                 )
-            )
-            if plain_tab and not event.isAutoRepeat():
-                if event.type() == QEvent.Type.KeyPress:
-                    self._advance_tab_focus_cycle()
-                return True
+            ):
+                backward = key == Qt.Key.Key_Backtab or bool(
+                    modifiers & Qt.KeyboardModifier.ShiftModifier
+                )
+                launch = getattr(self, "launch_screen", None)
+                if launch is not None and launch.isVisible():
+                    if event.type() == QEvent.Type.KeyPress and not event.isAutoRepeat():
+                        launch.advance_tab(backward)
+                    return True
+                # Home has its own context-aware cycle; every other page and
+                # state keeps Qt's normal focus order.
+                if self._tab_focus_steps() is not None or self._focus_in_navigation_panel():
+                    if event.type() == QEvent.Type.KeyPress and not event.isAutoRepeat():
+                        if not self._advance_tab_focus_cycle(backward):
+                            return super().eventFilter(watched, event)
+                    return True
         if (
             hasattr(self, "navigation_panel")
             and self.navigation_panel._open
@@ -641,7 +911,15 @@ class GhostbloodWindow(DownloadWorkflowMixin, QWidget):
         return value in _FUNCTIONAL_SECRET_BITS and bool(self._unlock_mask & value)
 
     def preview_unlocked(self) -> bool:
-        return self.feature_unlocked(PREVIEW_UNLOCK_BIT)
+        """Preview is a core feature; Preferences can still turn it off."""
+        return True
+
+    def preview_enabled(self) -> bool:
+        return str(self.settings.value("preview/enabled", "true")).lower() == "true"
+
+    def _sync_preview_availability(self) -> None:
+        allowed = str(self.settings.value("preview/enabled", "true")).lower() == "true"
+        self.pages["home"].set_preview_unlocked(allowed)  # type: ignore[attr-defined]
 
     def _restored_unlock_mask(self) -> int:
         try:
@@ -685,6 +963,7 @@ class GhostbloodWindow(DownloadWorkflowMixin, QWidget):
         return bool(
             (self._runtime_health_worker is not None and self._runtime_health_worker.isRunning())
             or (self._runtime_install_worker is not None and self._runtime_install_worker.isRunning())
+            or (self._setup_retry_worker is not None and self._setup_retry_worker.isRunning())
             or (
                 self._profile_update_check_worker is not None
                 and self._profile_update_check_worker.isRunning()
@@ -865,6 +1144,97 @@ class GhostbloodWindow(DownloadWorkflowMixin, QWidget):
             )
             return
         self._start_profile_channel_check()
+
+    def offer_setup_retry(self, result: TolerantSetupResult) -> None:
+        """Tell the user which first-run tools are missing; Retry or Continue.
+
+        Home is already usable. Continue simply dismisses the notice.
+        """
+        failures = tuple(getattr(result, "failures", ()) or ())
+        if not failures or self._profile_update_active() or self._operation_active():
+            return
+        self._setup_missing = tuple(item.component for item in failures)
+        self._reset_profile_update_flow()
+        self._profile_update_phase = "setup-offer"
+        core_ready = bool(getattr(result, "core_ready", False))
+        heading = "Optional tools available" if core_ready else "Downloads are not ready"
+        self._show_profile_update_surface(
+            lambda: self.app_confirmation.configure_confirmation(
+                heading,
+                result.notice(),
+                confirm_text="Install" if core_ready else "Retry",
+                cancel_text="Not now" if core_ready else "Continue",
+            )
+        )
+
+    def _refresh_tool_status(self) -> None:
+        worker = getattr(self, "_tool_status_worker", None)
+        if worker is not None and worker.isRunning():
+            return
+        worker = ToolStatusWorker(self)
+        worker.completed.connect(
+            lambda rows: self.pages["preferences"].set_tool_status(rows)  # type: ignore[attr-defined]
+        )
+        worker.finished.connect(worker.deleteLater)
+        self._tool_status_worker = worker
+        worker.start()
+
+    def _install_single_tool(self, key: str) -> None:
+        if self._operation_active() or self._profile_update_active():
+            self._show_profile_update_notice(
+                "Install unavailable",
+                "Finish the active operation before installing a tool.",
+            )
+            return
+        self._setup_missing = (key,)
+        self._start_setup_retry()
+
+    def _start_setup_retry(self) -> None:
+        if self._setup_retry_worker is not None and self._setup_retry_worker.isRunning():
+            return
+        self._profile_update_phase = "setup-installing"
+        self._show_profile_update_surface(
+            lambda: self.app_confirmation.configure_progress(
+                "Installing tools",
+                "Preparing downloads...",
+                None,
+            )
+        )
+        worker = SetupRetryWorker(
+            self.paths.app_data,
+            self.paths.profiles / "profiles.json",
+            self._setup_missing,
+            self,
+        )
+        worker.progress.connect(self._setup_retry_progress)
+        worker.completed.connect(self._setup_retry_completed)
+        self._setup_retry_worker = worker
+        worker.start()
+
+    def _setup_retry_progress(self, progress: object) -> None:
+        message = str(getattr(progress, "message", "") or "Installing tools...")
+        percent = getattr(progress, "percent", None)
+        self.app_confirmation.set_progress_status(message, percent)
+        self.app_confirmation.raise_()
+        self.title_bar.raise_()
+
+    def _setup_retry_completed(self, result: object) -> None:
+        worker = self._setup_retry_worker
+        self._setup_retry_worker = None
+        if worker is not None:
+            worker.deleteLater()
+        configure_sandbox_runtime(self.paths.app_data)
+        ready = getattr(result, "ready_handlers", ())
+        self.sync_ready_handlers(ready)
+        self._refresh_tool_status()
+        failures = tuple(getattr(result, "failures", ()) or ())
+        self._setup_missing = tuple(item.component for item in failures)
+        if failures:
+            self._show_profile_update_notice("Some tools are still missing", result.notice())
+        else:
+            self._show_profile_update_notice(
+                "Tools installed", "Every Ghostblood tool is installed."
+            )
 
     def _start_runtime_repair(self) -> None:
         if self._runtime_install_worker is not None and self._runtime_install_worker.isRunning():
@@ -1058,14 +1428,32 @@ class GhostbloodWindow(DownloadWorkflowMixin, QWidget):
         if self._profile_update_phase == "notice":
             self.hide_application_confirmation(on_finished=self._reset_profile_update_flow)
             return
-        if self._profile_update_phase in {"runtime-checking", "runtime-installing", "checking", "installing"}:
+        if self._profile_update_phase in {
+            "runtime-checking",
+            "runtime-installing",
+            "setup-installing",
+            "checking",
+            "installing",
+        }:
             return
         if selected == "cancel":
+            if self._profile_update_phase == "setup-offer":
+                # "Not now": do not offer the optional tools again for a week.
+                try:
+                    self.settings.setValue(
+                        "setup/optional_snooze_until", int(time.time()) + 7 * 86400
+                    )
+                except Exception:
+                    pass
             self.hide_application_confirmation(on_finished=self._reset_profile_update_flow)
             return
 
         if self._profile_update_phase == "runtime-confirm" and selected == "confirm":
             self._start_runtime_repair()
+            return
+
+        if self._profile_update_phase == "setup-offer" and selected == "confirm":
+            self._start_setup_retry()
             return
 
         if self._profile_update_phase == "choosing":
@@ -1195,13 +1583,19 @@ class GhostbloodWindow(DownloadWorkflowMixin, QWidget):
             self.navigation_panel.refresh_recent()
 
     def _append_message_log(self, message: str) -> None:
-        cleaned = " ".join(str(message or "").split()).strip()
+        cleaned = redact_text(" ".join(str(message or "").split()).strip())
         if not cleaned:
             return
         try:
-            self.message_log_file.parent.mkdir(parents=True, exist_ok=True)
+            log_file = self.message_log_file
+            log_file.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                if log_file.stat().st_size > MAX_LOG_BYTES:
+                    log_file.replace(log_file.with_name("message-log.1.txt"))
+            except FileNotFoundError:
+                pass
             stamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
-            with self.message_log_file.open("a", encoding="utf-8") as handle:
+            with log_file.open("a", encoding="utf-8") as handle:
                 handle.write(f"[{stamp}] {cleaned}\n")
         except OSError:
             pass
@@ -1253,6 +1647,8 @@ class GhostbloodWindow(DownloadWorkflowMixin, QWidget):
                 player_page.unload()  # type: ignore[attr-defined]
         if self._current_page_id == "preview" and page_id != "preview":
             self.preview_page.close_page()  # type: ignore[attr-defined]
+            if self._snatch is not None:
+                self._decline_snatch(navigate=False)
         if remember:
             self._previous_page_id = self._current_page_id
         self._current_page_id = page_id
@@ -1269,6 +1665,8 @@ class GhostbloodWindow(DownloadWorkflowMixin, QWidget):
             self.preview_page.open_page()  # type: ignore[attr-defined]
         if hasattr(self, "navigation_panel"):
             self.navigation_panel.sync_unlock_actions()
+        if page_id == "home" and self.isVisible():
+            QTimer.singleShot(0, self.focus_home_start)
 
     def show_home(self) -> None:
         self.show_page("home")
@@ -1386,11 +1784,16 @@ class GhostbloodWindow(DownloadWorkflowMixin, QWidget):
         self.open_preview_page()
         if self._current_page_id != "preview":
             return
-        self.pages["home"].set_alt_preview(False)  # type: ignore[attr-defined]
         home = self.pages["home"]
+        home.set_alt_preview(False)  # type: ignore[attr-defined]
         urls = home.download_urls()  # type: ignore[attr-defined]
-        if len(urls) == 1 and is_probable_url(urls[0]):
-            self.prepare_preview()
+        entries = [(url, url) for url in urls]
+        self._begin_preview_session(
+            entries,
+            self._default_download_quality(),
+            "home",
+            home.media_mode(),  # type: ignore[attr-defined]
+        )
 
     def _stop_preview_stream(self) -> None:
         proxy = self.preview_stream_proxy
@@ -1398,73 +1801,210 @@ class GhostbloodWindow(DownloadWorkflowMixin, QWidget):
         if proxy is not None:
             proxy.stop()
 
+    def _cancel_preview_worker(self, *, wait: bool = False) -> None:
+        self._preview_token += 1
+        worker = self.preview_worker
+        if worker is not None and worker.isRunning():
+            worker.cancel()
+            if wait:
+                worker.wait(2500)
+
+    def _log_preview_diagnostic(self, message: str) -> None:
+        proxy = getattr(self, "preview_stream_proxy", None)
+        tail = proxy.ffmpeg_tail() if proxy is not None else ""
+        suffix = f" ffmpeg: {tail}" if tail else ""
+        self._append_message_log(f"Preview: {message}.{suffix}")
+
     def _close_preview_page(self) -> None:
-        if self.preview_worker is not None and self.preview_worker.isRunning():
-            self.preview_worker.cancel()
+        """Back: leave Preview and drop any per-video quality changes."""
+        if self._snatch is not None:
+            self.preview_page.close_page()  # type: ignore[attr-defined]
+            self._decline_snatch()
+            return
+        self._cancel_preview_worker()
+        self._preview_overrides = {}
         self.preview_page.close_page()  # type: ignore[attr-defined]
         if self._current_page_id == "preview":
             self.show_previous_page()
 
     def _download_from_preview(self) -> None:
-        """Route Preview's Download control through the unified Home workflow."""
-        self.start_download()
-
-    def prepare_preview(self) -> None:
-        if self.preview_worker is not None and self.preview_worker.isRunning():
+        """Download in Preview confirms (or starts) the whole queue from Home."""
+        if self._snatch is not None:
+            page = self.preview_page
+            self._finish_snatch(page.download_all, page.current_index)  # type: ignore[attr-defined]
             return
+        names = []
+        for title, url in self._preview_items:
+            level = self._preview_overrides.get(url)
+            if level:
+                names.append(f"{title or url}: {level}")
+        if names:
+            answer = QMessageBox.question(
+                self,
+                "Confirm Quality Changes",
+                "These videos will download at a different quality than the queue:\n\n"
+                + "\n".join(names)
+                + "\n\nContinue with the download?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Yes,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        self._cancel_preview_worker(wait=True)
+        page = self.preview_page
+        if not page._continue_during_download:  # type: ignore[attr-defined]
+            self._stop_preview_stream()
+            page.clear_media()  # type: ignore[attr-defined]
+        self.show_home()
         home = self.pages["home"]
-        urls = home.download_urls()  # type: ignore[attr-defined]
-        if len(urls) != 1:
-            self.preview_page.set_error("Preview one URL at a time.")
-            return
-        url = urls[0]
-        if not self._validate_single_url(url):
-            self.preview_page.set_error("Paste a complete media URL first.")
-            return
-        quality = self._choose_download_quality()
-        if quality is None:
-            return
+        if home.download_step_active():  # type: ignore[attr-defined]
+            page.before_download()  # type: ignore[attr-defined]
+            home.download_step_bar.confirm()  # type: ignore[attr-defined]
+        else:
+            self.start_download()
 
+    def preview_from_download_step(self, quality: str) -> None:
+        """Preview the queue being set up, starting at the quality chosen in the step."""
+        if not self.preview_enabled():
+            return
+        self.open_preview_page()
+        if self._current_page_id != "preview":
+            return
+        if self._pending_queue_items:
+            entries = [
+                (item.title or item.url, item.source_url or item.url)
+                for item in self._pending_queue_items
+            ]
+        else:
+            entries = [(url, url) for url in self.pages["home"].download_urls()]  # type: ignore[attr-defined]
+        self._begin_preview_session(
+            entries,
+            quality or self._default_download_quality(),
+            "step",
+            self._pending_download_mode,
+        )
+
+    def _begin_preview_session(
+        self,
+        entries: list[tuple[str, str]],
+        quality: str,
+        context: str,
+        media_mode: str,
+    ) -> None:
+        self._cancel_preview_worker()
         self._stop_preview_stream()
-        self.preview_page.clear_media()
-        self.preview_page.set_loading(True, "Resolving original source")
+        page = self.preview_page
+        page.clear_media()  # type: ignore[attr-defined]
+        page.set_snatch_mode(False)  # type: ignore[attr-defined]
+        self._preview_items = list(entries)
+        self._preview_index = 0
+        self._preview_queue_quality = quality
+        self._preview_context = context
+        self._preview_media_mode = media_mode
+        self._preview_overrides = {}
+        page.set_queue([title for title, _url in entries], 0, quality)  # type: ignore[attr-defined]
+        if not entries:
+            page.set_error("Paste a complete media URL first.")  # type: ignore[attr-defined]
+            return
+        if not all(self._preview_url_ok(url) for _title, url in entries):
+            page.set_error("Paste a complete media URL first.")  # type: ignore[attr-defined]
+            return
+        self._prepare_preview_item(0, quality)
+
+    @staticmethod
+    def _preview_url_ok(url: str) -> bool:
+        return is_probable_url(url)
+
+    def prepare_preview(self, quality: str | None = None) -> None:
+        """Resolve the current Preview item again (play pressed with nothing loaded)."""
+        if not self._preview_items:
+            return
+        self._prepare_preview_item(
+            self._preview_index, quality or self._preview_queue_quality
+        )
+
+    def _prepare_preview_item(
+        self, index: int, quality: str | None = None, start_ms: int = 0
+    ) -> None:
+        if not 0 <= index < len(self._preview_items):
+            return
+        self._cancel_preview_worker()
+        self._stop_preview_stream()
+        self._preview_index = index
+        self._preview_start_ms = max(0, int(start_ms))
+        page = self.preview_page
+        page.clear_media()  # type: ignore[attr-defined]
+        page.set_loading(True, "Resolving original source")  # type: ignore[attr-defined]
+        _title, url = self._preview_items[index]
+        token = self._preview_token
         resolver = PreviewResolver(
             self.profile_store,
             url,
-            home.media_mode(),  # type: ignore[attr-defined]
-            quality,
+            self._preview_media_mode,
+            quality or self._preview_queue_quality,
             self,
             session_store=self.site_session_store,
         )
-        resolver.status_changed.connect(self.preview_page.set_progress_text)
-        resolver.resolved.connect(self._preview_resolved)
-        resolver.failed.connect(self._preview_failed)
+        resolver.status_changed.connect(page.set_progress_text)  # type: ignore[attr-defined]
+        resolver.resolved.connect(lambda res, t=token: self._preview_resolved(res, t))
+        resolver.failed.connect(lambda msg, t=token: self._preview_failed(msg, t))
         resolver.finished.connect(lambda current=resolver: self._preview_resolver_finished(current))
         resolver.finished.connect(resolver.deleteLater)
         self.preview_worker = resolver
         resolver.start()
 
+    def _preview_item_requested(self, index: int) -> None:
+        if not 0 <= index < len(self._preview_items):
+            return
+        # Every video opens at the queue-wide quality; its own change stays
+        # remembered for the download.
+        self.preview_page.set_current_item(index)  # type: ignore[attr-defined]
+        if self._snatch is not None:
+            self._play_snatch_item(index)
+            return
+        self._prepare_preview_item(index, self._preview_queue_quality)
+
+    def _preview_quality_requested(self, index: int, level: str) -> None:
+        if not 0 <= index < len(self._preview_items):
+            return
+        url = self._preview_items[index][1]
+        if level == self._preview_queue_quality:
+            self._preview_overrides.pop(url, None)
+        else:
+            self._preview_overrides[url] = level
+        position = self.preview_page.current_position_ms  # type: ignore[attr-defined]
+        self._prepare_preview_item(index, level, position)
+
     def _preview_resolver_finished(self, resolver: PreviewResolver) -> None:
         if self.preview_worker is resolver:
             self.preview_worker = None
 
-    def _preview_resolved(self, resolution: PreviewResolution) -> None:
+    def _preview_resolved(self, resolution: PreviewResolution, token: int | None = None) -> None:
+        if token is not None and token != self._preview_token:
+            return
         self._stop_preview_stream()
         try:
             proxy = PreviewStreamProxy(resolution)
             stream_url = proxy.start()
         except (OSError, RuntimeError) as exc:
-            self.preview_page.set_error(str(exc) or "Preview stream could not be started.")
+            self.preview_page.set_error(str(exc) or "Preview stream could not be started.")  # type: ignore[attr-defined]
             return
         self.preview_stream_proxy = proxy
         self.preview_page.set_live(resolution.is_live)  # type: ignore[attr-defined]
         source_url = resolution.source_url.strip()
         if source_url:
             self.pages["home"].set_live_source(source_url, resolution.is_live)  # type: ignore[attr-defined]
-        self.preview_page.set_stream(stream_url, resolution.mode)
+        self.preview_page.set_stream(  # type: ignore[attr-defined]
+            stream_url,
+            resolution.mode,
+            duration_s=resolution.duration_s,
+            start_ms=self._preview_start_ms,
+        )
 
-    def _preview_failed(self, message: str) -> None:
-        self.preview_page.set_error(message or "Preview source could not be resolved.")
+    def _preview_failed(self, message: str, token: int | None = None) -> None:
+        if token is not None and token != self._preview_token:
+            return
+        self.preview_page.set_error(message or "Preview source could not be resolved.")  # type: ignore[attr-defined]
 
     def _keep_window_on_screen(self) -> None:
         screen = self.screen() or QApplication.primaryScreen()
@@ -1894,10 +2434,13 @@ class GhostbloodWindow(DownloadWorkflowMixin, QWidget):
             self.hide_application_confirmation()
             return
         action = self._confirmation_action
+        self._quit_confirmed = True
         callback = self.restart_application if action == "restart" else self.close
         self.hide_application_confirmation(on_finished=callback)
 
     def restart_application(self) -> None:
+        if self._guard_quit_while_working("restart"):
+            return
         self.settings.setValue("window/scale", self.scale_factor)
         self.settings.sync()
 
@@ -1911,27 +2454,212 @@ class GhostbloodWindow(DownloadWorkflowMixin, QWidget):
         subprocess.Popen(command, cwd=os.getcwd())
         QApplication.quit()
 
+    # Longest a worker may take to stop before a force quit ends the process.
+    _FORCE_QUIT_EXIT_SECONDS = 10.0
+    _WORKER_STOP_WAIT_MS = 4000
+
+    def _connect_transfer(self, home_page) -> None:
+        controller = TransferController(
+            self.settings,
+            self.paths.app_data / "nearby",
+            Path.home() / "Downloads" / "Ghostblood Received",
+            self,
+        )
+        self.transfer = controller
+        panel = home_page.transfer_panel
+        panel.set_folder(controller.receive_folder())
+        panel.set_receiving(False)
+        controller.devices_changed.connect(lambda: panel.set_devices(controller.devices()))
+        controller.status_changed.connect(panel.set_status)
+        controller.approval_requested.connect(lambda who, what, _fp: (home_page.set_mode("transfer"), panel.show_approval(who, what)))
+        controller.progress_changed.connect(panel.show_progress)
+        controller.receiving_changed.connect(panel.set_receiving)
+
+        def finished(_label: str, _ok: bool, message: str) -> None:
+            panel.hide_progress()
+            panel.set_status(message)
+
+        controller.transfer_finished.connect(finished)
+        panel.approval_answered.connect(controller.answer_approval)
+        panel.refresh_requested.connect(controller.refresh_devices)
+        panel.cancel_requested.connect(controller.cancel_send)
+        panel.send_requested.connect(lambda peer, paths: controller.send(peer, paths))
+        panel.folder_chosen.connect(
+            lambda name: (controller.set_receive_folder(Path(name)), panel.set_folder(Path(name)))
+        )
+
+        def toggled(enabled: bool) -> None:
+            controller.set_receiving(enabled)
+
+        panel.receiving_toggled.connect(toggled)
+        panel.after_download_requested.connect(self._edit_after_download)
+        panel.trusted_requested.connect(self._edit_trusted_devices)
+        self._connect_servers(home_page, panel, controller)
+        home_page.mode_changed.connect(
+            lambda mode: controller.start_discovery() if mode == "transfer" else None
+        )
+
+    def _connect_servers(self, home_page, panel, nearby) -> None:
+        servers = ServerController(self.paths.app_data / "servers", self)
+        self.servers = servers
+        start = Path(str(self.settings.value("transfer/local_dir", "") or "")) if self.settings.value("transfer/local_dir", "") else Path.home() / "Downloads"
+        panel.set_local_dir(start if start.is_dir() else Path.home())
+        panel.local_dir_changed.connect(lambda name: self.settings.setValue("transfer/local_dir", name))
+        panel.set_recent(list(getattr(self, "_recent_downloads", [])))
+        panel.set_places(servers.sites.list())
+        servers.sites_changed.connect(lambda: panel.set_places(servers.sites.list()))
+
+        def pick_place(place: str) -> None:
+            if place == "nearby":
+                servers.disconnect_site()
+                return
+            site = next((s for s in servers.sites.list() if s.id == place), None)
+            if site is not None:
+                servers.open_site(site)
+
+        def add_server() -> None:
+            dialog = server_dialogs.AddServerDialog(servers.vault_available(), self)
+            if dialog.exec():
+                site, password = dialog.result_site()
+                saved = servers.save_site(site, password)
+                panel.set_places(servers.sites.list())
+                panel.select_place(saved.id)
+                servers.open_site(saved)
+
+        def need_password(site, reason: str) -> None:
+            dialog = server_dialogs.PasswordDialog(site, reason, servers.vault_available(), self)
+            if dialog.exec():
+                servers.open_site(site, dialog.password.text(), dialog.remember.isChecked())
+            else:
+                panel.select_place("nearby")
+
+        def identity(site, error, password: str) -> None:
+            if server_dialogs.confirm_identity(self, error):
+                if isinstance(error, server_dialogs.ChangedIdentity):
+                    servers.replace_identity(error)
+                else:
+                    servers.trust_identity(error)
+                servers.open_site(site, password)
+            else:
+                panel.select_place("nearby")
+
+        def send_download(entries, conflict: str) -> None:
+            folder = panel.local_dir()  # downloads land in the folder shown in the left pane
+            servers.download(entries, folder, conflict)
+
+        panel.place_changed.connect(pick_place)
+        panel.add_server_requested.connect(add_server)
+        panel.remove_server_requested.connect(servers.remove_site)
+        panel.disconnect_requested.connect(lambda: (servers.disconnect_site(), panel.select_place("nearby")))
+        panel.go_requested.connect(servers.go)
+        panel.download_requested.connect(send_download)
+        panel.upload_requested.connect(lambda paths, conflict: servers.upload(paths, conflict))
+        panel.cancel_requested.connect(servers.cancel)
+        panel.refresh_requested.connect(lambda: servers.refresh() if servers.is_connected() else None)
+        panel.key_file_requested.connect(self._choose_ssh_key)
+        servers.listing.connect(panel.set_listing)
+        servers.password_needed.connect(need_password)
+        servers.identity_question.connect(identity)
+        servers.status.connect(panel.set_status)
+        servers.progress.connect(panel.show_progress)
+
+        def server_done(_ok: bool, message: str) -> None:
+            panel.hide_progress()
+            panel.set_status(message)
+            panel.refresh_local()
+
+        servers.finished.connect(server_done)
+        servers.connected.connect(lambda name, _path: panel.set_status(f"Connected to {name}."))
+        servers.disconnected.connect(panel.remote_list.clear)
+
+        def incoming(who: str, what: str, _fingerprint: str) -> None:
+            panel.select_place("nearby")
+
+        nearby.approval_requested.connect(incoming)
+
+    def _choose_ssh_key(self, site_id: str) -> None:
+        servers = self.servers
+        site = next((s for s in servers.sites.list() if s.id == site_id), None)
+        if site is None or site.protocol != "sftp":
+            self.pages["home"].transfer_panel.set_status("SSH keys are used with SFTP servers.")  # type: ignore[attr-defined]
+            return
+        dialog = server_dialogs.KeyFileDialog(site, self)
+        if dialog.exec():
+            site.key_file = dialog.key_file()
+            servers.save_site(site)
+            servers.disconnect_site()
+            servers.open_site(site)
+
+    def _stop_workers_for_quit(self) -> None:
+        """Stop every cancellable worker and wait for its processes to end."""
+        servers = getattr(self, "servers", None)
+        if servers is not None:
+            servers.shutdown()
+        transfer = getattr(self, "transfer", None)
+        if transfer is not None:
+            transfer.shutdown()
+        workers = [self.preview_worker, self.source_inspector, self.download_worker]
+        workers.extend(self._parallel_workers.values())
+        for worker in workers:
+            if worker is None:
+                continue
+            # Nothing may react to a result while the window is going away: no
+            # history record, no next queue item, no UI update.
+            try:
+                worker.blockSignals(True)
+            except AttributeError:
+                pass
+        self.queue_run = None
+        if self.preview_worker is not None and self.preview_worker.isRunning():
+            self.preview_worker.cancel()
+        if self.source_inspector is not None and self.source_inspector.isRunning():
+            self.source_inspector.cancel()
+        if self.download_worker is not None and self.download_worker.isRunning():
+            self.download_worker.stop_process_for_shutdown()
+        for worker in list(self._parallel_workers.values()):
+            if worker.isRunning():
+                worker.stop_process_for_shutdown()
+        for worker in workers:
+            if worker is not None and worker.isRunning():
+                worker.wait(self._WORKER_STOP_WAIT_MS)
+
+    def _remove_temporary_files(self) -> None:
+        """Delete staging and temporary files once nothing is writing to them."""
+        for _attempt in range(5):
+            shutil.rmtree(self.paths.temporary, ignore_errors=True)
+            if not self.paths.temporary.exists():
+                return
+            time.sleep(0.2)  # a just-killed process can hold its files briefly
+
     def closeEvent(self, event: QCloseEvent) -> None:
         if self._profile_update_active():
+            self._force_quit_requested = False
             event.ignore()
             return
+        if not self._force_quit_requested and self._guard_quit_while_working("close"):
+            event.ignore()
+            return
+        if self._force_quit_requested:
+            # Last resort: a hung thread must never keep the app alive.
+            watchdog = threading.Timer(self._FORCE_QUIT_EXIT_SECONDS, os._exit, args=(0,))
+            watchdog.daemon = True
+            watchdog.start()
+        # The window goes away at once so cleanup never shows "Not responding".
+        self.hide()
         app = QApplication.instance()
         if app is not None:
             app.removeEventFilter(self)
         self.settings.setValue("window/scale", self.scale_factor)
         self.settings.sync()
+        signin = getattr(self, "_signin_worker", None)
+        if signin is not None:
+            signin.cancel()
+            signin.wait(4000)
+        self.site_session_store.sign_out()
         self.pages["home"].shutdown_music()  # type: ignore[attr-defined]
         self.pages["player"].shutdown()  # type: ignore[attr-defined]
         self.preview_page.shutdown()
-        if self.preview_worker is not None and self.preview_worker.isRunning():
-            self.preview_worker.cancel()
-            self.preview_worker.wait(2500)
+        self._stop_workers_for_quit()
         self._stop_preview_stream()
-        shutil.rmtree(self.paths.temporary, ignore_errors=True)
-        if self.source_inspector is not None and self.source_inspector.isRunning():
-            self.source_inspector.cancel()
-            self.source_inspector.wait(2500)
-        if self.download_worker is not None and self.download_worker.isRunning():
-            self.download_worker.stop_process_for_shutdown()
-            self.download_worker.wait(2500)
+        self._remove_temporary_files()
         super().closeEvent(event)

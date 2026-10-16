@@ -8,7 +8,7 @@ from time import monotonic
 from typing import Callable
 
 from PySide6.QtCore import (
-    QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRect, QRectF, QSize, QTimer, QUrl, Qt
+    QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRect, QRectF, QSize, QTimer, QUrl, Qt, Signal
 )
 from PySide6.QtGui import (
     QBrush, QColor, QDesktopServices, QFont, QIcon, QLinearGradient, QPainter,
@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
 
 from .future_features import FUTURE_FEATURES
 from .profiles import is_probable_url
-from .unlocks import MUSIC_UNLOCK_BIT, PREVIEW_UNLOCK_BIT
+from .unlocks import MUSIC_UNLOCK_BIT
 from .version import APP_VERSION, FOOTER_VERSION
 from .pages import (
     CopyUrlLabel, FolderPickerExtender, GuidePanelHeading, GuideQuickLinkButton,
@@ -398,6 +398,7 @@ class MinimalPreferenceRow(QWidget):
         self.description.setWordWrap(True)
         self.toggle = ToggleSwitch(self)
         self._alternate_control: QWidget | None = None
+        self._toggle_hidden = False
         self.toggle.toggled.connect(self._sync_state_surface)
 
     @property
@@ -414,9 +415,13 @@ class MinimalPreferenceRow(QWidget):
         self.icon.setPixmap(self._source_pixmap)
         self.icon.show()
 
-    def set_alternate_control(self, control: QWidget) -> None:
+    def set_alternate_control(self, control: QWidget, *, always_visible: bool = False) -> None:
+        """Place a control where the switch would be; with always_visible the switch is dropped."""
         self._alternate_control = control
         control.setParent(self)
+        if always_visible:
+            self._toggle_hidden = True
+            self.toggle.hide()
         self._sync_state_surface()
 
     def set_checked(self, checked: bool) -> None:
@@ -425,7 +430,9 @@ class MinimalPreferenceRow(QWidget):
 
     def _sync_state_surface(self, _checked: bool | None = None) -> None:
         if self._alternate_control is not None:
-            self._alternate_control.setVisible(not self.toggle.isChecked())
+            self._alternate_control.setVisible(
+                self._toggle_hidden or not self.toggle.isChecked()
+            )
 
     def set_visual_scale(self, scale: float) -> None:
         self.toggle.set_visual_scale(scale)
@@ -466,10 +473,11 @@ class MinimalPreferenceRow(QWidget):
             scaled_rect(scale, max(0, logical_width - toggle_width), max(0, (logical_height - 28) // 2), 54, 28)
         )
         if self._alternate_control is not None:
+            reserved = 0 if self._toggle_hidden else toggle_width + 8
             self._alternate_control.setGeometry(
                 scaled_rect(
                     scale,
-                    max(text_x + 160, logical_width - toggle_width - alternate_width - 8),
+                    max(text_x + 160, logical_width - reserved - alternate_width),
                     max(0, (logical_height - 28) // 2),
                     alternate_width,
                     28,
@@ -710,6 +718,7 @@ class PreferencesPage(ScrollSidebarPage):
     """Unified Preferences hub matching the approved Ghostblood layout."""
 
     SECTION_IDS = ("general", "downloads", "maintenance", "info")
+    tool_status_requested = Signal()
     CONTENT_WIDTH = 706
     SIDEBAR_WIDTH = 0
     BODY_HEIGHT = 384
@@ -830,6 +839,24 @@ class PreferencesPage(ScrollSidebarPage):
         )
         self.quality_behavior.set_alternate_control(self.default_quality_combo)
 
+        self.parallel_row = MinimalPreferenceRow(
+            "Simultaneous Downloads",
+            "",
+            self.general_container,
+        )
+        self.parallel_combo = QComboBox(self.parallel_row)
+        self.parallel_combo.setObjectName("PreferenceParallelControl")
+        self.parallel_combo.addItems(["1", "2", "3"])
+        self.parallel_combo.setToolTip(
+            "How many queue items download at the same time. Single downloads are not affected."
+        )
+        self.parallel_delegate = GuideTopicDelegate(self.parallel_combo)
+        self.parallel_combo.setItemDelegate(self.parallel_delegate)
+        self.parallel_combo.view().setMouseTracking(True)
+        self._set_parallel_combo_from_settings()
+        self.parallel_combo.currentTextChanged.connect(self._parallel_count_changed)
+        self.parallel_row.set_alternate_control(self.parallel_combo, always_visible=True)
+
         self.validate_downloads_row = MinimalPreferenceRow(
             "Validate Downloads",
             "",
@@ -905,6 +932,7 @@ class PreferencesPage(ScrollSidebarPage):
             self.folder_behavior,
             self.quality_behavior,
             self.acceleration_behavior,
+            self.parallel_row,
             self.validate_downloads_row,
             self.start_minimized_row,
             self.check_updates_row,
@@ -1055,6 +1083,27 @@ class PreferencesPage(ScrollSidebarPage):
             self.maintenance_container,
         )
         self.cache_maintenance.button.clicked.connect(self._request_cache_clear)
+        self.diagnostics_maintenance = MinimalActionRow(
+            "Diagnostics Bundle",
+            "Save the message log, startup report and tool versions in one zip for support. No cookies or passwords are included.",
+            "Create Bundle",
+            self.maintenance_container,
+        )
+        self.diagnostics_maintenance.button.clicked.connect(
+            lambda: self.history_action("diagnostics")
+        )
+        self.tools_heading = PreferenceSubsectionHeading("Tools", self.maintenance_container)
+        self.tool_rows: dict[str, MinimalActionRow] = {}
+        for key, label, importance, purpose in (
+            ("yt-dlp", "yt-dlp", "Required", ""),
+            ("ffmpeg", "FFmpeg", "Recommended", ""),
+            ("deno", "Deno", "Recommended", ""),
+            ("gallery-dl", "gallery-dl", "Optional", ""),
+        ):
+            row = MinimalActionRow(label, "Checking...", "Install", self.maintenance_container)
+            row.button.setEnabled(False)
+            row.button.clicked.connect(lambda _c=False, k=key: self._tool_button_clicked(k))
+            self.tool_rows[key] = row
 
         self.settings.setValue("history/enabled", True)
         self.settings.setValue("preview/clear_on_close", True)
@@ -1298,7 +1347,7 @@ class PreferencesPage(ScrollSidebarPage):
     def set_unlock_mask(self, mask: int) -> None:
         """Hide behavior controls for still-secret features."""
         self._unlock_mask = int(mask)
-        preview_visible = bool(self._unlock_mask & PREVIEW_UNLOCK_BIT)
+        preview_visible = True
         self.preview_behavior_panel.setVisible(
             preview_visible and self.active_section == "general"
         )
@@ -1344,6 +1393,7 @@ class PreferencesPage(ScrollSidebarPage):
             self.acceleration_toggle.setChecked(
                 self.settings.value("downloads/acceleration_enabled", True, type=bool)
             )
+            self._set_parallel_combo_from_settings()
             quality = str(self.settings.value("downloads/default_quality", "Highest"))
             index = self.default_quality_combo.findText(quality)
             self.default_quality_combo.setCurrentIndex(index if index >= 0 else 4)
@@ -1394,6 +1444,7 @@ class PreferencesPage(ScrollSidebarPage):
             "downloads/default_quality": "Highest",
             "downloads/validate_completed": True,
             "downloads/acceleration_enabled": True,
+            "downloads/parallel_count": 1,
             "startup/start_minimized": False,
             "updates/auto_check": False,
             "window/scale": 1.0,
@@ -1441,6 +1492,32 @@ class PreferencesPage(ScrollSidebarPage):
             )
             self.cache_maintenance.button.setEnabled(False)
 
+    def set_tool_status(self, rows: list[dict]) -> None:
+        """Show which tools are installed and offer Install for the missing ones."""
+        for info in rows:
+            row = self.tool_rows.get(str(info.get("key")))
+            if row is None:
+                continue
+            row.title.setText(f"{info['label']}  \u00b7  {info['importance']}")
+            if info.get("installed"):
+                version = f" {info['version']}" if info.get("version") else ""
+                state = f"Installed{version}."
+            else:
+                state = "Not installed."
+            row.description.setText(f"{state} {info['purpose']}")
+            if info["key"] == "yt-dlp":
+                row.button.setText("Check for Update")
+                row.button.setEnabled(bool(info.get("installed")))
+            elif info.get("installed"):
+                row.button.setText("Installed")
+                row.button.setEnabled(False)
+            else:
+                row.button.setText("Install")
+                row.button.setEnabled(True)
+
+    def _tool_button_clicked(self, key: str) -> None:
+        self.history_action("update_tools" if key == "yt-dlp" else f"install_tool:{key}")
+
     def _request_cache_clear(self) -> None:
         self.history_action("clear_cache")
         self.refresh_cache_status()
@@ -1461,6 +1538,25 @@ class PreferencesPage(ScrollSidebarPage):
         self.settings.setValue("downloads/ask_quality", bool(checked))
         self.settings.sync()
         self.quality_behavior._sync_state_surface()
+
+    def _set_parallel_combo_from_settings(self) -> None:
+        try:
+            count = int(self.settings.value("downloads/parallel_count", 1))
+        except (TypeError, ValueError):
+            count = 1
+        self.parallel_combo.blockSignals(True)
+        self.parallel_combo.setCurrentIndex(max(1, min(3, count)) - 1)
+        self.parallel_combo.blockSignals(False)
+
+    def _parallel_count_changed(self, value: str) -> None:
+        if self._syncing_preferences:
+            return
+        try:
+            count = max(1, min(3, int(value)))
+        except ValueError:
+            return
+        self.settings.setValue("downloads/parallel_count", count)
+        self.settings.sync()
 
     def _default_quality_changed(self, value: str) -> None:
         if self._syncing_preferences:
@@ -1632,12 +1728,14 @@ class PreferencesPage(ScrollSidebarPage):
             container.setVisible(preferences_visible and current == section_id)
         self.behavior_container.hide()
 
+        if section_id == "maintenance":
+            self.tool_status_requested.emit()
         if preferences_visible:
             self.preferences_surface.set_active_section(section_id)
         for current, button in self.section_buttons.items():
             button.set_selected(preferences_visible and current == section_id)
 
-        preview_visible = bool(self._unlock_mask & PREVIEW_UNLOCK_BIT)
+        preview_visible = True
         self.preview_behavior_panel.setVisible(
             section_id == "general" and preview_visible
         )
@@ -1668,8 +1766,7 @@ class PreferencesPage(ScrollSidebarPage):
             ("audio", "Audio Downloads"),
             ("video", "Video Downloads"),
         ]
-        if self._unlock_mask & PREVIEW_UNLOCK_BIT:
-            entries.append(("preview", "Preview"))
+        entries.append(("preview", "Preview"))
         if self._unlock_mask & MUSIC_UNLOCK_BIT:
             entries.append(("media_player", "Media Player"))
         for feature in FUTURE_FEATURES:
@@ -1760,7 +1857,7 @@ class PreferencesPage(ScrollSidebarPage):
                 ],
             },
             "transfer": {
-                "intro": "Transfer is planned for moving supported media between configured locations or devices. It is not yet functional.",
+                "intro": "Transfer sends files and folders to nearby devices running Ghostblood (or LocalSend) and receives from them. Receiving is off until you turn it on, and every incoming transfer waits for your Accept. Server browsing (FTP, FTPS, SFTP) is planned.",
                 "steps": [
                     ("Choose Media", "Select local files or completed Reliquary downloads.", "folder"),
                     ("Choose a Destination", "Select a configured destination or connected device.", "transfer"),
@@ -1998,12 +2095,12 @@ class PreferencesPage(ScrollSidebarPage):
         self.apply_scale(self.scale_factor)
 
     def apply_scale(self, scale: float) -> None:
-        preview_visible = bool(self._unlock_mask & PREVIEW_UNLOCK_BIT)
-        general_content_height = 510 if preview_visible else self.BODY_HEIGHT
+        preview_visible = True
+        general_content_height = 542 if preview_visible else self.BODY_HEIGHT
         content_heights = {
             "general": general_content_height,
             "downloads": self.BODY_HEIGHT,
-            "maintenance": self.BODY_HEIGHT,
+            "maintenance": 580,
             "info": self.BODY_HEIGHT,
         }
         content_height = content_heights[self.active_section]
@@ -2023,7 +2120,7 @@ class PreferencesPage(ScrollSidebarPage):
             scaled_rect(scale, 180, 12, 502, max(330, content_height - 48))
         )
         self.maintenance_container.setGeometry(
-            scaled_rect(scale, 180, 18, 502, 275)
+            scaled_rect(scale, 180, 18, 502, 540)
         )
         self.behavior_container.hide()
         self.history_container.setGeometry(
@@ -2083,27 +2180,29 @@ class PreferencesPage(ScrollSidebarPage):
         self.folder_behavior.setGeometry(scaled_rect(scale, 0, 111, 502, 30))
         self.quality_behavior.setGeometry(scaled_rect(scale, 0, 143, 502, 30))
         self.acceleration_behavior.setGeometry(scaled_rect(scale, 0, 175, 502, 30))
-        self.validate_downloads_row.setGeometry(scaled_rect(scale, 0, 207, 502, 30))
-        self.system_heading.setGeometry(scaled_rect(scale, 0, 242, 150, 20))
+        self.parallel_row.setGeometry(scaled_rect(scale, 0, 207, 502, 30))
+        self.validate_downloads_row.setGeometry(scaled_rect(scale, 0, 239, 502, 30))
+        self.system_heading.setGeometry(scaled_rect(scale, 0, 274, 150, 20))
         self.system_heading.set_visual_scale(scale)
-        self.start_minimized_row.setGeometry(scaled_rect(scale, 0, 265, 502, 30))
-        self.check_updates_row.setGeometry(scaled_rect(scale, 0, 297, 502, 30))
+        self.start_minimized_row.setGeometry(scaled_rect(scale, 0, 297, 502, 30))
+        self.check_updates_row.setGeometry(scaled_rect(scale, 0, 329, 502, 30))
 
         for row in self.general_rows:
             row.description.hide()
             row.set_visual_scale(scale)
         if isinstance(self.default_quality_combo.itemDelegate(), GuideTopicDelegate):
             self.default_quality_combo.itemDelegate().set_visual_scale(scale)
+        self.parallel_delegate.set_visual_scale(scale)
 
         # Unlocked Preview settings are merged beneath General and scroll only when present.
-        self.preview_behavior_panel.setGeometry(scaled_rect(scale, 0, 340, 246, 145))
+        self.preview_behavior_panel.setGeometry(scaled_rect(scale, 0, 372, 246, 145))
         self.preview_heading.setGeometry(scaled_rect(scale, 0, 0, 230, 22))
         for index, row in enumerate(
             (self.allow_preview_row, self.continue_preview_row, self.preview_quality_row)
         ):
             row.setGeometry(scaled_rect(scale, 0, 26 + index * 39, 246, 37))
             row.set_visual_scale(scale)
-        self.preview_playback_panel.setGeometry(scaled_rect(scale, 256, 340, 246, 145))
+        self.preview_playback_panel.setGeometry(scaled_rect(scale, 256, 372, 246, 145))
         self.preview_playback_heading.setGeometry(scaled_rect(scale, 0, 0, 230, 22))
         for index, row in enumerate((self.stop_preview_row, self.resume_preview_row)):
             row.setGeometry(scaled_rect(scale, 0, 31 + index * 53, 246, 45))
@@ -2118,8 +2217,15 @@ class PreferencesPage(ScrollSidebarPage):
         # Maintenance actions.
         self.history_maintenance.setGeometry(scaled_rect(scale, 0, 12, 502, 70))
         self.cache_maintenance.setGeometry(scaled_rect(scale, 0, 91, 502, 70))
+        self.diagnostics_maintenance.setGeometry(scaled_rect(scale, 0, 170, 502, 70))
+        self.tools_heading.setGeometry(scaled_rect(scale, 0, 254, 150, 20))
+        self.tools_heading.set_visual_scale(scale)
+        for index, row in enumerate(self.tool_rows.values()):
+            row.setGeometry(scaled_rect(scale, 0, 280 + index * 66, 502, 62))
+            row.set_visual_scale(scale)
         self.history_maintenance.set_visual_scale(scale)
         self.cache_maintenance.set_visual_scale(scale)
+        self.diagnostics_maintenance.set_visual_scale(scale)
 
         # Downloads history toolbar.
         self.history_heading.setGeometry(scaled_rect(scale, 2, 0, 190, 22))

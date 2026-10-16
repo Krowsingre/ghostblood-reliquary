@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import shutil
+import uuid
 import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -43,9 +44,13 @@ def _relative_target(app_data: Path, target: Path) -> Path:
 
 def _write_json_atomic(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp")
-    temporary.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(temporary, path)
+    # A unique temp name keeps two writers (or a crashed earlier write) apart.
+    temporary = path.with_name(f".{path.name}.{os.getpid()}-{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        temporary.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _sha256(path: Path) -> str:
@@ -230,9 +235,15 @@ def _load_lkg_manifest(root: Path) -> dict:
     path = root / "manifest.json"
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return {"schema_version": _SCHEMA_VERSION, "entries": {}}
-    if int(payload.get("schema_version", 0)) != _SCHEMA_VERSION:
+    if not isinstance(payload, dict):
+        return {"schema_version": _SCHEMA_VERSION, "entries": {}}
+    try:
+        schema = int(payload.get("schema_version", 0))
+    except (TypeError, ValueError):
+        schema = 0
+    if schema != _SCHEMA_VERSION:
         return {"schema_version": _SCHEMA_VERSION, "entries": {}}
     if not isinstance(payload.get("entries"), dict):
         payload["entries"] = {}

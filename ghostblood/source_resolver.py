@@ -1,15 +1,17 @@
 from __future__ import annotations
 
+import ast
 import html
 import http.cookiejar
 import json
 import re
+from concurrent.futures import ThreadPoolExecutor
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, replace
 from enum import Enum
 from html.parser import HTMLParser
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable
 from urllib.parse import unquote, urljoin, urlparse
 
@@ -17,7 +19,7 @@ from .profiles import DownloadProfile, is_probable_url
 from .media_capabilities import normalize_capabilities
 from .media_identity import TEMPORARY_QUERY_KEYS, source_item_key, stable_url_identity
 from .runtime_tools import sandbox_ready_which as sandbox_which, ytdlp_runtime_args
-from .site_sessions import SiteSessionStore
+from .site_sessions import SiteSessionStore, browser_cookie_args
 
 
 class ResolutionState(str, Enum):
@@ -362,10 +364,29 @@ def _dynamic_primary_rank(descriptor: dict[str, Any]) -> tuple[int, float, int, 
     return (1 if duration > 0 else 0), duration, width * height, score
 
 
+CANCEL_MESSAGE_RE = re.compile(
+    r"(?:(?:the )?(?:download|operation|recording|task) (?:was )?)?"
+    r"(?:cancelled|canceled)(?: by (?:the )?user)?\W*"
+)
+
+
+def names_missing_tool(text: str) -> bool:
+    """True when a tool name is directly followed by "not found"/"missing"."""
+    return any(
+        re.search(
+            rf"(?<![\w-]){re.escape(program)}(?![\w-])[^\n]{{0,40}}?(?:not found|missing|no such file)",
+            text,
+        )
+        for program in ("ffmpeg", "ffprobe", "deno", "yt-dlp", "gallery-dl")
+    )
+
+
 def classify_resolution_failure(detail: str) -> ResolutionState:
     text = str(detail or "").casefold()
 
-    if any(token in text for token in ("cancelled", "canceled")):
+    # Real cancellation comes from the worker's own flag; only a message that
+    # is entirely a cancel notice counts, never a site error mentioning it.
+    if CANCEL_MESSAGE_RE.fullmatch(text.strip()):
         return ResolutionState.CANCELLED
     runtime_markers = (
         "traceback (most recent call last)",
@@ -382,11 +403,7 @@ def classify_resolution_failure(detail: str) -> ResolutionState:
         "yt-dlp not found",
         "gallery-dl not found",
     )
-    executable_missing = any(
-        program in text and any(marker in text for marker in ("not found", "missing", "no such file"))
-        for program in ("ffmpeg", "ffprobe", "deno", "yt-dlp", "gallery-dl")
-    )
-    if any(marker in text for marker in runtime_markers) or executable_missing:
+    if any(marker in text for marker in runtime_markers) or names_missing_tool(text):
         return ResolutionState.RUNTIME_FAILURE
     if any(token in text for token in ("drm protected", "drm-protected", "contains drm", "widevine", "fairplay")):
         return ResolutionState.DRM_PROTECTED
@@ -489,6 +506,70 @@ def _resolved_url(payload: dict[str, Any], original_url: str) -> str:
         if value.startswith(("http://", "https://")):
             return value
     return original_url
+
+
+def decode_header_value(value: Any) -> str:
+    """gallery-dl serializes header bytes as text like ``b'http://...'``; decode it."""
+    text = str(value)
+    if len(text) >= 3 and text[0] in {"b", "B"} and text[1] in {"'", '"'}:
+        try:
+            decoded = ast.literal_eval(text)
+        except (SyntaxError, ValueError):
+            return text
+        if isinstance(decoded, bytes):
+            return decoded.decode("latin-1", errors="replace")
+    return text
+
+
+def _decoded_header_dict(raw: dict[Any, Any]) -> dict[str, str]:
+    return {
+        str(name): decode_header_value(value)
+        for name, value in raw.items()
+        if value is not None
+    }
+
+
+def write_header_cookie_file(
+    target: "Path",
+    url: str,
+    cookie_header: str,
+    base_file: str = "",
+) -> str:
+    """Turn a ``Cookie:`` header value into a private Netscape cookie file.
+
+    Cookies must never appear on a process command line, where other programs
+    can read them. yt-dlp and gallery-dl both accept ``--cookies <file>``.
+    """
+    import os
+    import time as _time
+    from pathlib import Path
+
+    jar = http.cookiejar.MozillaCookieJar(str(target))
+    if base_file:
+        try:
+            jar.load(str(base_file), ignore_discard=True, ignore_expires=True)
+        except (OSError, http.cookiejar.LoadError):
+            pass
+    host = (urlparse(url).hostname or "").strip()
+    expires = int(_time.time()) + 24 * 3600
+    for part in str(cookie_header or "").split(";"):
+        name, separator, value = part.strip().partition("=")
+        if not separator or not name or not host:
+            continue
+        jar.set_cookie(
+            http.cookiejar.Cookie(
+                0, name, value, None, False, host, True, False, "/", True,
+                False, expires, False, None, None, {},
+            )
+        )
+    path = Path(target)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    jar.save(str(path), ignore_discard=True, ignore_expires=True)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return str(path)
 
 
 def _normalized_headers(payload: dict[str, Any]) -> tuple[tuple[str, str], ...]:
@@ -687,14 +768,23 @@ def _gallery_item_records(output: str | list[str]) -> list[dict[str, Any]]:
 
 
 def _gallery_metadata_records(output: str | list[str]) -> list[dict[str, Any]]:
-    """Collect direct URL metadata dictionaries from gallery-dl JSON output."""
+    """Collect direct URL metadata dictionaries from gallery-dl JSON output.
+
+    Each record carries ``_gallery_position``: its 1-based place among *all* file
+    records. gallery-dl's ``--range`` counts every file it prepares, including
+    entries that are not plain http(s) URLs (``ytdl:`` or ``text:`` items), so the
+    position in the filtered list alone would select the wrong file whenever such
+    entries come before the chosen one.
+    """
 
     records: list[dict[str, Any]] = []
-    for item in _gallery_item_records(output):
+    for position, item in enumerate(_gallery_item_records(output), 1):
         target = str(item.get("url") or "")
         metadata = item.get("metadata")
         if target.startswith(("http://", "https://")) and isinstance(metadata, dict):
-            records.append(dict(metadata, _resolved_media_url=target))
+            records.append(
+                dict(metadata, _resolved_media_url=target, _gallery_position=position)
+            )
     return records
 
 
@@ -748,17 +838,32 @@ def _looks_like_auth_page(text: str) -> bool:
 
 
 def _classify_response(response: FetchResponse) -> str:
+    """Classify what a probe actually received, not what the address looks like.
+
+    A file-page URL can end in ``.mp4`` while the server answers with HTML, so the
+    extension is trusted only when the response is not a web page.
+    """
     content_type = response.content_type.casefold().split(";", 1)[0].strip()
     body_start = response.body[:32768].lstrip()
     text_start = body_start.decode("utf-8", errors="ignore").casefold()
     extension = _path_extension(response.url)
-    if extension in _HLS_EXTENSIONS or content_type in _HLS_CONTENT_TYPES or text_start.startswith("#extm3u"):
+    if content_type in _HLS_CONTENT_TYPES or text_start.startswith("#extm3u"):
         return "hls"
-    if extension in _DASH_EXTENSIONS or content_type in _DASH_CONTENT_TYPES or "<mpd" in text_start:
+    if content_type in _DASH_CONTENT_TYPES or "<mpd" in text_start:
         return "dash"
-    if extension in _DIRECT_MEDIA_EXTENSIONS or content_type.startswith(("video/", "audio/")):
-        return "direct-media"
-    if content_type in {"text/html", "application/xhtml+xml", ""} or "<html" in text_start or "<!doctype html" in text_start:
+    html_like = (
+        content_type in {"text/html", "application/xhtml+xml"}
+        or "<html" in text_start
+        or "<!doctype html" in text_start
+    )
+    if not html_like:
+        if extension in _HLS_EXTENSIONS:
+            return "hls"
+        if extension in _DASH_EXTENSIONS:
+            return "dash"
+        if extension in _DIRECT_MEDIA_EXTENSIONS or content_type.startswith(("video/", "audio/")):
+            return "direct-media"
+    if html_like or content_type == "":
         return "html"
     return "unknown"
 
@@ -834,8 +939,8 @@ def _script_media_urls(text: str) -> list[str]:
     candidates: list[str] = []
     patterns = (
         r"https?://[^\s\"'<>]+?\.(?:m3u8|mpd|mp4|webm|m4v|mp3|m4a)(?:\?[^\s\"'<>]*)?",
-        r"//[^\s\"'<>]+?\.(?:m3u8|mpd|mp4|webm|m4v|mp3|m4a)(?:\?[^\s\"'<>]*)?",
-        r"/[A-Za-z0-9_./%~+\-]+?\.(?:m3u8|mpd|mp4|webm|m4v|mp3|m4a)(?:\?[^\s\"'<>]*)?",
+        r"(?<![\w:/.\-])//[^\s\"'<>]+?\.(?:m3u8|mpd|mp4|webm|m4v|mp3|m4a)(?:\?[^\s\"'<>]*)?",
+        r"(?<![\w:/.\-])/(?!/)[A-Za-z0-9_./%~+\-]+?\.(?:m3u8|mpd|mp4|webm|m4v|mp3|m4a)(?:\?[^\s\"'<>]*)?",
     )
     for pattern in patterns:
         candidates.extend(match.group(0) for match in re.finditer(pattern, decoded, flags=re.IGNORECASE))
@@ -856,7 +961,11 @@ class SourceResolver:
         session_store: SiteSessionStore | None = None,
         fetch_callback: FetchCallback | None = None,
         dynamic_discover_callback: DynamicDiscoverCallback | None = None,
+        max_parallel_inspections: int = 1,
     ) -> None:
+        # More than one only when the caller's run_capture can run concurrently
+        # and cancel every process it started (SourceInspector can).
+        self._max_parallel_inspections = max(1, int(max_parallel_inspections))
         self._run_capture = run_capture
         self._run_capture_split = run_capture_split
         self._status_callback = status_callback or (lambda _text: None)
@@ -894,14 +1003,15 @@ class SourceResolver:
         items = result.media_items or result.entries or ({"url": result.resolved_url or url, "metadata": {}},)
         normalized = []
         identity_metadata: list[dict[str, Any]] = []
-        for item in items:
+        prefetched = self._prefetch_capability_inspections(items, result)
+        for index, item in enumerate(items):
             if self._cancel_check():
                 return replace(result, success=False, state=ResolutionState.CANCELLED, error="Inspection cancelled.")
             metadata = dict(item.get("metadata") or {})
             capabilities = normalize_capabilities(metadata)
             inspection = "metadata sufficient"
             if capabilities.has_audio is None or capabilities.has_video is None:
-                extra, inspection = self._inspect_capabilities(item, result)
+                extra, inspection = prefetched.get(index) or self._inspect_capabilities(item, result)
                 if extra:
                     metadata.update(extra)
                     capabilities = normalize_capabilities(metadata)
@@ -910,10 +1020,10 @@ class SourceResolver:
             for header_key in ("http_headers", "headers", "_http_headers"):
                 raw_headers = metadata.get(header_key)
                 if isinstance(raw_headers, dict):
-                    headers.update(raw_headers)
+                    headers.update(_decoded_header_dict(raw_headers))
             for key, name in (("referer", "Referer"), ("referrer", "Referer"), ("user_agent", "User-Agent")):
                 if metadata.get(key):
-                    headers.setdefault(name, str(metadata[key]))
+                    headers.setdefault(name, decode_header_value(metadata[key]))
             if isinstance(metadata.get("cookies"), dict):
                 headers.setdefault("Cookie", "; ".join(f"{k}={v}" for k, v in metadata["cookies"].items()))
             cookie_request = urllib.request.Request(target)
@@ -999,13 +1109,44 @@ class SourceResolver:
 
         def aggregate(key):
             values = [item[key] for item in normalized]
-            return values[0] if all(value is values[0] for value in values) else None
+            return values[0] if all(value == values[0] for value in values) else None
         self._status_callback("Host signature confirmed")
         return replace(result, media_items=tuple(normalized),
                        entries=tuple(normalized) if result.is_grouped else result.entries,
                        has_audio=aggregate("has_audio"), has_video=aggregate("has_video"),
                        available_formats=normalized[0]["available_formats"] if len(normalized) == 1 else result.available_formats,
                        capability_evidence=tuple(dict.fromkeys(e for item in normalized for e in item["capability_evidence"])))
+
+    def _prefetch_capability_inspections(
+        self, items: Iterable[dict], result: ResolvedSource
+    ) -> dict[int, tuple[dict, str]]:
+        """Inspect entries that lack codec data several at a time.
+
+        Playlist entries from a flat listing carry no codec data, and each one
+        needs its own yt-dlp run. Running them one after another made a long
+        playlist take minutes. Results are keyed by entry index; entries that are
+        not prefetched fall back to the sequential path in ``resolve``.
+        """
+        pending = []
+        for index, item in enumerate(items):
+            capabilities = normalize_capabilities(dict(item.get("metadata") or {}))
+            if capabilities.has_audio is None or capabilities.has_video is None:
+                pending.append((index, item))
+        if len(pending) < 2 or self._max_parallel_inspections < 2:
+            return {}
+        outcomes: dict[int, tuple[dict, str]] = {}
+        workers = min(self._max_parallel_inspections, len(pending))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [
+                (index, pool.submit(self._inspect_capabilities, item, result))
+                for index, item in pending
+            ]
+            for index, future in futures:
+                try:
+                    outcomes[index] = future.result()
+                except Exception:
+                    outcomes[index] = ({}, "stream inspection inconclusive")
+        return outcomes
 
     def _inspect_capabilities(self, item: dict, result: ResolvedSource) -> tuple[dict, str]:
         target = str(item.get("url") or result.resolved_url or result.original_url)
@@ -1021,10 +1162,10 @@ class SourceResolver:
             for key in ("http_headers", "headers", "_http_headers"):
                 raw_headers = metadata.get(key)
                 if isinstance(raw_headers, dict):
-                    headers.update(raw_headers)
+                    headers.update(_decoded_header_dict(raw_headers))
             for key, name in (("referer", "Referer"), ("referrer", "Referer"), ("user_agent", "User-Agent")):
                 if metadata.get(key):
-                    headers.setdefault(name, metadata[key])
+                    headers.setdefault(name, decode_header_value(metadata[key]))
             if isinstance(metadata.get("cookies"), dict):
                 headers.setdefault("Cookie", "; ".join(f"{k}={v}" for k, v in metadata["cookies"].items()))
             request = urllib.request.Request(target)
@@ -1304,7 +1445,7 @@ class SourceResolver:
                     # prevent a collection-wide download.
                     "execution_profile_id": profile.id,
                     "handler_source_url": url,
-                    "handler_item_index": index,
+                    "handler_item_index": int(record.get("_gallery_position") or index),
                 }
                 for index, record in enumerate(records, 1)
             )
@@ -1770,7 +1911,12 @@ class SourceResolver:
 
         kind = _classify_response(response)
         if kind not in {"hls", "dash", "direct-media"}:
-            return ResolverDiagnostic(kind_hint or "direct-media", ResolutionState.UNSUPPORTED, "candidate was not downloadable media")
+            detail = (
+                "the address returned a web page, not media"
+                if kind == "html"
+                else "candidate was not downloadable media"
+            )
+            return ResolverDiagnostic(kind_hint or "direct-media", ResolutionState.UNSUPPORTED, detail)
         return self._resolved_http_source(
             profiles,
             original_url,
@@ -1870,9 +2016,12 @@ class SourceResolver:
             chosen_cookie = str(stored or "")
         if chosen_cookie:
             args.extend(["--cookies", chosen_cookie])
+        args.extend(browser_cookie_args())
         for name, value in headers.items():
             if not str(name).strip() or value is None:
                 continue
+            if str(name).strip().casefold() == "cookie":
+                continue  # cookies travel via --cookies <file>, never the command line
             args.extend(["--add-headers", f"{name}:{value}"])
         return args
 

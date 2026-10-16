@@ -4,6 +4,8 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .dependency_contract import assess_dependency_version
@@ -141,7 +143,50 @@ def _version_argument(name: str) -> str:
     return "-version" if str(name).strip().lower() in {"ffmpeg", "ffprobe"} else "--version"
 
 
+# A tool's reported version only changes when its file changes, so a successful
+# probe is remembered while the file's identity (path, size, timestamps, inode)
+# is unchanged. Starting yt-dlp, FFmpeg and the others just to read a version is
+# slow, and it used to happen dozens of times per launch.
+_VERSION_CACHE: dict[tuple[str, int, int, int, int, str], str] = {}
+_VERSION_CACHE_LOCK = threading.Lock()
+
+
+def _version_cache_key(
+    executable: Path, argument: str
+) -> tuple[str, int, int, int, int, str] | None:
+    try:
+        info = Path(executable).stat()
+    except OSError:
+        return None
+    return (
+        str(executable),
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+        info.st_ino,
+        argument,
+    )
+
+
 def _probe_version(
+    executable: Path,
+    argument: str = "--version",
+    timeout: float = 8.0,
+) -> str:
+    key = _version_cache_key(executable, argument)
+    if key is not None:
+        with _VERSION_CACHE_LOCK:
+            cached = _VERSION_CACHE.get(key)
+        if cached:
+            return cached
+    version = _probe_version_uncached(executable, argument, timeout)
+    if key is not None and version:
+        with _VERSION_CACHE_LOCK:
+            _VERSION_CACHE[key] = version
+    return version
+
+
+def _probe_version_uncached(
     executable: Path,
     argument: str = "--version",
     timeout: float = 8.0,
@@ -253,6 +298,23 @@ def _recover_executable(final: Path, name: str, app_data: Path | str) -> bool:
         return False
 
 
+def _warm_version_cache(app_data: Path | str) -> None:
+    """Probe every installed tool at once so later lookups are instant.
+
+    Each probe starts a separate program, so running them side by side costs
+    about as long as the slowest one instead of the sum of all five.
+    """
+    installed = [
+        (sandbox_profile_executable(app_data, handler), handler)
+        for handler in _PROFILE_NAMES
+    ] + [(sandbox_tool_executable(app_data, tool), tool) for tool in _TOOL_NAMES]
+    installed = [(path, name) for path, name in installed if path.is_file()]
+    if len(installed) < 2:
+        return
+    with ThreadPoolExecutor(max_workers=len(installed)) as pool:
+        list(pool.map(lambda item: _program_compatible(item[0], item[1]), installed))
+
+
 def recover_interrupted_runtime(app_data: Path | str) -> tuple[Path, ...]:
     """Repair safe remnants from interrupted sandbox updates.
 
@@ -267,6 +329,8 @@ def recover_interrupted_runtime(app_data: Path | str) -> tuple[Path, ...]:
     root.mkdir(parents=True, exist_ok=True)
     profiles_root.mkdir(parents=True, exist_ok=True)
     tools_root.mkdir(parents=True, exist_ok=True)
+
+    _warm_version_cache(app_data)
 
     for handler in _PROFILE_NAMES:
         final = sandbox_profile_executable(app_data, handler)

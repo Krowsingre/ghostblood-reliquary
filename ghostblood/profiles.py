@@ -17,7 +17,7 @@ _HANDLER_DESCRIPTIONS = {
     "gallery-dl": "General media downloader using gallery-dl.",
 }
 _HANDLER_PROGRAMS = {
-    "yt-dlp": ("yt-dlp", "deno", "ffmpeg", "ffprobe"),
+    "yt-dlp": ("yt-dlp",),
     "gallery-dl": ("gallery-dl",),
 }
 

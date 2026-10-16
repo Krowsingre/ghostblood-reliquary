@@ -1,0 +1,89 @@
+from __future__ import annotations
+
+import posixpath
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+Progress = Callable[[int, int], None]  # bytes done, bytes total (0 when unknown)
+
+
+class RemoteError(RuntimeError):
+    """Something went wrong talking to a server. The message is safe to show."""
+
+
+class Cancelled(RemoteError):
+    pass
+
+
+class AuthFailed(RemoteError):
+    pass
+
+
+class UnknownIdentity(RemoteError):
+    """The server's key or certificate has not been trusted yet."""
+
+    def __init__(self, host: str, port: int, kind: str, fingerprint: str) -> None:
+        super().__init__(f"{host} has not been seen before. Its {kind} fingerprint is {fingerprint}.")
+        self.host, self.port, self.kind, self.fingerprint = host, port, kind, fingerprint
+
+
+class ChangedIdentity(RemoteError):
+    """The server presents a different key than the one trusted before."""
+
+    def __init__(self, host: str, port: int, kind: str, fingerprint: str) -> None:
+        super().__init__(
+            f"The {kind} of {host} has changed since you last connected. "
+            "This can mean someone is intercepting the connection, so Ghostblood stopped."
+        )
+        self.host, self.port, self.kind, self.fingerprint = host, port, kind, fingerprint
+
+
+@dataclass(frozen=True)
+class RemoteEntry:
+    name: str
+    is_dir: bool
+    size: int = 0
+    modified: float = 0.0
+
+
+class RemoteSession:
+    """One logged-in connection. Methods block, so call them off the GUI thread."""
+
+    protocol = ""
+    host = ""
+
+    def home(self) -> str:
+        return "/"
+
+    def listdir(self, path: str) -> list[RemoteEntry]:
+        raise NotImplementedError
+
+    def size(self, path: str) -> int | None:
+        raise NotImplementedError
+
+    def download(self, remote: str, local: Path, progress: Progress | None = None,
+                 cancel: threading.Event | None = None, resume: bool = True) -> None:
+        raise NotImplementedError
+
+    def upload(self, local: Path, remote: str, progress: Progress | None = None,
+               cancel: threading.Event | None = None) -> None:
+        raise NotImplementedError
+
+    def mkdir(self, path: str) -> None:
+        raise NotImplementedError
+
+    def exists(self, path: str) -> bool:
+        parent, name = posixpath.split(path.rstrip("/"))
+        try:
+            return any(e.name == name for e in self.listdir(parent or "/"))
+        except RemoteError:
+            return False
+
+    def close(self) -> None:
+        pass
+
+
+def join(base: str, name: str) -> str:
+    return posixpath.join(base or "/", name)

@@ -77,6 +77,9 @@ REQUIRED_ASSETS = {
 EXPECTED_OST_TRACKS = 13
 REQUIRED_RUNTIME_FILES: set[str] = set()
 FORBIDDEN_BUNDLED_RUNTIME_PARTS = {"handler_runtime", "media_tools"}
+# yt-dlp is the one tool that ships with the application. Everything else is
+# downloaded on request. The path is relative to the release folder.
+ALLOWED_BUNDLED_PROFILE_FILES = {"_internal/data/bundled/yt-dlp.exe"}
 FORBIDDEN_MEDIA_RUNTIME_FILENAMES = {
     "yt-dlp.exe",
     "gallery-dl.exe",
@@ -133,7 +136,8 @@ def verify_release(release_dir: Path) -> dict[str, object]:
     bundled_runtime = sorted(
         relative
         for relative in relative_files
-        if (
+        if relative not in ALLOWED_BUNDLED_PROFILE_FILES
+        and (
             set(Path(relative).parts) & FORBIDDEN_BUNDLED_RUNTIME_PARTS
             or Path(relative).name.casefold()
             in {name.casefold() for name in FORBIDDEN_MEDIA_RUNTIME_FILENAMES}

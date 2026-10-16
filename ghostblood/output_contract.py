@@ -161,7 +161,9 @@ def inspect_output(
         if not path.is_file() or path.stat().st_size <= 0:
             return "The finished media file is missing or empty.", {}
         if not executable:
-            return "Output verification requires Ghostblood's private ffprobe runtime.", {}
+            # ffprobe is optional. The file exists and is not empty, which is
+            # all that can be confirmed without it.
+            return "", {}
         code, lines = run_capture(
             [
                 executable,

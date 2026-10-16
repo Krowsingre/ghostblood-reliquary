@@ -135,11 +135,12 @@ class ProfileUpdateTests(unittest.TestCase):
             version="2026.08.22.123456",
             tag="2026.08.22.123456",
             download_url="https://example.invalid/yt-dlp.exe",
+            sha256="a" * 64,
         )
 
         def fake_download(_url: str, destination: Path, **_kwargs) -> str:
             destination.write_bytes(b"x" * (70 * 1024))
-            return ""
+            return "a" * 64
 
         with tempfile.TemporaryDirectory() as temporary:
             app_data = Path(temporary)
@@ -167,11 +168,12 @@ class ProfileUpdateTests(unittest.TestCase):
             version="2026.08.23",
             tag="2026.08.23",
             download_url="https://example.invalid/gallery-dl.exe",
+            sha256="b" * 64,
         )
 
         def fake_download(_url: str, destination: Path, **_kwargs) -> str:
             destination.write_bytes(b"n" * (70 * 1024))
-            return ""
+            return "b" * 64
 
         with tempfile.TemporaryDirectory() as temporary:
             app_data = Path(temporary)

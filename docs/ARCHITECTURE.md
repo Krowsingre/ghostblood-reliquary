@@ -68,7 +68,7 @@ Update and runtime downloads use measured transferred bytes. If a remote server 
 
 Website identity is not part of application routing. No domain is assigned a special top-level workflow. Every URL passes through the same ordered compatibility process.
 
-After handler resolution and static embedded-media traversal are exhausted, unresolved HTML players may enter one bounded dynamic discovery stage. Qt WebEngine observes the requests produced when the page's own JavaScript runs, then returns candidate URLs to `SourceResolver`. The browser does not download media and does not select an executor. Every observed candidate must still pass Ghostblood's normal direct-media, HLS, DASH, authentication, and DRM classification before the execution planner can use it.
+After handler resolution and static embedded-media traversal are exhausted, unresolved HTML players may enter one bounded dynamic discovery stage. A hidden Edge or Chrome (no window, throwaway profile) observes the requests produced when the page's own JavaScript runs, then returns candidate URLs to `SourceResolver`. The browser does not download media and does not select an executor. Every observed candidate must still pass Ghostblood's normal direct-media, HLS, DASH, authentication, and DRM classification before the execution planner can use it.
 
 Dynamic discovery is source-neutral and lazy. It has no host registry, no website-specific production branches, and does not initialize for sources already resolved by yt-dlp, gallery-dl, direct media, manifests, or static embed parsing. `dynamic-media` is diagnostic evidence rather than a final resolver method.
 

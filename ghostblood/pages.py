@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import time
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Sequence
 
 from PySide6.QtCore import (
     QDir,
@@ -38,6 +39,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QButtonGroup,
+    QComboBox,
     QCheckBox,
     QFileSystemModel,
     QLabel,
@@ -53,9 +55,9 @@ from PySide6.QtWidgets import (
     QTreeView,
     QWidget,
 )
-from .unlocks import ALL_UNLOCK_BITS, MUSIC_UNLOCK_BIT, PREVIEW_UNLOCK_BIT
+from .unlocks import ALL_UNLOCK_BITS, MUSIC_UNLOCK_BIT
 from .profiles import is_probable_url
-from .music import MusicMiniPlayer
+from .music import MusicMiniPlayer, QueueMiniBar
 from .future_features import FUTURE_FEATURES, FUTURE_FEATURE_BY_ID
 from .version import FOOTER_VERSION
 from .windows_shell_browser import WindowsShellFolderBrowser
@@ -189,7 +191,17 @@ class ScaledRadioButton(QRadioButton):
         super().__init__(text, parent)
         self._visual_scale = 1.0
         self._visual_opacity = 1.0
+        self._message_indicator = False
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_message_indicator(self, active: bool) -> None:
+        """Draw as the bare selected dot that anchors the message display."""
+        value = bool(active)
+        if value == self._message_indicator:
+            return
+        self._message_indicator = value
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, value)
+        self.update()
 
     def set_visual_scale(self, scale: float) -> None:
         self._visual_scale = scale
@@ -230,8 +242,8 @@ class ScaledRadioButton(QRadioButton):
                 painter,
                 QRectF(outer),
                 scale,
-                selected=self.isChecked(),
-                hovered=self.underMouse() and self.isEnabled(),
+                selected=self.isChecked() or self._message_indicator,
+                hovered=self.underMouse() and self.isEnabled() and not self._message_indicator,
             )
         else:
             border = palette.color(QPalette.ColorRole.Mid)
@@ -713,6 +725,7 @@ def paint_radio_extender_surface(
     scale: float,
     *,
     center_y: float | None = None,
+    with_node: bool = True,
 ) -> None:
     """Compatibility wrapper around the canonical shared radio-extender painter."""
     paint_shared_radio_extender_surface(
@@ -720,6 +733,7 @@ def paint_radio_extender_surface(
         texture,
         scale,
         center_y=center_y,
+        with_node=with_node,
     )
 
 
@@ -1804,6 +1818,7 @@ class DownloadQualityBar(QWidget):
     """Quality selector/actions that reform inside the Home function bar."""
 
     quality_confirmed = Signal(str)
+    preview_requested = Signal(str)
     cancelled = Signal()
     options_visibility_changed = Signal(bool)
 
@@ -1834,11 +1849,33 @@ class DownloadQualityBar(QWidget):
         self.cancel_button.setObjectName("DownloadStepCancelButton")
         self.cancel_button.clicked.connect(self._cancel)
 
+        # Preview is an optional step of the normal download flow: it plays
+        # the item at the chosen quality and returns here to Confirm.
+        self.preview_button = GhostbloodStoneButton(
+            GhostbloodStoneButton.SECONDARY, "Preview", self
+        )
+        self.preview_button.setObjectName("DownloadStepPreviewButton")
+        self.preview_button.clicked.connect(self._preview)
+        self.preview_button.hide()
+
         self.hide()
+
+    def set_preview_available(self, available: bool) -> None:
+        self.preview_button.setVisible(bool(available))
+
+    def preview_available(self) -> bool:
+        return not self.preview_button.isHidden()
+
+    def _preview(self, _checked: bool = False) -> None:
+        value = self.current_value()
+        if value:
+            self.collapse_options()
+            self.preview_requested.emit(value)
 
     def set_texture(self, dark_path: Path, red_path: Path) -> None:
         self.confirm_button.set_textures(dark_path, red_path)
         self.cancel_button.set_textures(dark_path, red_path)
+        self.preview_button.set_textures(dark_path, red_path)
 
     def configure(self, default: str) -> None:
         index = self.quality_combo.findText(default)
@@ -1903,6 +1940,10 @@ class DownloadQualityBar(QWidget):
         if was_expanded:
             self.options_visibility_changed.emit(False)
 
+    def confirm(self) -> None:
+        """Confirm with the quality currently chosen (used by Preview's Download)."""
+        self._confirm()
+
     def _confirm(self, _checked: bool = False) -> None:
         value = self.current_value()
         if value:
@@ -1932,8 +1973,10 @@ class DownloadQualityBar(QWidget):
         # Canonical action order: Cancel on the left, Confirm rightmost.
         self.cancel_button.setGeometry(scaled_rect(self._scale, 338, 58, 68, 37))
         self.confirm_button.setGeometry(scaled_rect(self._scale, 414, 58, 88, 37))
+        self.preview_button.setGeometry(scaled_rect(self._scale, 262, 58, 68, 37))
         self.confirm_button.set_visual_scale(self._scale)
         self.cancel_button.set_visual_scale(self._scale)
+        self.preview_button.set_visual_scale(self._scale)
         self.update()
 
 
@@ -2677,6 +2720,13 @@ class DownloadLocationBar(QWidget):
         self._plan: DownloadLocationPlan | None = None
         self._browser_visible = True
         self._metadata_visible = True
+        # Several queued items each get their own plan (name and destination).
+        self._item_plans: list[DownloadLocationPlan] = []
+        self._item_done: set[int] = set()
+        self._item_seen: set[int] = set()
+        self._item_defaults: list[Path] = []
+        self._item_index = 0
+        self._dest_touched: set[int] = set()
 
         self.path_edit = DestinationPathEdit(self)
         self.path_edit.setObjectName("FolderPickerPath")
@@ -2734,11 +2784,100 @@ class DownloadLocationBar(QWidget):
         )
         self.cancel_button.setObjectName("DownloadStepCancelButton")
         self.cancel_button.clicked.connect(self.cancelled.emit)
+
+        self.item_prev_button = GhostbloodStoneButton(
+            GhostbloodStoneButton.SECONDARY, "<", self
+        )
+        self.item_prev_button.setObjectName("LocationItemPrevious")
+        self.item_prev_button.setToolTip("Previous item")
+        self.item_prev_button.clicked.connect(lambda: self._browse_item(-1))
+        self.item_next_button = GhostbloodStoneButton(
+            GhostbloodStoneButton.SECONDARY, ">", self
+        )
+        self.item_next_button.setObjectName("LocationItemNext")
+        self.item_next_button.setToolTip("Next item")
+        self.item_next_button.clicked.connect(lambda: self._browse_item(1))
+        self.item_label = QLabel("", self)
+        self.item_label.setObjectName("LocationItemLabel")
+        self.item_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.item_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        for widget in (self.item_prev_button, self.item_next_button, self.item_label):
+            widget.hide()
         self.hide()
 
     def set_texture(self, dark_path: Path, red_path: Path) -> None:
-        for button in (self.confirm_button, self.cancel_button):
+        for button in (
+            self.confirm_button,
+            self.cancel_button,
+            self.item_prev_button,
+            self.item_next_button,
+        ):
             button.set_textures(dark_path, red_path)
+
+    def configure_items(self, plans: list[DownloadLocationPlan]) -> None:
+        """Location step for a queue: one plan per item, browsed with < and >."""
+        plans = [plan for plan in plans if isinstance(plan, DownloadLocationPlan)]
+        if not plans:
+            raise ValueError("configure_items needs at least one plan")
+        self.configure(plans[0])
+        self._item_plans = plans
+        self._item_defaults = [plan.destination_directory for plan in plans]
+        self._item_index = 0
+        self._dest_touched = set()
+        self._item_done = set()
+        self._item_seen = {0}
+        self._sync_item_navigation()
+
+    def item_count(self) -> int:
+        return len(self._item_plans)
+
+    def item_index(self) -> int:
+        return self._item_index
+
+    def _commit_item(self) -> None:
+        if not self._item_plans or self._plan is None:
+            return
+        plan = self._plan.with_metadata(
+            artist_name=self.artist_edit.text(),
+            filename=self.filename_edit.text(),
+        )
+        self._item_plans[self._item_index] = plan
+        if plan.destination_directory != self._item_defaults[self._item_index]:
+            self._dest_touched.add(self._item_index)
+
+    def _browse_item(self, step: int) -> None:
+        count = len(self._item_plans)
+        if count < 2:
+            return
+        self._commit_item()
+        leaving = self._item_plans[self._item_index]
+        target_index = (self._item_index + step) % count
+        target = self._item_plans[target_index]
+        if target_index not in self._dest_touched:
+            # An item whose folder was never chosen follows the item just left.
+            target = target.with_destination(leaving.destination_directory)
+        if target_index not in self._item_seen and not target.artist_name.strip():
+            # The artist carries over as editable starting text: keep it, change
+            # it or clear it. An item with its own artist is left alone.
+            target = target.with_metadata(artist_name=leaving.artist_name)
+        self._item_seen.add(target_index)
+        self._item_index = target_index
+        self.configure(target, reset_view=False)
+        self._sync_item_navigation()
+
+    def _sync_item_navigation(self) -> None:
+        multiple = len(self._item_plans) > 1
+        self.item_label.setText(
+            f"{self._item_index + 1} of {len(self._item_plans)}" if multiple else ""
+        )
+        for widget in (self.item_prev_button, self.item_next_button, self.item_label):
+            widget.setVisible(multiple)
+        if multiple:
+            pending = len(self._item_plans) - len(self._item_done | {self._item_index})
+            self.confirm_button.setText("Next" if pending > 0 else "Confirm")
+        else:
+            self.confirm_button.setText("Confirm")
+        self.apply_scale(self._scale)
 
     def activate_browser(self) -> WindowsShellFolderBrowser:
         """Create the browser placeholder only for the active location state."""
@@ -2774,15 +2913,24 @@ class DownloadLocationBar(QWidget):
         current = self._plan.destination_directory if self._plan is not None else Path.home()
         self._set_navigation_state(False, False, current.parent != current)
 
-    def configure(self, plan: DownloadLocationPlan) -> None:
+    def configure(self, plan: DownloadLocationPlan, *, reset_view: bool = True) -> None:
         if not isinstance(plan, DownloadLocationPlan):
             raise TypeError("DownloadLocationBar requires a DownloadLocationPlan")
+        if reset_view:
+            self._item_plans = []
+            self._item_defaults = []
+            self._item_index = 0
+            self._dest_touched = set()
+            self._item_done = set()
+            self._item_seen = set()
+            self._sync_item_navigation_hidden()
         candidate = self._nearest_existing_directory(plan.destination_directory)
         self._plan = plan.with_destination(candidate)
-        self._browser_visible = True
-        self._metadata_visible = True
-        self.browser_toggle.set_expanded(True)
-        self.metadata_toggle.set_expanded(True)
+        if reset_view:
+            self._browser_visible = True
+            self._metadata_visible = True
+        self.browser_toggle.set_expanded(self._browser_visible)
+        self.metadata_toggle.set_expanded(self._metadata_visible)
         self._set_navigation_state(False, False, candidate.parent != candidate)
 
         current = self._require_plan()
@@ -2806,6 +2954,11 @@ class DownloadLocationBar(QWidget):
         if self.browser is not None:
             self.browser.navigate(current.destination_directory)
         self.apply_scale(self._scale)
+
+    def _sync_item_navigation_hidden(self) -> None:
+        self.item_label.setText("")
+        for widget in (self.item_prev_button, self.item_next_button, self.item_label):
+            widget.hide()
 
     def _require_plan(self) -> DownloadLocationPlan:
         if self._plan is None:
@@ -2997,6 +3150,21 @@ class DownloadLocationBar(QWidget):
             filename=self.filename_edit.text(),
         )
         self._refresh_destination_preview()
+        if self._item_plans:
+            self._commit_item()
+            # Nothing starts until every queued item has been confirmed.
+            self._item_done.add(self._item_index)
+            count = len(self._item_plans)
+            remaining = [
+                (self._item_index + step) % count
+                for step in range(1, count)
+                if (self._item_index + step) % count not in self._item_done
+            ]
+            if remaining:
+                self._browse_item(remaining[0] - self._item_index)
+                return
+            self.selection_confirmed.emit(list(self._item_plans))
+            return
         self.selection_confirmed.emit(self._require_plan())
 
     def apply_scale(self, scale: float) -> None:
@@ -3110,6 +3278,22 @@ class DownloadLocationBar(QWidget):
             footer_height,
         )
 
+        nav_item_w = max(26, round(30 * self._scale))
+        label_w = max(54, round(66 * self._scale))
+        toggle_offset = (
+            max(130, round(175 * self._scale)) + gap if self._browser_visible else 0
+        )
+        item_x = margin + toggle_offset
+        self.item_prev_button.setGeometry(item_x, footer_y, nav_item_w, footer_height)
+        self.item_label.setGeometry(item_x + nav_item_w, footer_y, label_w, footer_height)
+        self.item_next_button.setGeometry(
+            item_x + nav_item_w + label_w, footer_y, nav_item_w, footer_height
+        )
+        label_font = QFont("Georgia")
+        label_font.setPixelSize(max(9, round(13 * self._scale)))
+        self.item_label.setFont(label_font)
+        self.item_label.setStyleSheet("color: #E8E0DA; background: transparent; border: none;")
+
         for button in (
             self.back_button,
             self.forward_button,
@@ -3117,6 +3301,8 @@ class DownloadLocationBar(QWidget):
             self.up_button,
             self.confirm_button,
             self.cancel_button,
+            self.item_prev_button,
+            self.item_next_button,
         ):
             button.set_visual_scale(self._scale)
         self.browser_toggle.set_visual_scale(self._scale)
@@ -3143,6 +3329,7 @@ class DownloadCompleteExtender(QWidget):
         self.output_path = Path()
         self._unknown_artist = False
         self._rename_mode = False
+        self._default_heading = "Download complete"
         self._indicator_parent_y: float | None = None
 
         self.heading = QLabel("Download complete", self)
@@ -3200,6 +3387,13 @@ class DownloadCompleteExtender(QWidget):
         self.close_button = GhostbloodStoneButton(
             GhostbloodStoneButton.SECONDARY, "Close", self
         )
+        self.send_button = GhostbloodStoneButton(
+            GhostbloodStoneButton.SECONDARY, "Send to...", self
+        )
+        self._send_available = False
+        self.send_button.clicked.connect(
+            lambda _checked=False: self.action_selected.emit("send")
+        )
         self.internal_button.clicked.connect(
             lambda _checked=False: self.action_selected.emit("internal")
         )
@@ -3215,18 +3409,32 @@ class DownloadCompleteExtender(QWidget):
         self._sync_mode_visibility()
         self.hide()
 
-    def configure(self, output_path: Path) -> None:
+    def set_send_available(self, available: bool) -> None:
+        self._send_available = bool(available)
+        self._sync_mode_visibility()
+
+    def configure(
+        self, output_path: Path, *, heading: str = "", detail: str = ""
+    ) -> None:
+        """Show one finished download, or a finished queue (heading and detail).
+
+        A queue passes its summary as ``detail``; the path is then its first
+        finished file, used by Open in Reliquary and Open Folder.
+        """
         self.output_path = Path(output_path)
+        self._default_heading = heading or "Download complete"
         self._unknown_artist = bool(
-            self.output_path.is_file()
+            not detail
+            and self.output_path.is_file()
             and self.output_path.parent.name.strip().casefold() == "unknown"
         )
         self._rename_mode = False
         self.file_label.setText(
-            self.output_path.name if self.output_path.name else "Download folder"
+            detail
+            or (self.output_path.name if self.output_path.name else "Download folder")
         )
         self.path_label.setText(str(self.output_path))
-        self.heading.setText("Download complete")
+        self.heading.setText(self._default_heading)
         self.artist_edit.clear()
         self.file_edit.setText(self.output_path.stem if self.output_path.is_file() else "")
         self.rename_status.clear()
@@ -3240,7 +3448,15 @@ class DownloadCompleteExtender(QWidget):
         self.apply_scale(self._scale)
 
     def preferred_height(self) -> int:
-        return 206 if self._unknown_artist or self._rename_mode else 160
+        return 234 if self._unknown_artist or self._rename_mode else 188
+
+    def _body_left(self) -> int:
+        # The completion card is the plain function-bar card: no radio node.
+        return 0
+
+    def _buttons_top(self) -> int:
+        margin = max(9, round(12 * self._scale))
+        return self.height() - margin - max(28, round(34 * self._scale))
 
     def set_indicator_anchor_y(self, parent_y: float | int) -> None:
         self._indicator_parent_y = float(parent_y)
@@ -3259,7 +3475,7 @@ class DownloadCompleteExtender(QWidget):
 
     def _cancel_rename(self, _checked: bool = False) -> None:
         self._rename_mode = False
-        self.heading.setText("Download complete")
+        self.heading.setText(self._default_heading)
         self.rename_status.clear()
         self._sync_mode_visibility()
         self.apply_scale(self._scale)
@@ -3299,13 +3515,16 @@ class DownloadCompleteExtender(QWidget):
         default_visible = not self._rename_mode
         for widget in (
             self.file_label,
-            self.path_label,
             self.internal_button,
-            self.external_button,
             self.folder_button,
             self.close_button,
         ):
             widget.setVisible(default_visible)
+        # The path line and "Open Externally" are not part of the card; the
+        # widgets stay so the "external" action and tooltips remain available.
+        self.path_label.setVisible(False)
+        self.external_button.setVisible(False)
+        self.send_button.setVisible(bool(default_visible and self._send_available))
 
         unknown_visible = bool(default_visible and self._unknown_artist)
         self.unknown_artist_label.setVisible(unknown_visible)
@@ -3329,6 +3548,7 @@ class DownloadCompleteExtender(QWidget):
             self.external_button,
             self.folder_button,
             self.close_button,
+            self.send_button,
             self.organize_button,
             self.rename_save_button,
             self.rename_cancel_button,
@@ -3344,18 +3564,26 @@ class DownloadCompleteExtender(QWidget):
         content_w = max(1, self.width() - content_x - margin)
 
         heading_font = QFont("Georgia")
-        heading_font.setPixelSize(max(11, round(16 * self._scale)))
+        heading_font.setPixelSize(
+            max(11, round((16 if self._rename_mode else 28) * self._scale))
+        )
         heading_font.setWeight(QFont.Weight.Bold)
         self.heading.setFont(heading_font)
         file_font = QFont("Georgia")
-        file_font.setPixelSize(max(9, round(13 * self._scale)))
+        file_font.setPixelSize(max(9, round(14 * self._scale)))
         file_font.setWeight(QFont.Weight.DemiBold)
         self.file_label.setFont(file_font)
         path_font = QFont("Georgia")
         path_font.setPixelSize(max(8, round(10 * self._scale)))
         self.path_label.setFont(path_font)
-        self.heading.setStyleSheet("color: #FFF8F2; background: transparent;")
-        self.file_label.setStyleSheet("color: #F3ECE7; background: transparent;")
+        self.heading.setStyleSheet(
+            "color: #FFF8F2; background: transparent; "
+            f"font-family: Georgia; font-weight: 700; font-size: {heading_font.pixelSize()}px;"
+        )
+        self.file_label.setStyleSheet(
+            "color: #F3ECE7; background: transparent; "
+            f"font-family: Georgia; font-weight: 600; font-size: {file_font.pixelSize()}px;"
+        )
         self.path_label.setStyleSheet("color: #CEC5BE; background: transparent;")
         secondary_font = QFont("Georgia")
         secondary_font.setPixelSize(max(8, round(10 * self._scale)))
@@ -3402,18 +3630,29 @@ class DownloadCompleteExtender(QWidget):
         self.artist_edit.setStyleSheet(edit_style)
         self.file_edit.setStyleSheet(edit_style)
 
-        self.heading.setGeometry(
-            content_x,
-            margin,
-            content_w,
-            max(22, round(24 * self._scale)),
-        )
+        body_x = self._body_left()
+        body_w = max(1, self.width() - body_x - margin)
+        if self._rename_mode:
+            self.heading.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            self.heading.setGeometry(
+                content_x,
+                margin,
+                content_w,
+                max(22, round(24 * self._scale)),
+            )
+        else:
+            self.heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.file_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.heading.setGeometry(
+                body_x, margin + round(26 * self._scale), body_w, round(40 * self._scale)
+            )
 
         all_buttons = (
             self.internal_button,
             self.external_button,
             self.folder_button,
             self.close_button,
+            self.send_button,
             self.organize_button,
             self.rename_save_button,
             self.rename_cancel_button,
@@ -3457,24 +3696,18 @@ class DownloadCompleteExtender(QWidget):
             return
 
         self.file_label.setGeometry(
-            content_x,
-            margin + round(29 * self._scale),
-            content_w,
-            max(20, round(22 * self._scale)),
+            body_x, margin + round(68 * self._scale), body_w, round(24 * self._scale)
         )
-        self.path_label.setGeometry(
-            content_x,
-            margin + round(53 * self._scale),
-            content_w,
-            max(28, round(34 * self._scale)),
-        )
+        self.file_label.setToolTip(str(self.output_path))
 
+        button_h = max(28, round(34 * self._scale))
+        button_y = self._buttons_top()
         if self._unknown_artist:
-            notice_y = margin + round(91 * self._scale)
+            notice_y = margin + round(96 * self._scale)
             notice_h = max(27, round(31 * self._scale))
             organize_w = self._button_width(self.organize_button, 22)
             self.organize_button.setGeometry(
-                self.width() - margin - organize_w,
+                self.width() - margin - organize_w - round(10 * self._scale),
                 notice_y,
                 organize_w,
                 notice_h,
@@ -3486,20 +3719,14 @@ class DownloadCompleteExtender(QWidget):
                 notice_h,
             )
 
-        button_y = max(round(103 * self._scale), self.height() - margin - round(34 * self._scale))
-        button_h = max(28, round(34 * self._scale))
-        gap = max(5, round(7 * self._scale))
-        widths = [self._button_width(button, 24) for button in (
-            self.internal_button,
-            self.external_button,
-            self.folder_button,
-            self.close_button,
-        )]
-        x = content_x
-        for button, width in zip(
-            (self.internal_button, self.external_button, self.folder_button, self.close_button),
-            widths,
-        ):
+        gap = max(7, round(10 * self._scale))
+        row = (self.internal_button, self.folder_button, *((self.send_button,) if self._send_available else ()), self.close_button)
+        floor = 84 if self._send_available else 104
+        pad = 22 if self._send_available else 30
+        widths = [max(self._button_width(b, pad), round(floor * self._scale)) for b in row]
+        total = sum(widths) + gap * (len(row) - 1)
+        x = body_x + max(0, (body_w - total) // 2)
+        for button, width in zip(row, widths):
             button.setGeometry(x, button_y, width, button_h)
             x += width + gap
         self.update()
@@ -3516,7 +3743,535 @@ class DownloadCompleteExtender(QWidget):
             else self._indicator_parent_y - self.y()
         )
         paint_radio_extender_surface(
-            self, self._texture, self._scale, center_y=center_y
+            self, self._texture, self._scale, center_y=center_y, with_node=False
+        )
+        if self._rename_mode:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        body_x = self._body_left()
+        right = self.width() - max(9, round(12 * self._scale))
+        mid_x = (body_x + right) / 2.0
+        margin = max(9, round(12 * self._scale))
+        self._paint_sparkle(painter, mid_x, margin + 14 * self._scale, 11 * self._scale)
+        divider_y = self._buttons_top() - round(14 * self._scale)
+        line = QColor(255, 255, 255, 46)
+        painter.setPen(QPen(line, max(1.0, self._scale)))
+        gap = 14 * self._scale
+        painter.drawLine(
+            QPointF(body_x + 24 * self._scale, divider_y),
+            QPointF(mid_x - gap, divider_y),
+        )
+        painter.drawLine(
+            QPointF(mid_x + gap, divider_y),
+            QPointF(right - 14 * self._scale, divider_y),
+        )
+        self._paint_sparkle(painter, mid_x, divider_y, 6 * self._scale)
+        painter.end()
+
+    @staticmethod
+    def _paint_sparkle(painter: QPainter, cx: float, cy: float, radius: float) -> None:
+        waist = radius * 0.28
+        path = QPainterPath()
+        path.moveTo(cx, cy - radius)
+        path.quadTo(cx + waist * 0.3, cy - waist * 0.3, cx + radius, cy)
+        path.quadTo(cx + waist * 0.3, cy + waist * 0.3, cx, cy + radius)
+        path.quadTo(cx - waist * 0.3, cy + waist * 0.3, cx - radius, cy)
+        path.quadTo(cx - waist * 0.3, cy - waist * 0.3, cx, cy - radius)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#C2403D"))
+        painter.drawPath(path)
+
+
+class SignInExtender(QWidget):
+    """Function-bar card that asks for a username and password.
+
+    The values go straight to a hidden browser that fills the site's own login
+    page. Nothing typed here is saved; the fields are emptied as soon as they
+    are sent.
+    """
+
+    submitted = Signal(str, str)
+    code_submitted = Signal(str)
+    browser_requested = Signal(str)
+    cancelled = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("SignInExtender")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
+        self._scale = 1.0
+        self._texture = QPixmap()
+        self._mode = "form"  # form | busy | code
+        self._view = "form"  # which screen "form" means: browser | form
+        self._browsers: list[str] = []
+        self._indicator_parent_y: float | None = None
+
+        self.heading = QLabel("Sign in", self)
+        self.heading.setObjectName("SignInHeading")
+        self.message = QLabel("", self)
+        self.message.setObjectName("SignInMessage")
+        self.message.setWordWrap(True)
+        self.user_edit = QLineEdit(self)
+        self.user_edit.setObjectName("SignInUserEdit")
+        self.user_edit.setPlaceholderText("Username or email")
+        self.user_edit.setClearButtonEnabled(False)
+        self.password_edit = QLineEdit(self)
+        self.password_edit.setObjectName("SignInPasswordEdit")
+        self.password_edit.setPlaceholderText("Password")
+        self.password_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.code_edit = QLineEdit(self)
+        self.code_edit.setObjectName("SignInCodeEdit")
+        self.code_edit.setPlaceholderText("Code")
+        self.note = QLabel("", self)
+        self.note.setObjectName("SignInNote")
+        self.note.setWordWrap(True)
+        self.browser_combo = QComboBox(self)
+        self.browser_combo.setObjectName("SignInBrowserChoice")
+        self.status = QLabel("", self)
+        self.status.setObjectName("SignInStatus")
+        self.status.setWordWrap(False)
+
+        self.sign_in_button = GhostbloodStoneButton(GhostbloodStoneButton.PRIMARY, "Sign in", self)
+        self.browser_button = GhostbloodStoneButton(
+            GhostbloodStoneButton.SECONDARY, "Use my browser's sign-in", self
+        )
+        self.cancel_button = GhostbloodStoneButton(GhostbloodStoneButton.SECONDARY, "Cancel", self)
+        self.sign_in_button.clicked.connect(self._submit)
+        self.browser_button.clicked.connect(self._toggle_view)
+        self.cancel_button.clicked.connect(lambda _c=False: self.cancelled.emit())
+        self.user_edit.returnPressed.connect(self.password_edit.setFocus)
+        self.password_edit.returnPressed.connect(self._submit)
+        self.code_edit.returnPressed.connect(self._submit)
+        self.user_edit.textChanged.connect(self._sync_enabled)
+        self.password_edit.textChanged.connect(self._sync_enabled)
+        self.code_edit.textChanged.connect(self._sync_enabled)
+        self.browser_combo.currentIndexChanged.connect(lambda _i: self._sync_mode())
+        self.configure("this site")
+        self.hide()
+
+    # -- state ---------------------------------------------------------
+    def configure(
+        self, host: str, message: str = "", browsers: Sequence[str] = (), default: str = ""
+    ) -> None:
+        self._mode = "form"
+        self._browsers = [str(b) for b in browsers]
+        self.browser_combo.blockSignals(True)
+        self.browser_combo.clear()
+        for key in self._browsers:
+            self.browser_combo.addItem(key.title(), key)
+        if default in self._browsers:
+            self.browser_combo.setCurrentIndex(self._browsers.index(default))
+        self.browser_combo.blockSignals(False)
+        self._view = "browser" if self._browsers else "form"
+        self.heading.setText(f"Sign in to {host}")
+        self._browser_message = (
+            message
+            or "Ghostblood can use the sign-in you already have in your browser. "
+            "Nothing is copied or stored."
+        )
+        self._form_message = (
+            "Ghostblood types your details into the site in a hidden browser and keeps nothing."
+        )
+        self.note.setText(
+            "You must already be signed in to this site in that browser. This can fail: "
+            "Chrome and Edge lock or encrypt their cookies, especially while the browser "
+            "is open (close it first), and some setups block reading them. Firefox is "
+            "usually the most reliable, but no browser is guaranteed."
+        )
+        self.user_edit.clear()
+        self.password_edit.clear()
+        self.code_edit.clear()
+        self.status.clear()
+        self._sync_mode()
+
+    def selected_browser(self) -> str:
+        return str(self.browser_combo.currentData() or "")
+
+    def _toggle_view(self, _checked: bool = False) -> None:
+        if self._mode != "form":
+            return
+        self._view = "form" if self._view == "browser" else "browser"
+        self.status.clear()
+        self._sync_mode()
+        self.focus_first()
+
+    def show_error(self, text: str) -> None:
+        self._mode = "form"
+        self.status.setStyleSheet("color: #E2827E; background: transparent;")
+        self.status.setText(str(text))
+        self.status.setToolTip(str(text))
+        self._sync_mode()
+
+    def show_busy(self, text: str) -> None:
+        self._mode = "busy" if self._mode != "code" else "busy"
+        self.status.setStyleSheet("color: #D8D0CA; background: transparent;")
+        self.status.setText(str(text))
+        self.status.setToolTip(str(text))
+        self._sync_mode()
+
+    def ask_code(self, prompt: str) -> None:
+        self._mode = "code"
+        self.code_edit.clear()
+        self.status.setStyleSheet("color: #D8D0CA; background: transparent;")
+        self.status.setText(str(prompt)[:90])
+        self.status.setToolTip(str(prompt))
+        self._sync_mode()
+        self.code_edit.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def _submit(self, _checked: bool = False) -> None:
+        if self._mode == "code":
+            code = self.code_edit.text().strip()
+            if not code:
+                return
+            self.code_edit.clear()
+            self._mode = "busy"
+            self._sync_mode()
+            self.code_submitted.emit(code)
+            return
+        if self._mode != "form":
+            return
+        if self._view == "browser":
+            name = self.selected_browser()
+            if name:
+                self.status.clear()
+                self.browser_requested.emit(name)
+            return
+        user, password = self.user_edit.text().strip(), self.password_edit.text()
+        if not user or not password:
+            return
+        # Hand the values over and empty the fields straight away.
+        self.user_edit.clear()
+        self.password_edit.clear()
+        self._mode = "busy"
+        self.status.clear()
+        self._sync_mode()
+        self.submitted.emit(user, password)
+
+    def _sync_enabled(self, _text: str = "") -> None:
+        if self._mode == "form" and self._view == "browser":
+            self.sign_in_button.setEnabled(bool(self.selected_browser()))
+        elif self._mode == "form":
+            self.sign_in_button.setEnabled(
+                bool(self.user_edit.text().strip() and self.password_edit.text())
+            )
+        elif self._mode == "code":
+            self.sign_in_button.setEnabled(bool(self.code_edit.text().strip()))
+
+    def _sync_mode(self) -> None:
+        browser = self._mode == "form" and self._view == "browser"
+        form = self._mode == "form" and self._view == "form"
+        code = self._mode == "code"
+        busy = self._mode == "busy"
+        self.user_edit.setVisible(form)
+        self.password_edit.setVisible(form)
+        self.code_edit.setVisible(code)
+        self.browser_combo.setVisible(browser)
+        self.note.setVisible(browser)
+        self.message.setText(self._browser_message if self._view == "browser" else self._form_message)
+        self.sign_in_button.setVisible(form or code or browser)
+        if browser:
+            self.sign_in_button.setText(f"Use {self.browser_combo.currentText()}")
+        else:
+            self.sign_in_button.setText("Send code" if code else "Sign in")
+        self.browser_button.setVisible((form or browser) and (bool(self._browsers) or browser))
+        self.browser_button.setText(
+            "Type my details instead" if browser else "Use my browser's sign-in"
+        )
+        self.cancel_button.setVisible(True)
+        self.user_edit.setEnabled(not busy)
+        self.password_edit.setEnabled(not busy)
+        self._sync_enabled()
+        self.apply_scale(self._scale)
+
+    def preferred_height(self) -> int:
+        return 290 if (self._view == "browser" and self._mode != "code") else 236
+
+    def set_indicator_anchor_y(self, parent_y: float | int) -> None:
+        self._indicator_parent_y = float(parent_y)
+        self.update()
+
+    def set_texture(self, dark_path: Path, red_path: Path) -> None:
+        self._texture = QPixmap(str(dark_path))
+        for button in (self.sign_in_button, self.browser_button, self.cancel_button):
+            button.set_textures(dark_path, red_path)
+        self.update()
+
+    def focus_first(self) -> None:
+        if self._mode == "form" and self._view == "browser":
+            target = self.browser_combo
+        else:
+            target = self.user_edit if self._mode == "form" else self.code_edit
+        target.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def _button_width(self, button: GhostbloodStoneButton, horizontal_padding: int) -> int:
+        metrics = QFontMetrics(button.font())
+        padding = max(16, round(horizontal_padding * self._scale))
+        return max(round(52 * self._scale), metrics.horizontalAdvance(button.text()) + padding)
+
+    def apply_scale(self, scale: float) -> None:
+        self._scale = max(0.5, float(scale))
+        s = self._scale
+        margin = max(9, round(12 * s))
+        content_x = margin + max(6, round(10 * s))
+        content_w = max(1, self.width() - 2 * content_x)
+
+        heading_px = max(12, round(22 * s))
+        small_px = max(8, round(11 * s))
+        self.heading.setStyleSheet(
+            "color: #FFF8F2; background: transparent; font-family: Georgia; "
+            f"font-weight: 700; font-size: {heading_px}px;"
+        )
+        self.message.setStyleSheet(
+            "color: #CEC5BE; background: transparent; font-family: Georgia; "
+            f"font-size: {small_px}px;"
+        )
+        status_color = "#E2827E" if "#E2827E" in self.status.styleSheet() else "#D8D0CA"
+        self.status.setStyleSheet(
+            f"color: {status_color}; background: transparent; font-family: Georgia; "
+            f"font-size: {small_px}px;"
+        )
+        self.note.setStyleSheet(
+            "color: #B7ADA6; background: transparent; font-family: Georgia; "
+            f"font-size: {max(8, small_px - 1)}px;"
+        )
+        self.note.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.message.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        border = max(1, round(s))
+        radius = max(5, round(7 * s))
+        pad = max(7, round(9 * s))
+        edit_px = max(9, round(12 * s))
+        style = f"""
+            QLineEdit {{
+                background: rgba(239, 236, 233, 252); color: #4A4542;
+                border: {border}px solid #985653; border-radius: {radius}px;
+                padding: 0 {pad}px; font-family: Georgia; font-size: {edit_px}px;
+                selection-background-color: #76201F; selection-color: #FFF8F2;
+            }}
+            QLineEdit:focus {{ border-color: #76201F; }}
+            QLineEdit:disabled {{ background: rgba(211, 206, 201, 238); color: #77706B; }}
+        """
+        for edit in (self.user_edit, self.password_edit, self.code_edit):
+            edit.setStyleSheet(style)
+        self.browser_combo.setStyleSheet(
+            f"""
+            QComboBox {{
+                background: rgba(239, 236, 233, 252); color: #4A4542;
+                border: {border}px solid #985653; border-radius: {radius}px;
+                padding: 0 {pad}px; font-family: Georgia; font-size: {edit_px}px;
+            }}
+            QComboBox QAbstractItemView {{
+                background: #EFECE9; color: #4A4542; selection-background-color: #76201F;
+                selection-color: #FFF8F2; font-family: Georgia; font-size: {edit_px}px;
+            }}
+            """
+        )
+
+        self.heading.setGeometry(content_x, margin, content_w, round(32 * s))
+        self.message.setGeometry(content_x, margin + round(34 * s), content_w, round(38 * s))
+        edit_h = max(26, round(30 * s))
+        first_y = margin + round(78 * s)
+        gap = max(4, round(6 * s))
+        self.user_edit.setGeometry(content_x, first_y, content_w, edit_h)
+        self.password_edit.setGeometry(content_x, first_y + edit_h + gap, content_w, edit_h)
+        self.code_edit.setGeometry(content_x, first_y + (edit_h + gap) // 2, content_w, edit_h)
+        self.browser_combo.setGeometry(content_x, first_y, content_w, edit_h)
+        self.note.setGeometry(content_x, first_y + edit_h + gap, content_w, round(70 * s))
+
+        button_h = max(28, round(34 * s))
+        button_y = self.height() - margin - button_h
+        status_h = max(14, round(16 * s))
+        self.status.setGeometry(content_x, button_y - status_h - max(3, round(5 * s)), content_w, status_h)
+        for button in (self.sign_in_button, self.browser_button, self.cancel_button):
+            button.set_visual_scale(s)
+        buttons = [b for b in (self.sign_in_button, self.browser_button, self.cancel_button) if not b.isHidden()]
+        widths = [max(self._button_width(b, 30), round(86 * s)) for b in buttons]
+        spacing = max(7, round(10 * s))
+        total = sum(widths) + spacing * max(0, len(buttons) - 1)
+        x = content_x + max(0, (content_w - total) // 2)
+        for button, width in zip(buttons, widths):
+            button.setGeometry(x, button_y, width, button_h)
+            x += width + spacing
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        center_y = (
+            self.height() / 2.0
+            if self._indicator_parent_y is None
+            else self._indicator_parent_y - self.y()
+        )
+        paint_radio_extender_surface(
+            self, self._texture, self._scale, center_y=center_y, with_node=False
+        )
+
+
+class ParallelDownloadsExtender(QWidget):
+    """Function-bar card with one progress row per simultaneous download.
+
+    Each row has its own X. The X offers "Return to queue" (the partial file is
+    kept and the item runs again later) or "Remove" (the partial file is
+    deleted). "Cancel all" stops everything and deletes every partial file.
+    """
+
+    row_action = Signal(int, str)  # queue index, "return" | "remove"
+    cancel_all_requested = Signal()
+    MAX_ROWS = 3
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("ParallelDownloadsExtender")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
+        self._scale = 1.0
+        self._texture = QPixmap()
+        self._indicator_parent_y: float | None = None
+        self._keys: list[int] = []
+
+        self.heading = QLabel("Downloading", self)
+        self.heading.setObjectName("ParallelHeading")
+        self.row_titles: list[QLabel] = []
+        self.row_tracks: list[DownloadProgressTrack] = []
+        self.row_details: list[QLabel] = []
+        self.row_buttons: list[GhostbloodStoneButton] = []
+        for slot in range(self.MAX_ROWS):
+            title = QLabel("", self)
+            title.setObjectName("ParallelRowTitle")
+            track = DownloadProgressTrack(self)
+            detail = QLabel("", self)
+            detail.setObjectName("ParallelRowDetail")
+            button = GhostbloodStoneButton(GhostbloodStoneButton.SECONDARY, "\u00d7", self)
+            button.setObjectName("ParallelRowCancel")
+            button.setToolTip("Return to queue or remove")
+            button.clicked.connect(lambda _c=False, n=slot: self._open_menu(n))
+            for widget in (title, track, detail, button):
+                widget.hide()
+            self.row_titles.append(title)
+            self.row_tracks.append(track)
+            self.row_details.append(detail)
+            self.row_buttons.append(button)
+        self.cancel_all_button = GhostbloodStoneButton(
+            GhostbloodStoneButton.SECONDARY, "Cancel all", self
+        )
+        self.cancel_all_button.clicked.connect(lambda _c=False: self.cancel_all_requested.emit())
+        self.hide()
+
+    # -- content -------------------------------------------------------
+    def set_heading(self, text: str) -> None:
+        self.heading.setText(str(text))
+
+    def set_rows(self, rows: list[dict]) -> None:
+        rows = list(rows)[: self.MAX_ROWS]
+        self._keys = [int(row["key"]) for row in rows]
+        for slot in range(self.MAX_ROWS):
+            visible = slot < len(rows)
+            for widget in (
+                self.row_titles[slot], self.row_tracks[slot],
+                self.row_details[slot], self.row_buttons[slot],
+            ):
+                widget.setVisible(visible)
+            if not visible:
+                continue
+            row = rows[slot]
+            title = str(row.get("title") or "")
+            self.row_titles[slot].setText(title)
+            self.row_titles[slot].setToolTip(title)
+            percent = row.get("percent")
+            if percent is None:
+                self.row_tracks[slot].set_indeterminate(True)
+            else:
+                self.row_tracks[slot].set_percent(float(percent))
+            self.row_details[slot].setText(str(row.get("detail") or ""))
+            self.row_buttons[slot].setEnabled(bool(row.get("cancellable", True)))
+        self.apply_scale(self._scale)
+
+    def row_count(self) -> int:
+        return len(self._keys)
+
+    def _open_menu(self, slot: int) -> None:
+        if not 0 <= slot < len(self._keys):
+            return
+        key = self._keys[slot]
+        menu = QMenu(self)
+        menu.addAction("Return to queue (keep what is downloaded)").triggered.connect(
+            lambda _c=False: self.row_action.emit(key, "return")
+        )
+        menu.addAction("Remove (delete what is downloaded)").triggered.connect(
+            lambda _c=False: self.row_action.emit(key, "remove")
+        )
+        button = self.row_buttons[slot]
+        menu.exec(button.mapToGlobal(QPoint(0, button.height())))
+
+    def trigger_row_action(self, slot: int, action: str) -> None:
+        if 0 <= slot < len(self._keys):
+            self.row_action.emit(self._keys[slot], action)
+
+    # -- geometry ------------------------------------------------------
+    def preferred_height(self) -> int:
+        return 96 + 52 * max(1, len(self._keys))
+
+    def set_indicator_anchor_y(self, parent_y: float | int) -> None:
+        self._indicator_parent_y = float(parent_y)
+        self.update()
+
+    def set_texture(self, dark_path: Path, red_path: Path) -> None:
+        self._texture = QPixmap(str(dark_path))
+        for button in (*self.row_buttons, self.cancel_all_button):
+            button.set_textures(dark_path, red_path)
+        self.update()
+
+    def apply_scale(self, scale: float) -> None:
+        self._scale = max(0.5, float(scale))
+        s = self._scale
+        margin = max(9, round(12 * s))
+        content_x = margin + max(6, round(10 * s))
+        content_w = max(1, self.width() - 2 * content_x)
+        heading_px = max(11, round(17 * s))
+        small_px = max(8, round(11 * s))
+        self.heading.setStyleSheet(
+            "color: #FFF8F2; background: transparent; font-family: Georgia; "
+            f"font-weight: 700; font-size: {heading_px}px;"
+        )
+        self.heading.setGeometry(content_x, margin, content_w, round(26 * s))
+        self.heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        button_w = max(26, round(30 * s))
+        row_h = round(52 * s)
+        y = margin + round(30 * s)
+        for slot in range(self.MAX_ROWS):
+            self.row_titles[slot].setStyleSheet(
+                "color: #F1EAE4; background: transparent; font-family: Georgia; "
+                f"font-size: {small_px + 1}px;"
+            )
+            self.row_details[slot].setStyleSheet(
+                "color: #C9C0B9; background: transparent; font-family: Georgia; "
+                f"font-size: {small_px}px;"
+            )
+            self.row_tracks[slot].set_visual_scale(s)
+            self.row_buttons[slot].set_visual_scale(s)
+            text_w = content_w - button_w - max(6, round(8 * s))
+            self.row_titles[slot].setGeometry(content_x, y, text_w, round(17 * s))
+            self.row_tracks[slot].setGeometry(content_x, y + round(19 * s), text_w, max(10, round(12 * s)))
+            self.row_details[slot].setGeometry(content_x, y + round(33 * s), text_w, round(15 * s))
+            self.row_buttons[slot].setGeometry(
+                content_x + content_w - button_w, y + round(8 * s), button_w, button_w
+            )
+            y += row_h
+        self.cancel_all_button.set_visual_scale(s)
+        cancel_w = max(round(96 * s), 70)
+        button_h = max(26, round(30 * s))
+        self.cancel_all_button.setGeometry(
+            content_x + (content_w - cancel_w) // 2, self.height() - margin - button_h, cancel_w, button_h
+        )
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        center_y = (
+            self.height() / 2.0
+            if self._indicator_parent_y is None
+            else self._indicator_parent_y - self.y()
+        )
+        paint_radio_extender_surface(
+            self, self._texture, self._scale, center_y=center_y, with_node=False
         )
 
 
@@ -3813,7 +4568,15 @@ class HomePage(QWidget):
     download_quality_selected = Signal(str)
     download_location_selected = Signal(object)
     download_step_cancelled = Signal()
+    download_step_preview_requested = Signal(str)
     download_completion_action = Signal(str, str)
+    sign_in_submitted = Signal(str, str)
+    sign_in_code_submitted = Signal(str)
+    sign_in_browser_requested = Signal(str)
+    parallel_row_action = Signal(int, str)
+    mode_changed = Signal(str)
+    parallel_cancel_all = Signal()
+    sign_in_cancelled = Signal()
     download_completion_rename = Signal(str, str, str)
 
     def __init__(
@@ -3829,7 +4592,7 @@ class HomePage(QWidget):
         self._cancel_callback = cancel_callback
         self._preview_callback = preview_callback or (lambda: None)
         self._tab_preview_active = False
-        self._preview_unlocked = False
+        self._preview_unlocked = True
         self._music_unlocked = False
         self._music_player_requested = True
         self._password_mode = False
@@ -3851,8 +4614,12 @@ class HomePage(QWidget):
         self._completion_transitioning = False
         self._completion_animation: QPropertyAnimation | None = None
         self._completion_path = ""
+        self._signin_mode = False
+        self._parallel_mode = False
         self._application_confirmation_visible = False
         self._external_radio_extender_active = False
+        self._transient_status = ""
+        self._transient_status_until = 0.0
         self._launch_handoff_phase = ""
         self._launch_expand_animation: QPropertyAnimation | None = None
         self._launch_target_card_geometry = QRect()
@@ -3931,12 +4698,25 @@ class HomePage(QWidget):
         # intentionally the only music interface in the application.
         self.mini_music_player = MusicMiniPlayer(parent=self)
         self.mini_music_player.hide()
+        # The download queue is shown in the same bar slot. While anything is
+        # queued it takes the music player's place; music keeps playing.
+        self.queue_bar = QueueMiniBar(parent=self)
+        self.queue_bar.hide()
+        self._queue_view_index = 0
+        self._queue_bar_was_wanted = False
+        self._queue_status_memo: dict[str, str] = {}
+        self.queue_bar.previous_requested.connect(lambda: self._queue_browse(-1))
+        self.queue_bar.next_requested.connect(lambda: self._queue_browse(1))
+        self.queue_bar.remove_requested.connect(self._queue_remove_shown)
 
         self.download_step_bar = DownloadQualityBar(self.download_card)
         self.download_step_bar.quality_confirmed.connect(
             self.download_quality_selected.emit
         )
         self.download_step_bar.cancelled.connect(self.download_step_cancelled.emit)
+        self.download_step_bar.preview_requested.connect(
+            self.download_step_preview_requested.emit
+        )
         self.download_step_bar.options_visibility_changed.connect(
             self._quality_options_visibility_changed
         )
@@ -3958,6 +4738,17 @@ class HomePage(QWidget):
         self.download_complete.rename_requested.connect(self._download_complete_rename_requested)
         self.download_complete.hide()
 
+        self.sign_in = SignInExtender(self)
+        self.sign_in.submitted.connect(self.sign_in_submitted)
+        self.sign_in.code_submitted.connect(self.sign_in_code_submitted)
+        self.sign_in.browser_requested.connect(self.sign_in_browser_requested)
+        self.sign_in.cancelled.connect(self.sign_in_cancelled)
+        self.sign_in.hide()
+        self.parallel_card = ParallelDownloadsExtender(self)
+        self.parallel_card.row_action.connect(self.parallel_row_action)
+        self.parallel_card.cancel_all_requested.connect(self.parallel_cancel_all)
+        self.parallel_card.hide()
+
         self.download_button = GhostbloodStoneButton(GhostbloodStoneButton.PRIMARY, "Download", self.download_card)
         self.download_button.setObjectName("PrimaryButton")
         # The Home primary action keeps one approved bold typography across
@@ -3971,20 +4762,16 @@ class HomePage(QWidget):
         self.future_label.setWordWrap(True)
         self.future_label.hide()
 
+        from .transfer_page import TransferPanel
+
+        self.transfer_panel = TransferPanel(self.download_card)
+
         # Active download controls occupy the exact same shell positions as
         # the idle URL, media choice, and Download controls.  The progress
         # path deliberately mirrors the pale URL field, while readable status
         # text grows from the same radio-indicator position used by Secrets.
         self.progress_bar = DownloadProgressTrack(self.download_card)
         self.progress_bar.hide()
-
-        self.progress_media = ScaledRadioButton("Audio", self.download_card)
-        self.progress_media.setObjectName("MediaChoice")
-        self.progress_media.setChecked(True)
-        self.progress_media.setAttribute(
-            Qt.WidgetAttribute.WA_TransparentForMouseEvents, True
-        )
-        self.progress_media.hide()
 
         self.progress_status = InlineValidationBubble("", self.download_card)
         self.progress_status.setObjectName("ProgressStatusBubble")
@@ -4054,10 +4841,14 @@ class HomePage(QWidget):
         self.invalid_url_label.set_texture(dark)
         self.progress_status.set_texture(dark)
         self.mini_music_player.set_texture(dark)
+        self.queue_bar.set_texture(dark)
         self.mini_music_player.set_ost_root(data_folder / "ost")
         self.download_step_bar.set_texture(dark, red)
         self.folder_picker.set_texture(dark, red)
         self.download_complete.set_texture(dark, red)
+        self.sign_in.set_texture(dark, red)
+        self.parallel_card.set_texture(dark, red)
+        self.transfer_panel.set_texture(dark, red)
 
     def apply_scale(self, scale: float) -> None:
         self._scale_factor = scale
@@ -4079,6 +4870,12 @@ class HomePage(QWidget):
             card_height = self.folder_picker.preferred_height()
             card_width = min(660, max(516, round(available_width - 20)))
             card_x = max(0, round((available_width - card_width) / 2.0))
+        if self.current_mode == "transfer" and self._mode_available("transfer"):
+            from .transfer_page import PANEL_HEIGHT, PANEL_WIDTH
+
+            card_height = PANEL_HEIGHT
+            card_width = PANEL_WIDTH
+            card_x = max(0, round((available_width - card_width) / 2.0))
         # Every temporary or persistent extension uses the same compact gap.
         extension_gap = 6
         music_height = 42
@@ -4091,8 +4888,7 @@ class HomePage(QWidget):
             and not self._completion_transitioning
         )
         show_music_bar = bool(
-            self._music_unlocked
-            and self._music_player_requested
+            (self._queue_bar_wanted() or (self._music_unlocked and self._music_player_requested))
             and self.current_mode == "download"
             and not self._password_mode
             and not show_download_step
@@ -4198,6 +4994,8 @@ class HomePage(QWidget):
             )
         self.download_button.setGeometry(scaled_rect(scale, 377, button_y, 125, 37))
         self.future_label.setGeometry(scaled_rect(scale, 28, 18, 460, card_height - 36))
+        self.transfer_panel.setGeometry(0, 0, round(card_width * scale), round(card_height * scale))
+        self.transfer_panel.apply_scale(scale)
 
         # Source-resolution progress keeps the entered URL visible. Transfer
         # progress can reuse this same top-row geometry for the progress track.
@@ -4206,11 +5004,11 @@ class HomePage(QWidget):
             scaled_rect(scale, PATH_BAR_X, PATH_BAR_Y, PATH_BAR_WIDTH, PATH_BAR_HEIGHT)
         )
         self.progress_bar.set_visual_scale(scale)
-        self.progress_media.setGeometry(
-            scaled_rect(scale, 14 - radio_shift, controls_y, 84, 30)
+        status_width = (
+            (230 if self.download_step_bar.preview_available() else 300)
+            if show_download_step
+            else 338
         )
-        self.progress_media.set_visual_scale(scale)
-        status_width = 300 if show_download_step else 338
         self.progress_status.setGeometry(
             scaled_rect(scale, 30 - radio_shift, controls_y, status_width, 30)
         )
@@ -4221,6 +5019,8 @@ class HomePage(QWidget):
             scaled_rect(scale, card_x, extension_y, card_width, music_height)
         )
         self.mini_music_player.apply_scale(scale)
+        self.queue_bar.setGeometry(self.mini_music_player.geometry())
+        self.queue_bar.apply_scale(scale)
 
         # The quality step reforms the entire control layer of the existing
         # function bar while leaving the stone shell itself fixed and centered.
@@ -4254,15 +5054,16 @@ class HomePage(QWidget):
             self._completion_animation is None
             or self._completion_animation.state() != QPropertyAnimation.State.Running
         ):
-            self.download_complete.set_indicator_anchor_y(
-                round((card_y + controls_y + 15) * scale)
-            )
-            self.download_complete.setGeometry(
+            for surface in (self.download_complete, self.sign_in, self.parallel_card):
+                surface.set_indicator_anchor_y(round((card_y + controls_y + 15) * scale))
+            self._completion_widget().setGeometry(
                 self._completion_target_geometry(scale, card_x, card_y, controls_y)
                 if self._completion_active
                 else self._completion_anchor_geometry(scale, card_x, card_y, controls_y)
             )
         self.download_complete.apply_scale(scale)
+        self.sign_in.apply_scale(scale)
+        self.parallel_card.apply_scale(scale)
 
         self.bottom_version.setGeometry(
             0,
@@ -4299,7 +5100,12 @@ class HomePage(QWidget):
         card_y: int | None = None,
         controls_y: int = 64,
     ) -> QRect:
-        return self._radio_anchor_geometry(scale, card_x, card_y, controls_y)
+        # The card grows out of the function bar's own rectangle.
+        actual_scale = self._scale_factor if scale is None else float(scale)
+        if card_y is None:
+            actual_height = self.height() / actual_scale if actual_scale > 0 else 384.0
+            card_y = max(0, round((actual_height - 110) / 2.0))
+        return scaled_rect(actual_scale, card_x, card_y, 516, 110)
 
     def _completion_target_geometry(
         self,
@@ -4312,9 +5118,10 @@ class HomePage(QWidget):
         if card_y is None:
             actual_height = self.height() / actual_scale if actual_scale > 0 else 384.0
             card_y = max(0, round((actual_height - 110) / 2.0))
-        panel_width = 500
-        panel_height = self.download_complete.preferred_height()
-        indicator_x = card_x + 16 - self._radio_extender_shift_logical()
+        # Exactly the function bar's width and place (516 wide at card_x).
+        panel_width = 516
+        panel_height = self._completion_widget().preferred_height()
+        indicator_x = card_x
         available_height = self.height() / actual_scale if actual_scale > 0 else 384.0
         panel_y = round((available_height - panel_height) / 2.0)
         panel_y = max(10, min(panel_y, round(available_height - panel_height - 10)))
@@ -4397,8 +5204,12 @@ class HomePage(QWidget):
         self.download_step_bar.hide()
         self.folder_picker.hide()
         self.download_complete.hide()
+        self.sign_in.hide()
+        self.parallel_card.hide()
         self.mini_music_player.hide()
+        self.queue_bar.hide()
         self.future_label.hide()
+        self.transfer_panel.hide()
 
     def _capture_launch_handoff_targets(self) -> None:
         """Capture the actual current Home bar and Audio geometry."""
@@ -4486,10 +5297,10 @@ class HomePage(QWidget):
             self.invalid_url_label,
             self.video_radio,
             self.progress_bar,
-            self.progress_media,
             self.progress_status,
             self.download_button,
             self.future_label,
+            self.transfer_panel,
         ):
             child.hide()
 
@@ -4560,12 +5371,7 @@ class HomePage(QWidget):
     def set_unlock_mask(self, mask: int) -> None:
         self._unlock_mask = int(mask) & ALL_UNLOCK_BITS
         self._music_unlocked = bool(self._unlock_mask & MUSIC_UNLOCK_BIT)
-        self._preview_unlocked = bool(
-            PREVIEW_UNLOCK_BIT in self._functional_secret_bits
-            and self._unlock_mask & PREVIEW_UNLOCK_BIT
-        )
-        if not self._preview_unlocked:
-            self._tab_preview_active = False
+        self._refresh_preview_flag()
         if not self._mode_available(self.current_mode):
             self.current_mode = "download"
         found = self._discovered_secret_count()
@@ -4688,10 +5494,15 @@ class HomePage(QWidget):
     def begin_download_quality_step(self, default: str) -> None:
         self._show_download_step(default)
 
-    def begin_download_location_step(self, plan: DownloadLocationPlan) -> None:
+    def begin_download_location_step(
+        self, plan: DownloadLocationPlan | list[DownloadLocationPlan]
+    ) -> None:
         if self._password_mode or self._progress_visible:
             return
-        if not isinstance(plan, DownloadLocationPlan):
+        if isinstance(plan, (list, tuple)):
+            if not plan or not all(isinstance(item, DownloadLocationPlan) for item in plan):
+                raise TypeError("HomePage requires DownloadLocationPlan items")
+        elif not isinstance(plan, DownloadLocationPlan):
             raise TypeError("HomePage requires a DownloadLocationPlan")
         show_picker = lambda: self._show_folder_picker(plan)
         if self._download_step_mode or self._download_step_transitioning:
@@ -4712,8 +5523,6 @@ class HomePage(QWidget):
         self._download_step_mode = "quality"
         self._download_step_transitioning = True
         self.download_step_bar.configure(value)
-        self.progress_media.setText("")
-        self.progress_media.setChecked(True)
         self.progress_status.setText("Choose download quality")
         self._sync_mode_visibility()
         self.apply_scale(self._scale_factor)
@@ -4724,7 +5533,7 @@ class HomePage(QWidget):
         self.download_step_bar.setGeometry(collapsed)
         self.download_step_bar.show()
         self.download_step_bar.raise_()
-        self.progress_media.raise_()
+        self.audio_radio.raise_()
         self.progress_status.raise_()
 
         animation = QPropertyAnimation(self.download_step_bar, b"geometry", self)
@@ -4799,11 +5608,16 @@ class HomePage(QWidget):
         self._download_step_animation = animation
         animation.start()
 
-    def _show_folder_picker(self, plan: DownloadLocationPlan) -> None:
+    def _show_folder_picker(
+        self, plan: DownloadLocationPlan | list[DownloadLocationPlan]
+    ) -> None:
         if self._password_mode or self._progress_visible:
             return
         self._folder_picker_transitioning = True
-        self.folder_picker.configure(plan)
+        if isinstance(plan, (list, tuple)):
+            self.folder_picker.configure_items(list(plan))
+        else:
+            self.folder_picker.configure(plan)
         self._folder_picker_active = True
         self._folder_picker_transitioning = False
         self._sync_mode_visibility()
@@ -4860,7 +5674,10 @@ class HomePage(QWidget):
         self.folder_picker.raise_()
 
     def _folder_picker_confirmed(self, plan: object) -> None:
-        if not isinstance(plan, DownloadLocationPlan):
+        if isinstance(plan, list):
+            if not plan or not all(isinstance(item, DownloadLocationPlan) for item in plan):
+                return
+        elif not isinstance(plan, DownloadLocationPlan):
             return
         snapshot = plan
         self._hide_folder_picker(
@@ -4874,26 +5691,92 @@ class HomePage(QWidget):
             on_finished=self.download_step_cancelled.emit
         )
 
-    def show_download_complete(self, output_path: str | Path) -> None:
+    def _completion_widget(self) -> QWidget:
+        """The full-width card currently owning the function bar's place."""
+        if self._parallel_mode:
+            return self.parallel_card
+        return self.sign_in if self._signin_mode else self.download_complete
+
+    def show_sign_in(
+        self, host: str, message: str = "", browsers: Sequence[str] = (), default: str = ""
+    ) -> None:
+        """Turn the function bar into the sign-in card."""
+        self._signin_mode = True
+        self.sign_in.configure(host, message, browsers, default)
+        self._open_completion_surface()
+        self.sign_in.focus_first()
+
+    def hide_sign_in(self, *, on_finished: Callable[[], None] | None = None) -> None:
+        self.hide_download_complete(on_finished=on_finished)
+
+    def show_parallel_downloads(self, heading: str, rows: list[dict]) -> None:
+        """Turn the function bar into the simultaneous-downloads card."""
+        self._parallel_mode = True
+        self._signin_mode = False
+        self.parallel_card.set_heading(heading)
+        self.parallel_card.set_rows(rows)
+        if self._completion_active or self._completion_transitioning:
+            self._sync_mode_visibility()
+            self.apply_scale(self._scale_factor)
+            self.parallel_card.show()
+            self.parallel_card.raise_()
+            return
+        self._open_completion_surface()
+
+    def update_parallel_downloads(self, heading: str, rows: list[dict]) -> None:
+        if not self._parallel_mode:
+            return
+        rows = list(rows)
+        old_height = self.parallel_card.preferred_height()
+        self.parallel_card.set_heading(heading)
+        self.parallel_card.set_rows(rows)
+        if self.parallel_card.preferred_height() != old_height:
+            self.apply_scale(self._scale_factor)
+
+    def hide_parallel_downloads(self, *, on_finished: Callable[[], None] | None = None) -> None:
+        if not self._parallel_mode:
+            if on_finished is not None:
+                on_finished()
+            return
+        self.hide_download_complete(on_finished=on_finished)
+
+    def parallel_active(self) -> bool:
+        return bool(self._parallel_mode and (self._completion_active or self._completion_transitioning))
+
+    def sign_in_active(self) -> bool:
+        return bool(self._signin_mode and (self._completion_active or self._completion_transitioning))
+
+    def show_download_complete(
+        self, output_path: str | Path, *, heading: str = "", detail: str = ""
+    ) -> None:
         path = Path(output_path)
         if not path.exists():
             return
+        self._signin_mode = False
+        self._parallel_mode = False
+        self.sign_in.hide()
+        self.parallel_card.hide()
+        self._completion_path = str(path)
+        self.download_complete.set_send_available(self._mode_available("transfer"))
+        self.download_complete.configure(path, heading=heading, detail=detail)
+        self._open_completion_surface()
+
+    def _open_completion_surface(self) -> None:
         if self._completion_animation is not None:
             self._completion_animation.stop()
             self._completion_animation.deleteLater()
             self._completion_animation = None
-        self._completion_path = str(path)
         self._completion_active = True
         self._completion_transitioning = True
-        self.download_complete.configure(path)
+        surface = self._completion_widget()
         self._sync_mode_visibility()
         self.apply_scale(self._scale_factor)
         target = self._completion_target_geometry()
         anchor = self._completion_anchor_geometry()
-        self.download_complete.setGeometry(anchor)
-        self.download_complete.show()
-        self.download_complete.raise_()
-        animation = QPropertyAnimation(self.download_complete, b"geometry", self)
+        surface.setGeometry(anchor)
+        surface.show()
+        surface.raise_()
+        animation = QPropertyAnimation(surface, b"geometry", self)
         animation.setDuration(340)
         animation.setEasingCurve(QEasingCurve.Type.OutCubic)
         animation.setStartValue(anchor)
@@ -4902,7 +5785,7 @@ class HomePage(QWidget):
         def expanded() -> None:
             self._completion_animation = None
             self._completion_transitioning = False
-            self.download_complete.setGeometry(target)
+            surface.setGeometry(target)
             self._sync_mode_visibility()
 
         animation.finished.connect(expanded)
@@ -4923,11 +5806,12 @@ class HomePage(QWidget):
             self._completion_animation.deleteLater()
             self._completion_animation = None
         self._completion_transitioning = True
-        current = self.download_complete.geometry()
+        surface = self._completion_widget()
+        current = surface.geometry()
         anchor = self._completion_anchor_geometry()
-        self.download_complete.show()
-        self.download_complete.raise_()
-        animation = QPropertyAnimation(self.download_complete, b"geometry", self)
+        surface.show()
+        surface.raise_()
+        animation = QPropertyAnimation(surface, b"geometry", self)
         animation.setDuration(280)
         animation.setEasingCurve(QEasingCurve.Type.InCubic)
         animation.setStartValue(current)
@@ -4938,6 +5822,10 @@ class HomePage(QWidget):
             self._completion_active = False
             self._completion_transitioning = False
             self.download_complete.hide()
+            self.sign_in.hide()
+            self.parallel_card.hide()
+            self._signin_mode = False
+            self._parallel_mode = False
             self._sync_mode_visibility()
             self.apply_scale(self._scale_factor)
             if on_finished is not None:
@@ -5264,12 +6152,19 @@ class HomePage(QWidget):
             mark_selected(button, key == mode)
         self._sync_mode_visibility()
         self.apply_scale(self._scale_factor)
+        self.mode_changed.emit(mode)
 
-    def set_preview_unlocked(self, unlocked: bool) -> None:
-        self._preview_unlocked = bool(unlocked)
+    def set_preview_unlocked(self, allowed: bool) -> None:
+        """Apply the "Allow Preview" preference. Preview itself is a core feature."""
+        self._preview_allowed = bool(allowed)
+        self._refresh_preview_flag()
+        self._sync_mode_visibility()
+
+    def _refresh_preview_flag(self) -> None:
+        self._preview_unlocked = bool(getattr(self, "_preview_allowed", True))
+        self.download_step_bar.set_preview_available(self._preview_unlocked)
         if not self._preview_unlocked:
             self._tab_preview_active = False
-        self._sync_mode_visibility()
 
     def set_alt_preview(self, active: bool) -> None:
         self._tab_preview_active = bool(
@@ -5389,6 +6284,7 @@ class HomePage(QWidget):
         self._ensure_video_radio_visible_when_idle()
         self._sync_url_history_buttons()
         self._sync_download_validation()
+        self._queue_changed()
 
     def _sync_url_placeholder(self) -> None:
         self.url_bar.setPlaceholderText(
@@ -5398,11 +6294,20 @@ class HomePage(QWidget):
     def _source_signature(self) -> tuple[str, ...]:
         return tuple(self.download_urls())
 
+    _PREPARED_QUEUE_MAX_AGE = 15 * 60.0
+
+    def invalidate_prepared_queue(self) -> None:
+        """Drop resolved targets so the next run resolves fresh headers and cookies."""
+        self._invalidate_prepared_queue()
+
     def _invalidate_prepared_queue(self) -> None:
+        self._prepared_at = 0.0
         self._prepared_source_urls = ()
         self._queue_items = []
         self._queue_title = "Download Queue"
         self._queue_profile_name = ""
+        if hasattr(self, "queue_bar"):
+            self._queue_changed()
 
     def _append_download_queue_item(self, value: str) -> bool:
         cleaned = str(value or "").strip()
@@ -5410,6 +6315,8 @@ class HomePage(QWidget):
             return False
         self._queued_source_urls.append(cleaned)
         self._invalidate_prepared_queue()
+        self._queue_view_index = len(self._queued_source_urls) - 1
+        self._queue_changed()
         return True
 
     def add_download_url(self) -> None:
@@ -5418,6 +6325,7 @@ class HomePage(QWidget):
             self.show_invalid_url_message()
             return
         if not self._append_download_queue_item(value):
+            self.show_transient_status("Already in the queue", 1500)
             return
         self.url_bar.clear()
 
@@ -5431,12 +6339,117 @@ class HomePage(QWidget):
     def clear_download_urls(self) -> None:
         self.url_bar.clear()
         self._queued_source_urls.clear()
+        self._queue_status_memo.clear()
+        self._queue_view_index = 0
         self._known_live_urls.clear()
         self._prepared_source_urls = ()
         self._queue_items = []
         self._queue_title = "Download Queue"
         self._queue_profile_name = ""
         self._sync_url_placeholder()
+        self._queue_changed()
+
+    def keep_unfinished_sources(self, unfinished: list[tuple[str, str]]) -> None:
+        """After a run, keep only what did not finish, with its last status.
+
+        Finished items must not download again with the next press of Download,
+        and what stays queued stays visible in the queue bar.
+        """
+        kept: list[str] = []
+        memo: dict[str, str] = {}
+        for url, status in unfinished:
+            cleaned = str(url or "").strip()
+            if cleaned and cleaned not in kept:
+                kept.append(cleaned)
+                memo[cleaned] = str(status or "waiting").strip().lower() or "waiting"
+        self._queued_source_urls = kept
+        self._queue_status_memo = memo
+        self._queue_view_index = 0
+        self._queue_changed()
+
+    @staticmethod
+    def _queue_label(value: str) -> str:
+        text = str(value or "").strip()
+        if "://" in text:
+            text = text.split("://", 1)[1]
+        if text.startswith("www."):
+            text = text[4:]
+        return text
+
+    def _queue_display_entries(self) -> list[dict]:
+        """What the queue bar lists: the live run, or the URLs waiting to run."""
+        if len(self._queue_items) >= 2:
+            return [
+                {
+                    "text": self._queue_label(entry.get("title") or entry.get("url") or ""),
+                    "status": str(entry.get("status") or "waiting"),
+                    "source": None,
+                }
+                for entry in self._queue_items
+            ]
+        entries = [
+            {
+                "text": self._queue_label(url),
+                "status": self._queue_status_memo.get(url, "waiting"),
+                "source": url,
+            }
+            for url in self._queued_source_urls
+        ]
+        typed = self.url_bar.text().strip()
+        if entries and typed and typed not in self._queued_source_urls and is_probable_url(typed):
+            entries.append({"text": self._queue_label(typed), "status": "in the bar", "source": None})
+        return entries
+
+    def _queue_bar_wanted(self) -> bool:
+        return bool(self._queued_source_urls) or len(self._queue_items) >= 2
+
+    def _queue_changed(self) -> None:
+        if not hasattr(self, "queue_bar"):
+            return
+        wanted = self._queue_bar_wanted()
+        self._refresh_queue_bar()
+        if wanted != self._queue_bar_was_wanted:
+            self._queue_bar_was_wanted = wanted
+            self._sync_mode_visibility()
+            self.apply_scale(self._scale_factor)
+
+    def _refresh_queue_bar(self) -> None:
+        entries = self._queue_display_entries()
+        if not entries:
+            self.queue_bar.set_entry("", removable=False, browsable=False)
+            return
+        self._queue_view_index = max(0, min(self._queue_view_index, len(entries) - 1))
+        entry = entries[self._queue_view_index]
+        status = str(entry["status"]).strip()
+        status = status[:1].upper() + status[1:]
+        text = f"{self._queue_view_index + 1} of {len(entries)}  \u00b7  {entry['text']}  \u00b7  {status}"
+        removable = bool(
+            entry["source"]
+            and not self._progress_visible
+            and str(entry["status"]).lower() in {"waiting", "failed", "cancelled"}
+        )
+        self.queue_bar.set_entry(text, removable=removable, browsable=len(entries) > 1)
+
+    def _queue_browse(self, step: int) -> None:
+        entries = self._queue_display_entries()
+        if len(entries) < 2:
+            return
+        self._queue_view_index = (self._queue_view_index + step) % len(entries)
+        self._refresh_queue_bar()
+
+    def _queue_remove_shown(self) -> None:
+        entries = self._queue_display_entries()
+        if not 0 <= self._queue_view_index < len(entries):
+            return
+        entry = entries[self._queue_view_index]
+        source = entry["source"]
+        if not source or self._progress_visible or source not in self._queued_source_urls:
+            return
+        self._queued_source_urls.remove(source)
+        self._queue_status_memo.pop(source, None)
+        self._invalidate_prepared_queue()
+        self._queue_view_index = max(0, self._queue_view_index - 1)
+        self._queue_changed()
 
     def set_download_queue(
         self,
@@ -5445,6 +6458,7 @@ class HomePage(QWidget):
         profile_name: str,
         entries: list[dict],
     ) -> None:
+        self._prepared_at = time.monotonic()
         self._prepared_source_urls = tuple(
             str(url or "").strip() for url in source_urls if str(url or "").strip()
         )
@@ -5467,8 +6481,16 @@ class HomePage(QWidget):
                     "status": str(entry.get("status") or "waiting").lower(),
                 }
             )
+        self._queue_changed()
 
     def queue_is_prepared(self) -> bool:
+        if (
+            self._queue_items
+            and time.monotonic() - float(getattr(self, "_prepared_at", 0.0))
+            > self._PREPARED_QUEUE_MAX_AGE
+        ):
+            self._invalidate_prepared_queue()
+            return False
         return bool(
             self._queue_items
             and self._prepared_source_urls
@@ -5488,6 +6510,8 @@ class HomePage(QWidget):
         entry["status"] = str(status or "waiting").lower()
         if title.strip():
             entry["title"] = title.strip()
+        self._queue_view_index = index
+        self._queue_changed()
 
     def set_live_source(self, url: str, is_live: bool = True) -> None:
         cleaned = str(url or "").strip()
@@ -5550,7 +6574,6 @@ class HomePage(QWidget):
             self.audio_radio.hide()
             self.video_radio.hide()
             self.progress_bar.hide()
-            self.progress_media.hide()
             self.progress_status.hide()
             self.download_button.hide()
             return
@@ -5570,7 +6593,13 @@ class HomePage(QWidget):
             and not self._folder_picker_transitioning
         )
         self.invalid_url_label.setVisible(show_invalid)
-        self.audio_radio.setVisible(show_media or show_invalid)
+        message_active = bool(
+            self._progress_visible
+            or self._download_step_mode
+            or self._download_step_transitioning
+        ) and not self._folder_picker_active and not self._folder_picker_transitioning
+        self._sync_message_indicator(message_active)
+        self.audio_radio.setVisible(show_media or show_invalid or message_active)
         self.video_radio.setVisible(
             (show_media or show_invalid) and not self._password_status_retracting
         )
@@ -5630,7 +6659,6 @@ class HomePage(QWidget):
         self.set_progress_stage(stage)
         self.progress_bar.reset()
         self.progress_bar.set_indeterminate(True)
-        self.progress_media.setText("Audio" if self.audio_radio.isChecked() else "Video")
         self._progress_queue_detail = ""
         self._status_suffix = ""
         self._ellipsis_timer.start()
@@ -5831,6 +6859,28 @@ class HomePage(QWidget):
         self._log_message(cleaned)
         self._sync_download_validation()
 
+    def show_transient_status(self, message: str, duration_ms: int = 1500) -> bool:
+        """Show a short hint in the existing radio/progress message area.
+
+        A running operation keeps its stage, bar and cancel state; the hint only
+        replaces the text until it expires. Returns False when that area is not
+        on screen (launch handoff or an application confirmation), so the caller
+        can use another channel.
+        """
+        if self._launch_handoff_phase or self._application_confirmation_visible:
+            return False
+        cleaned = " ".join(str(message or "").split())
+        if not cleaned:
+            return False
+        if not self._progress_visible:
+            self.finish_progress_notice(cleaned, display_ms=duration_ms)
+            return True
+        self._transient_status = cleaned
+        self._transient_status_until = time.monotonic() + duration_ms / 1000.0
+        self.progress_status.setText(cleaned)
+        QTimer.singleShot(duration_ms, self._render_ellipsis)
+        return True
+
     def _clear_progress_notice(self) -> None:
         self._set_progress_visible(False)
         self.post_message("Ready")
@@ -5867,6 +6917,8 @@ class HomePage(QWidget):
         self._sync_mode_visibility()
         if changed and hasattr(self, "download_card"):
             self.apply_scale(self._scale_factor)
+        if changed and hasattr(self, "queue_bar"):
+            self._refresh_queue_bar()
 
     def _sync_mode_visibility(self) -> None:
         if self._launch_handoff_phase:
@@ -5891,8 +6943,12 @@ class HomePage(QWidget):
             self.download_step_bar.hide()
             self.folder_picker.hide()
             self.download_complete.hide()
+            self.sign_in.hide()
+            self.parallel_card.hide()
             self.mini_music_player.hide()
+            self.queue_bar.hide()
             self.future_label.hide()
+            self.transfer_panel.hide()
             return
 
         if self._password_mode:
@@ -5907,7 +6963,6 @@ class HomePage(QWidget):
             self.audio_radio.setText("")
             self.video_radio.hide()
             self.progress_bar.hide()
-            self.progress_media.hide()
             self.progress_status.hide()
             self.download_button.show()
             self.download_button.setText("Enter")
@@ -5930,14 +6985,25 @@ class HomePage(QWidget):
             self.audio_radio.hide()
             self.video_radio.hide()
             self.progress_bar.hide()
-            self.progress_media.hide()
             self.progress_status.hide()
             self.download_button.hide()
             self.future_label.hide()
             self.mini_music_player.hide()
+            self.queue_bar.hide()
             self.download_step_bar.hide()
             self.folder_picker.hide()
-            self.download_complete.show()
+            if self._parallel_mode:
+                self.download_complete.hide()
+                self.sign_in.hide()
+                self.parallel_card.show()
+            elif self._signin_mode:
+                self.download_complete.hide()
+                self.parallel_card.hide()
+                self.sign_in.show()
+            else:
+                self.sign_in.hide()
+                self.parallel_card.hide()
+                self.download_complete.show()
             return
 
         folder_visible = bool(
@@ -5980,11 +7046,17 @@ class HomePage(QWidget):
             and (self._invalid_url_active or self._password_status_retracting)
         )
         self.invalid_url_label.setVisible(inline_visible)
+        message_active = bool(
+            download
+            and not folder_visible
+            and (self._progress_visible or show_download_step)
+        )
+        self._sync_message_indicator(message_active)
         self.audio_radio.setVisible(
             download
-            and not self._progress_visible
             and not folder_visible
-            and not show_download_step
+            and (message_active or not self._progress_visible)
+            and (message_active or not show_download_step)
         )
         if self._password_status_retracting:
             self.audio_radio.setText("")
@@ -5997,9 +7069,6 @@ class HomePage(QWidget):
         )
         self.progress_bar.setVisible(
             download and self._progress_visible and not self._progress_preserve_url
-        )
-        self.progress_media.setVisible(
-            download and (self._progress_visible or show_download_step)
         )
         self.progress_status.setVisible(
             download and (self._progress_visible or show_download_step)
@@ -6014,18 +7083,32 @@ class HomePage(QWidget):
         self.future_label.setText(
             f"{feature.label} is not yet available." if feature is not None else ""
         )
-        self.future_label.setVisible(not download and feature is not None)
+        transfer_ready = self.current_mode == "transfer" and self._mode_available("transfer")
+        self.future_label.setVisible(not download and feature is not None and not transfer_ready)
+        self.transfer_panel.setVisible(transfer_ready)
+        if transfer_ready:
+            self.transfer_panel.raise_()
 
         self.download_step_bar.setVisible(show_download_step)
         self.folder_picker.setVisible(folder_visible)
-        self.mini_music_player.setVisible(
-            self._music_unlocked
-            and self._music_player_requested
-            and download
+        bar_slot_free = bool(
+            download
             and not self._password_mode
             and not show_download_step
             and not folder_visible
         )
+        queue_in_slot = bool(bar_slot_free and self._queue_bar_wanted())
+        self.queue_bar.setVisible(queue_in_slot)
+        self.mini_music_player.setVisible(
+            bool(
+                self._music_unlocked
+                and self._music_player_requested
+                and bar_slot_free
+                and not queue_in_slot
+            )
+        )
+        if queue_in_slot:
+            self.queue_bar.raise_()
 
         if download:
             if self._progress_visible:
@@ -6046,12 +7129,31 @@ class HomePage(QWidget):
         self._sync_url_history_buttons()
         self._sync_download_validation()
 
+    def _sync_message_indicator(self, active: bool) -> None:
+        """Audio is the one indicator the message display grows from.
+
+        Video hides while a message is up (see _sync_mode_visibility) and the
+        Audio dot stays, bare and selected, until the message ends.
+        """
+        radio = self.audio_radio
+        if active:
+            radio.setText("")
+            radio.set_message_indicator(True)
+        elif radio._message_indicator:
+            radio.set_message_indicator(False)
+            if not (self._password_mode or self._password_status_active
+                    or self._password_status_retracting or self._invalid_url_active):
+                radio.setText("Audio")
+
     def _advance_ellipsis(self) -> None:
         self._dot_count = (self._dot_count + 1) % 4
         self._render_ellipsis()
 
     def _render_ellipsis(self) -> None:
         if not self._progress_visible:
+            return
+        if time.monotonic() < self._transient_status_until:
+            self.progress_status.setText(self._transient_status)
             return
         suffix = self._status_suffix
         stage = self._stage if suffix else self._stage + "." * self._dot_count

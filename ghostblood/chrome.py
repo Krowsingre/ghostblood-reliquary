@@ -89,8 +89,37 @@ class TitleControlButton(QPushButton):
         self.setFlat(True)
         if control_type == self.MENU:
             self.setCheckable(True)
+            # Reachable by keyboard: Tab highlights it, Enter opens the menu.
+            self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def keyPressEvent(self, event) -> None:
+        if self.control_type == self.MENU and event.key() in {
+            Qt.Key.Key_Return,
+            Qt.Key.Key_Enter,
+            Qt.Key.Key_Space,
+        }:
+            window = getattr(self.parentWidget(), "window_ref", None)
+            if window is not None and hasattr(window, "open_navigation_from_keyboard"):
+                window.open_navigation_from_keyboard()
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
+    def focusInEvent(self, event) -> None:
+        super().focusInEvent(event)
+        self.update()
+
+    def focusOutEvent(self, event) -> None:
+        super().focusOutEvent(event)
+        self.update()
+
+    # Keyboard focus is shown by colour and weight alone, never by a box. It is
+    # deliberately stronger than the hover colour so Tab position is obvious.
+    FOCUS_COLOR = "#D1261F"
 
     def icon_color(self) -> QColor:
+        if self.hasFocus():
+            return QColor(self.FOCUS_COLOR)
         if self.underMouse() or self.isDown() or (
             self.control_type == self.MENU and self.isChecked()
         ):
@@ -100,15 +129,17 @@ class TitleControlButton(QPushButton):
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        pen = QPen(self.icon_color(), max(2, round(self.height() * 0.045)))
+        weight = 0.07 if self.hasFocus() else 0.045
+        pen = QPen(self.icon_color(), max(2, round(self.height() * weight)))
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
         painter.setPen(pen)
 
         center_x = self.width() // 2
         center_y = self.height() // 2
+        keyboard_focus = self.hasFocus()
         extended = self.control_type == self.MENU and (
-            self.underMouse() or self.isChecked()
+            self.underMouse() or self.isChecked() or keyboard_focus
         )
         icon_width = round(self.width() * (0.64 if extended else 0.46))
         half = icon_width // 2

@@ -11,10 +11,18 @@ import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from PySide6.QtCore import QThread, Signal
 
+from .release_checksums import (
+    ChecksumUnavailable,
+    checksum_from_release_assets,
+    fetch_text as fetch_checksum_text,
+    parse_checksum_text,
+    unavailable_message,
+    verify_file_sha256,
+)
 from .dependency_contract import (
     DEPENDENCY_CONTRACTS,
     assess_dependency_version,
@@ -23,6 +31,7 @@ from .dependency_contract import (
 from .profile_updates import (
     PROFILE_CHANNELS,
     ProfileInstallResult,
+    bundled_profile_release,
     install_profile_release,
     installed_profile_state,
     latest_profile_release,
@@ -32,6 +41,7 @@ from .profile_updates import (
 )
 from .profiles import ProfileStore, SUPPORTED_HANDLERS
 from .runtime_tools import (
+    _probe_version,
     configure_sandbox_runtime,
     sandbox_profile_dir,
     sandbox_storage_error,
@@ -88,24 +98,10 @@ class RuntimeInstallProgress:
 
 
 def _run_version(path: Path, name: str, timeout: float = 10.0) -> str:
+    # Shares runtime_tools' cached probe, which is keyed by the file's identity,
+    # so a freshly staged or replaced executable is always probed again.
     argument = "-version" if name in {"ffmpeg", "ffprobe"} else "--version"
-    try:
-        completed = subprocess.run(
-            [str(path), argument],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            check=False,
-            creationflags=(subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0),
-        )
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    if completed.returncode != 0:
-        return ""
-    return next((line.strip() for line in completed.stdout.splitlines() if line.strip()), "")
+    return _probe_version(path, argument, timeout=timeout)
 
 
 def runtime_dependency_states(app_data: Path) -> tuple[RuntimeDependencyState, ...]:
@@ -157,7 +153,7 @@ def _content_length(url: str, timeout: float = 20.0) -> int:
         return 0
 
 
-def _deno_release() -> tuple[str, int, str]:
+def _deno_release() -> tuple[str, int, str, str]:
     payload = _json(_DENO_RELEASE_API)
     version = str(payload.get("tag_name", "")).strip().lstrip("v")
     assets = payload.get("assets", [])
@@ -170,8 +166,25 @@ def _deno_release() -> tuple[str, int, str]:
             continue
         url = str(asset.get("browser_download_url", "")).strip()
         if url:
-            return url, max(0, int(asset.get("size", 0) or 0)), version
+            digest = checksum_from_release_assets(payload, _DENO_WINDOWS_ASSET)
+            if not digest:
+                raise ChecksumUnavailable(unavailable_message(f"Deno {version}"))
+            return url, max(0, int(asset.get("size", 0) or 0)), version, digest
     raise RuntimeError("Deno did not publish the expected Windows runtime archive.")
+
+
+def _ffmpeg_checksum() -> str:
+    """FFmpeg's publisher releases a ``.sha256`` file beside the archive."""
+    try:
+        digest = parse_checksum_text(
+            fetch_checksum_text(_FFMPEG_WINDOWS_ZIP + ".sha256"),
+            Path(_FFMPEG_WINDOWS_ZIP).name,
+        )
+    except Exception:
+        digest = ""
+    if not digest:
+        raise ChecksumUnavailable(unavailable_message("FFmpeg"))
+    return digest
 
 
 def _download(
@@ -239,6 +252,7 @@ def install_runtime_dependencies(
     app_data: Path,
     *,
     progress_callback: Callable[[RuntimeInstallProgress], None] | None = None,
+    tools: Iterable[str] | None = None,
 ) -> RuntimeInstallResult:
     """Install Ghostblood's required media tools into its private sandbox.
 
@@ -257,6 +271,8 @@ def install_runtime_dependencies(
 
     configure_sandbox_runtime(app_data)
     missing = set(missing_runtime_dependencies(app_data))
+    if tools is not None:
+        missing &= {str(name) for name in tools}
     if not missing:
         return RuntimeInstallResult(True, "Ghostblood's private runtime is complete.")
 
@@ -278,11 +294,11 @@ def install_runtime_dependencies(
     preexisting_verified: set[str] = set()
 
     try:
-        downloads: list[tuple[str, str, int, tuple[str, ...]]] = []
+        downloads: list[tuple[str, str, int, tuple[str, ...], str]] = []
         deno_version = ""
         if "deno" in missing:
-            deno_url, deno_size, deno_version = _deno_release()
-            downloads.append(("Deno", deno_url, deno_size, ("deno",)))
+            deno_url, deno_size, deno_version, deno_sha = _deno_release()
+            downloads.append(("Deno", deno_url, deno_size, ("deno",), deno_sha))
         if {"ffmpeg", "ffprobe"} & missing:
             downloads.append(
                 (
@@ -290,6 +306,7 @@ def install_runtime_dependencies(
                     _FFMPEG_WINDOWS_ZIP,
                     _content_length(_FFMPEG_WINDOWS_ZIP),
                     ("ffmpeg", "ffprobe"),
+                    _ffmpeg_checksum(),
                 )
             )
 
@@ -298,7 +315,7 @@ def install_runtime_dependencies(
         overall_total = sum(known_sizes) if all_known else 0
         completed_before = 0
 
-        for index, (label, url, expected, members) in enumerate(downloads):
+        for index, (label, url, expected, members, expected_sha) in enumerate(downloads):
             archive = stage_root / f"{label.casefold()}.zip"
 
             def report(downloaded: int, total: int, *, slot=index, component=label) -> None:
@@ -325,6 +342,22 @@ def install_runtime_dependencies(
                     )
 
             _download(url, archive, expected_size=expected, callback=report)
+            if progress_callback is not None:
+                progress_callback(
+                    RuntimeInstallProgress(
+                        stage="verifying",
+                        component=label,
+                        downloaded_bytes=0,
+                        total_bytes=0,
+                        overall_downloaded_bytes=max(0, int(overall_total)),
+                        overall_total_bytes=max(0, int(overall_total)),
+                    )
+                )
+            try:
+                verify_file_sha256(archive, expected_sha, component=label)
+            except Exception:
+                archive.unlink(missing_ok=True)
+                raise
             completed_before += max(0, int(known_sizes[index]))
             for member in members:
                 staged = stage_root / (f"{member}.exe")
@@ -635,6 +668,8 @@ def perform_initial_setup(
     *,
     profile_channels: dict[str, str] | None = None,
     progress_callback: Callable[[InitialSetupProgress], None] | None = None,
+    handlers: Iterable[str] | None = None,
+    runtime_tools: Iterable[str] | None = None,
 ) -> InitialSetupResult:
     """Install the first-run sandbox and leave a durable setup state.
 
@@ -646,6 +681,26 @@ def perform_initial_setup(
     """
     app_data = Path(app_data)
     profiles_file = Path(profiles_file)
+    wanted_handlers = (
+        tuple(SUPPORTED_HANDLERS)
+        if handlers is None
+        else tuple(h for h in SUPPORTED_HANDLERS if h in set(handlers))
+    )
+    wanted_tools = (
+        tuple(_REQUIRED_RUNTIME_TOOLS)
+        if runtime_tools is None
+        else tuple(t for t in _REQUIRED_RUNTIME_TOOLS if t in set(runtime_tools))
+    )
+
+    def requested_ready(assessment: InitialSetupAssessment) -> bool:
+        if handlers is None and runtime_tools is None:
+            return assessment.complete
+        return (
+            all(h in assessment.ready_handlers and h in assessment.registered_handlers
+                for h in wanted_handlers)
+            and not (set(wanted_tools) & set(assessment.missing_runtime_tools))
+        )
+
     channels = {
         handler: DEPENDENCY_CONTRACTS[handler].preferred_channel or "stable"
         for handler in SUPPORTED_HANDLERS
@@ -670,7 +725,7 @@ def perform_initial_setup(
             )
 
     before = assess_initial_setup(app_data, profiles_file)
-    if before.complete:
+    if requested_ready(before):
         state_file = record_existing_initial_setup_state(app_data, before)
         runtime_result = RuntimeInstallResult(True, "Ghostblood's private runtime is complete.")
         emit("complete", "Ghostblood", "Initial Setup is already complete.", 100.0)
@@ -744,6 +799,7 @@ def perform_initial_setup(
     runtime_result = install_runtime_dependencies(
         app_data,
         progress_callback=runtime_progress,
+        tools=wanted_tools,
     )
     if not runtime_result.success:
         failed = assess_initial_setup(app_data, profiles_file)
@@ -770,7 +826,7 @@ def perform_initial_setup(
     emit("profiles", "download profiles", "Preparing Ghostblood download profiles...", 55.0)
     current = assess_initial_setup(app_data, profiles_file)
     install_handlers = tuple(
-        handler for handler in SUPPORTED_HANDLERS if handler not in current.ready_handlers
+        handler for handler in wanted_handlers if handler not in current.ready_handlers
     )
 
     releases = []
@@ -784,7 +840,10 @@ def perform_initial_setup(
                 f"Locating the {handler} {channel} release...",
                 56.0 + (index * 4.0),
             )
-            releases.append(latest_profile_release(handler, channel))
+            # yt-dlp ships with the app; everything else is downloaded.
+            releases.append(
+                bundled_profile_release(handler) or latest_profile_release(handler, channel)
+            )
     except Exception as exc:
         message = f"Initial Setup could not locate the required profile release: {exc}"
         failed = assess_initial_setup(app_data, profiles_file)
@@ -918,7 +977,7 @@ def perform_initial_setup(
 
         configure_sandbox_runtime(app_data)
         completed = assess_initial_setup(app_data, profiles_file)
-        if not completed.complete:
+        if not requested_ready(completed):
             message = (
                 "Initial Setup finished its installers, but Ghostblood could not verify every "
                 "required sandbox component."
@@ -981,6 +1040,135 @@ def perform_initial_setup(
         )
 
 
+# Components are installed one at a time, in this order. yt-dlp is the only
+# component Ghostblood cannot download without; every other one is optional and
+# its absence only disables the features that need it.
+CORE_COMPONENT = "yt-dlp"
+OPTIONAL_COMPONENTS: tuple[tuple[str, str, tuple[str, ...], tuple[str, ...]], ...] = (
+    ("gallery-dl", "gallery-dl", ("gallery-dl",), ()),
+    ("ffmpeg", "FFmpeg and FFprobe", (), ("ffmpeg", "ffprobe")),
+    ("deno", "Deno", (), ("deno",)),
+)
+
+
+@dataclass(frozen=True)
+class SetupFailure:
+    component: str
+    label: str
+    message: str
+    core: bool = False
+
+
+@dataclass(frozen=True)
+class TolerantSetupResult:
+    """Outcome of first-run setup where one failed component never blocks the rest."""
+
+    core_ready: bool
+    failures: tuple[SetupFailure, ...]
+    assessment: InitialSetupAssessment
+
+    @property
+    def complete(self) -> bool:
+        return not self.failures
+
+    @property
+    def ready_handlers(self) -> tuple[str, ...]:
+        return self.assessment.ready_handlers
+
+    def notice(self) -> str:
+        if not self.failures:
+            return ""
+        names = ", ".join(item.label for item in self.failures)
+        if not self.core_ready:
+            return (
+                "Ghostblood could not install yt-dlp, so downloads are unavailable "
+                f"until setup succeeds. Not installed: {names}."
+            )
+        return (
+            f"Downloads are ready. Not installed: {names}. "
+            "Features that need these tools stay off until they are installed."
+        )
+
+
+def perform_tolerant_setup(
+    app_data: Path,
+    profiles_file: Path,
+    *,
+    profile_channels: dict[str, str] | None = None,
+    progress_callback: Callable[[InitialSetupProgress], None] | None = None,
+    only: Iterable[str] | None = None,
+) -> TolerantSetupResult:
+    """Install yt-dlp first, then each optional tool on its own.
+
+    Every component runs inside its own transaction, so an offline start, a
+    GitHub rate limit or a bad FFmpeg download costs only that component. Call
+    again (``only`` limits the retry to named components) to try what is missing.
+    """
+    app_data = Path(app_data)
+    profiles_file = Path(profiles_file)
+    wanted = None if only is None else {str(name).casefold() for name in only}
+    plan = [(CORE_COMPONENT, "yt-dlp", (CORE_COMPONENT,), (), True)]
+    plan.extend((key, label, hs, ts, False) for key, label, hs, ts in OPTIONAL_COMPONENTS)
+    plan = [item for item in plan if wanted is None or item[0] in wanted]
+
+    failures: list[SetupFailure] = []
+    total = max(1, len(plan))
+    for index, (key, label, handler_names, tool_names, core) in enumerate(plan):
+        base = 100.0 * index / total
+
+        def scoped(progress: InitialSetupProgress, *, base=base) -> None:
+            if progress_callback is not None:
+                progress_callback(
+                    InitialSetupProgress(
+                        progress.phase,
+                        progress.component,
+                        progress.message,
+                        base + progress.percent / total,
+                    )
+                )
+
+        try:
+            result = perform_initial_setup(
+                app_data,
+                profiles_file,
+                profile_channels=profile_channels,
+                progress_callback=scoped,
+                handlers=handler_names,
+                runtime_tools=tool_names,
+            )
+            ok, message = result.success, result.message
+        except Exception as exc:  # one component must never stop the others
+            ok, message = False, f"{label} could not be installed: {exc}"
+        if not ok:
+            failures.append(SetupFailure(key, label, message, core))
+
+    final = assess_initial_setup(app_data, profiles_file)
+    core_ready = CORE_COMPONENT in final.ready_handlers
+    if core_ready:
+        failures = [item for item in failures if not item.core]
+    return TolerantSetupResult(core_ready, tuple(failures), final)
+
+
+def pending_optional_setup(
+    app_data: Path,
+    profiles_file: Path,
+    *,
+    core_ready: bool = True,
+) -> TolerantSetupResult:
+    """Describe optional tools that are not installed yet, without installing."""
+    final = assess_initial_setup(Path(app_data), Path(profiles_file))
+    missing_tools = set(final.missing_runtime_tools) | set(final.incompatible_runtime_tools)
+    missing_handlers = set(final.missing_handlers)
+    failures = []
+    for key, label, handler_names, tool_names in OPTIONAL_COMPONENTS:
+        absent = any(h in missing_handlers for h in handler_names) or any(
+            t in missing_tools for t in tool_names
+        )
+        if absent:
+            failures.append(SetupFailure(key, label, "Not installed.", False))
+    return TolerantSetupResult(core_ready, tuple(failures), final)
+
+
 def install_initial_setup(
     app_data: Path,
     profiles_file: Path,
@@ -1005,6 +1193,26 @@ class RuntimeHealthWorker(QThread):
 
     def run(self) -> None:
         self.completed.emit(missing_runtime_dependencies(self.app_data))
+
+
+class SetupRetryWorker(QThread):
+    progress = Signal(object)
+    completed = Signal(object)
+
+    def __init__(self, app_data: Path, profiles_file: Path, components, parent=None) -> None:
+        super().__init__(parent)
+        self.app_data = Path(app_data)
+        self.profiles_file = Path(profiles_file)
+        self.components = tuple(components)
+
+    def run(self) -> None:
+        result = perform_tolerant_setup(
+            self.app_data,
+            self.profiles_file,
+            progress_callback=self.progress.emit,
+            only=self.components,
+        )
+        self.completed.emit(result)
 
 
 class RuntimeInstallWorker(QThread):

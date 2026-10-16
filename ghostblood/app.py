@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 from pathlib import Path
 
 from PySide6.QtCore import QSettings, QTimer
 from PySide6.QtWidgets import QApplication
 
 from .config import APP_NAME, ORGANIZATION_NAME, WINDOW
+from .app_health import acquire_single_instance, install_crash_logging
 from .launch import LaunchScreen, StartupRuntimeWorker
 from .paths import AppPaths, resource_root
 from .window import GhostbloodWindow
@@ -59,10 +61,6 @@ def run(argv: list[str] | None = None) -> int:
 
     app = QApplication(sys.argv[:1])
     app.setQuitOnLastWindowClosed(True)
-    from .dynamic_media import install_dynamic_media_discovery
-
-    dynamic_media = install_dynamic_media_discovery(app)
-    app._ghostblood_dynamic_media = dynamic_media
 
     # Lightweight storage discovery happens before the launch surface so the
     # launch uses the same saved interface scale as the main GUI. All runtime
@@ -83,6 +81,25 @@ def run(argv: list[str] | None = None) -> int:
         )
         return app.exec()
 
+    install_crash_logging(paths.logs)
+    # Sign-ins are session-only: clear anything an earlier run or version left
+    # on disk, and remove the short-lived cookie files again when the app quits.
+    from .site_sessions import SiteSessionStore
+
+    session_store = SiteSessionStore(paths.site_sessions)
+    session_store.purge_stored_files()
+    app.aboutToQuit.connect(session_store.remove_run_files)
+    if not (args.smoke_test or args.screenshot):
+        instance_lock = acquire_single_instance(paths.app_data)
+        if instance_lock is None:
+            from PySide6.QtWidgets import QMessageBox
+
+            QMessageBox.information(
+                None, APP_NAME, "Ghostblood is already running. Look for its window or taskbar icon."
+            )
+            return 0
+        app._ghostblood_instance_lock = instance_lock
+
     settings = QSettings(
         str(paths.settings / "ghostblood.ini"),
         QSettings.Format.IniFormat,
@@ -100,6 +117,7 @@ def run(argv: list[str] | None = None) -> int:
         _saved_scale(settings),
         host_window=window,
     )
+    window.launch_screen = launch
     launch.begin_stage(0, 3)
     launch.set_progress(1)
 
@@ -214,7 +232,11 @@ def run(argv: list[str] | None = None) -> int:
             else:
                 window.raise_()
                 window.activateWindow()
+                window.focus_home_start()
             after_main_visible(window)
+            issues = state.pop("setup_issues", None)
+            if issues is not None:
+                QTimer.singleShot(600, lambda: window.offer_setup_retry(issues))
 
         def begin_home_expansion() -> None:
             # At this frame the launch overlay already contains the completed
@@ -254,11 +276,14 @@ def run(argv: list[str] | None = None) -> int:
     worker = StartupRuntimeWorker(
         paths,
         install_initial_components=not (args.smoke_test or args.screenshot),
+        offer_optional_tools=int(settings.value("setup/optional_snooze_until", 0, type=int) or 0)
+        <= int(time.time()),
     )
     worker.stage_started.connect(launch.begin_stage)
     worker.progress_changed.connect(launch.set_progress)
     worker.stage_completed.connect(launch.complete_stage)
     worker.completed.connect(build_main_window)
+    worker.setup_issues.connect(lambda result: state.__setitem__("setup_issues", result))
     worker.failed.connect(startup_failed)
     state["worker"] = worker
     app._ghostblood_startup_worker = worker

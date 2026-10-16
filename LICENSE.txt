@@ -1,0 +1,41 @@
+GHOSTBLOOD RELIQUARY: END USER LICENSE AGREEMENT (DRAFT FOR LEGAL REVIEW)
+
+Copyright (c) [YEAR] [LICENSOR NAME]. All rights reserved.
+
+This draft has not been reviewed by a lawyer. Replace the bracketed items and
+have it reviewed before the first sale.
+
+1. License. [LICENSOR NAME] grants you a non-exclusive, non-transferable
+   license to install and use Ghostblood Reliquary ("the Software") on
+   [NUMBER] device(s) for your own use.
+
+2. Restrictions. You may not copy the Software except for backup, resell or
+   redistribute it, or attempt to extract its source code, except where the
+   law gives you that right despite this restriction.
+
+3. Third-party components. The Software includes third-party open source
+   components, listed in THIRD_PARTY_NOTICES.md, which are licensed under
+   their own terms. Nothing in this agreement limits your rights under those
+   terms. In particular, the LGPL-licensed Qt libraries may be replaced by a
+   compatible version as described in THIRD_PARTY_NOTICES.md.
+
+4. Optional tools. The Software can download tools made by others (yt-dlp,
+   FFmpeg, FFprobe, Deno and gallery-dl) onto your computer at your request.
+   Those tools are not part of the Software, are not sold by [LICENSOR NAME],
+   and are licensed to you by their authors under their own terms.
+
+5. Your responsibility. You are responsible for making sure that you have the
+   right to download any content you use the Software with, and that your use
+   follows the terms of the sites you visit and the laws that apply to you.
+
+6. No warranty. The Software is provided "as is", without warranty of any kind,
+   to the extent the law allows.
+
+7. Limit of liability. To the extent the law allows, [LICENSOR NAME] is not
+   liable for indirect or consequential loss, and total liability is limited
+   to the price you paid for the Software.
+
+8. Ending. This license ends if you break these terms. You must then delete
+   all copies of the Software.
+
+9. Governing law. [JURISDICTION].

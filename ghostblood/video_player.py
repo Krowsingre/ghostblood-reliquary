@@ -25,6 +25,8 @@ class InteractiveVideoView(QGraphicsView):
     pointer_moved = Signal()
     pointer_left = Signal()
     video_clicked = Signal()
+    video_double_clicked = Signal()
+    wheel_scrolled = Signal(int)
 
     def __init__(self, scene: QGraphicsScene, parent: QWidget | None = None) -> None:
         super().__init__(scene, parent)
@@ -58,6 +60,21 @@ class InteractiveVideoView(QGraphicsView):
             return
         super().mouseReleaseEvent(event)
 
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.video_double_clicked.emit()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def wheelEvent(self, event) -> None:
+        delta = event.angleDelta().y()
+        if delta:
+            self.wheel_scrolled.emit(delta)
+            event.accept()
+            return
+        super().wheelEvent(event)
+
 
 class GraphicsVideoCanvas(QWidget):
     """Composited Qt Graphics View video surface.
@@ -70,6 +87,8 @@ class GraphicsVideoCanvas(QWidget):
     pointer_moved = Signal()
     pointer_left = Signal()
     video_clicked = Signal()
+    video_double_clicked = Signal()
+    wheel_scrolled = Signal(int)
     surface_resized = Signal()
 
     def __init__(self, parent: QWidget | None = None, *, background: str = "#050505") -> None:
@@ -86,6 +105,8 @@ class GraphicsVideoCanvas(QWidget):
         self.view.pointer_moved.connect(self.pointer_moved)
         self.view.pointer_left.connect(self.pointer_left)
         self.view.video_clicked.connect(self.video_clicked)
+        self.view.video_double_clicked.connect(self.video_double_clicked)
+        self.view.wheel_scrolled.connect(self.wheel_scrolled)
 
     def resizeEvent(self, event) -> None:
         self.view.setGeometry(self.rect())
@@ -104,11 +125,28 @@ class MediaControlsOverlay(QWidget):
     pointer_moved = Signal()
     pointer_left = Signal()
     video_clicked = Signal()
+    video_double_clicked = Signal()
+    wheel_scrolled = Signal(int)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setMouseTracking(True)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.video_double_clicked.emit()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def wheelEvent(self, event) -> None:
+        delta = event.angleDelta().y()
+        if delta:
+            self.wheel_scrolled.emit(delta)
+            event.accept()
+            return
+        super().wheelEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         self.pointer_moved.emit()

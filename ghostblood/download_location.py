@@ -12,23 +12,30 @@ from pathlib import Path
 import re
 
 
+_RESERVED_NAMES = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{index}" for index in range(1, 10)),
+    *(f"LPT{index}" for index in range(1, 10)),
+}
+
+
+def avoid_reserved_name(name: str) -> str:
+    """Prefix a Windows device name such as CON or NUL so it can be created."""
+    if name and name.split(".", 1)[0].upper() in _RESERVED_NAMES:
+        return f"_{name}"
+    return name
+
+
 def safe_output_component(value: str) -> str:
     """Normalize one user-visible output path component for Windows-safe use."""
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", str(value or "")).strip().rstrip(". ")
     cleaned = cleaned[:180].rstrip(". ")
     if not cleaned:
         return ""
-    reserved = {
-        "CON",
-        "PRN",
-        "AUX",
-        "NUL",
-        *(f"COM{index}" for index in range(1, 10)),
-        *(f"LPT{index}" for index in range(1, 10)),
-    }
-    if cleaned.split(".", 1)[0].upper() in reserved:
-        cleaned = f"_{cleaned}"
-    return cleaned
+    return avoid_reserved_name(cleaned)
 
 
 @dataclass(frozen=True)

@@ -217,8 +217,12 @@ def paint_radio_extender_surface(
     scale: float,
     *,
     center_y: float | None = None,
+    with_node: bool = True,
 ) -> None:
     """Paint Ghostblood's canonical radio-node-and-stone extender surface.
+
+    ``with_node=False`` paints the plain function-bar card: no radio node, no
+    neck, and the body starts at the widget's left edge.
 
     This renderer is shared by Home extenders and launch handoff so every
     radio-derived surface converges on the same visual geometry.
@@ -237,7 +241,7 @@ def paint_radio_extender_surface(
         diameter,
         diameter,
     )
-    body_left = max(22.0, round(28 * scale))
+    body_left = max(22.0, round(28 * scale)) if with_node else 0.0
     radius = max(7.0, round(10 * scale))
     inset = max(0.8, scale * 0.8)
     body = QRectF(
@@ -257,7 +261,8 @@ def paint_radio_extender_surface(
     neck.lineTo(body_left + max(2.0, round(3 * scale)), neck_bottom)
     neck.lineTo(circle.right() - max(1.0, scale), neck_bottom)
     neck.closeSubpath()
-    path = path.united(neck)
+    if with_node:
+        path = path.united(neck)
 
     gradient = QLinearGradient(body.topLeft(), body.bottomLeft())
     gradient.setColorAt(0.0, QColor("#302F2E"))
@@ -274,6 +279,8 @@ def paint_radio_extender_surface(
     painter.setPen(QPen(QColor("#5B5551"), max(1.0, scale)))
     painter.drawPath(path)
 
+    if not with_node:
+        return
     painter.setPen(QPen(QColor("#817B76"), max(1.0, scale)))
     painter.setBrush(QColor("#242322"))
     painter.drawEllipse(circle)

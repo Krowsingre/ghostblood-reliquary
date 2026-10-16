@@ -13,13 +13,21 @@ from typing import Any, Callable
 
 from PySide6.QtCore import QThread, Signal
 
+from .release_checksums import (
+    ChecksumUnavailable,
+    checksum_from_release_assets,
+    normalize_digest,
+    unavailable_message,
+)
 from .dependency_contract import (
     assess_dependency_version,
     dependency_contract,
     require_compatible_version,
+    version_at_least,
 )
 from .profiles import ProfileStore
 from .runtime_tools import (
+    _probe_version,
     sandbox_profile_dir,
     sandbox_profile_executable,
     sandbox_storage_error,
@@ -235,7 +243,7 @@ def _yt_dlp_release(channel: str) -> ProfileRelease:
         version=_normalize_version(tag),
         tag=tag,
         download_url=url,
-        sha256=_digest_value(digest),
+        sha256=_digest_value(digest) or checksum_from_release_assets(release, "yt-dlp.exe"),
         size_bytes=size_bytes,
     )
 
@@ -277,7 +285,8 @@ def _gallery_stable_release() -> ProfileRelease:
         version=_normalize_version(tag),
         tag=tag,
         download_url=url,
-        sha256=_digest_value(digest),
+        sha256=_digest_value(digest)
+        or checksum_from_release_assets(release or {}, "gallery-dl.exe"),
         size_bytes=size_bytes,
     )
 
@@ -299,7 +308,8 @@ def _gallery_dev_release() -> ProfileRelease:
         version=tag,
         tag=tag,
         download_url=url,
-        sha256=_digest_value(digest),
+        sha256=_digest_value(digest)
+        or checksum_from_release_assets(release, "gallery-dl.exe"),
         size_bytes=size_bytes,
     )
 
@@ -318,6 +328,109 @@ def latest_profile_release(handler: str, channel: str) -> ProfileRelease:
     raise ValueError(f"Unsupported update channel: {normalized_handler}/{normalized_channel}")
 
 
+# ---------------------------------------------------------------------------
+# Bundled profile: yt-dlp ships inside the application so a first launch works
+# offline. The release build writes data/bundled/yt-dlp.exe plus yt-dlp.json
+# (version, tag and SHA-256); setup installs from it through the same checks
+# as a download.
+# ---------------------------------------------------------------------------
+
+_BUNDLED_ROOT: Path | None = None
+_BUNDLED_PREFIX = "bundled:"
+_FIRST_UPDATE_RETRY_SECONDS = 24 * 3600
+
+
+def set_bundled_profile_root(root: Path | str | None) -> None:
+    global _BUNDLED_ROOT
+    _BUNDLED_ROOT = Path(root) if root else None
+
+
+def bundled_profile_release(handler: str) -> ProfileRelease | None:
+    """Describe the copy of ``handler`` shipped with the app, if there is one."""
+    root = _BUNDLED_ROOT
+    normalized = str(handler or "").strip().lower()
+    if root is None or not normalized:
+        return None
+    try:
+        info = json.loads((root / f"{normalized}.json").read_text(encoding="utf-8"))
+        file_name = str(info.get("file") or f"{normalized}.exe")
+        executable = root / file_name
+        digest = normalize_digest(str(info.get("sha256", "")))
+        if not digest or not executable.is_file():
+            return None
+        tag = str(info.get("tag") or info.get("version") or "").strip()
+        version = _normalize_version(str(info.get("version") or tag))
+        return ProfileRelease(
+            handler=normalized,
+            channel="stable",
+            channel_label=channel_label(normalized, "stable"),
+            version=version,
+            tag=tag,
+            download_url=_BUNDLED_PREFIX + str(executable),
+            sha256=digest,
+            size_bytes=executable.stat().st_size,
+        )
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _copy_bundled_file(
+    source: Path,
+    destination: Path,
+    progress_callback: Callable[[int, int], None] | None = None,
+) -> str:
+    digest = hashlib.sha256()
+    total = source.stat().st_size
+    copied = 0
+    with source.open("rb") as reader, destination.open("wb") as writer:
+        while True:
+            chunk = reader.read(1024 * 1024)
+            if not chunk:
+                break
+            writer.write(chunk)
+            digest.update(chunk)
+            copied += len(chunk)
+            if progress_callback is not None:
+                progress_callback(copied, total)
+    try:
+        os.chmod(destination, source.stat().st_mode | 0o700)
+    except OSError:
+        pass
+    return digest.hexdigest()
+
+
+def refresh_bundled_profile(app_data: Path, handler: str = "yt-dlp") -> ProfileInstallResult | None:
+    """After a first install from the bundled copy, install a newer release.
+
+    Runs at most once a day while the installed copy is still the bundled one,
+    and never disturbs a working install: a failed update keeps the bundled copy.
+    """
+    metadata = _read_metadata(app_data, handler)
+    if not str(metadata.get("download_url", "")).startswith(_BUNDLED_PREFIX):
+        return None
+    marker = profile_runtime_dir(app_data, handler) / "first-update-check.json"
+    try:
+        last = float(json.loads(marker.read_text(encoding="utf-8")).get("checked_at", 0))
+    except (OSError, ValueError, AttributeError):
+        last = 0.0
+    if time.time() - last < _FIRST_UPDATE_RETRY_SECONDS:
+        return None
+    try:
+        marker.write_text(json.dumps({"checked_at": time.time()}), encoding="utf-8")
+    except OSError:
+        pass
+    try:
+        latest = latest_profile_release(handler, "stable")
+    except Exception:
+        return None
+    installed = probe_profile_executable(profile_executable_path(app_data, handler))
+    if not installed or not latest.version or latest.version == installed:
+        return None
+    if not version_at_least(latest.version, installed):
+        return None
+    return install_profile_release(app_data, latest, expected_size=max(0, int(latest.size_bytes)))
+
+
 def _read_metadata(app_data: Path, handler: str) -> dict[str, Any]:
     path = profile_metadata_path(app_data, handler)
     try:
@@ -331,24 +444,9 @@ def probe_profile_executable(executable: str | Path, *, timeout: float = 10.0) -
     path = str(executable)
     if not path:
         return ""
-    try:
-        completed = subprocess.run(
-            [path, "--version"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            timeout=timeout,
-            check=False,
-            creationflags=(subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0),
-        )
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    if completed.returncode != 0:
-        return ""
-    lines = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
-    if not lines:
-        return ""
-    return lines[0]
+    # Shares runtime_tools' cached probe, keyed by the file's identity, so a
+    # freshly staged or replaced executable is always probed again.
+    return _probe_version(Path(path), "--version", timeout=timeout)
 
 
 def installed_profile_state(app_data: Path, handler: str) -> InstalledProfileState:
@@ -532,24 +630,34 @@ def install_profile_release(
     staged = Path(staged_name)
     backup_created = False
     try:
+        if not normalize_digest(release.sha256):
+            raise ChecksumUnavailable(
+                unavailable_message(f"{release.handler} {release.version}")
+            )
         if progress_callback is not None:
             progress_callback("downloading", 0, max(0, int(expected_size)))
-        actual_digest = _download_file(
-            release.download_url,
-            staged,
-            expected_size=expected_size,
-            progress_callback=(
-                (lambda downloaded, total: progress_callback("downloading", downloaded, total))
-                if progress_callback is not None
-                else None
-            ),
+        report_copy = (
+            (lambda downloaded, total: progress_callback("downloading", downloaded, total))
+            if progress_callback is not None
+            else None
         )
+        if release.download_url.startswith(_BUNDLED_PREFIX):
+            actual_digest = _copy_bundled_file(
+                Path(release.download_url[len(_BUNDLED_PREFIX):]), staged, report_copy
+            )
+        else:
+            actual_digest = _download_file(
+                release.download_url,
+                staged,
+                expected_size=expected_size,
+                progress_callback=report_copy,
+            )
         if staged.stat().st_size < 64 * 1024:
             raise RuntimeError("The downloaded update is unexpectedly small.")
         if progress_callback is not None:
             final_size = staged.stat().st_size
             progress_callback("verifying", final_size, max(int(expected_size), final_size))
-        if release.sha256 and actual_digest.lower() != release.sha256.lower():
+        if actual_digest.lower() != normalize_digest(release.sha256):
             raise RuntimeError("The downloaded update failed SHA-256 verification.")
 
         program_version = probe_profile_executable(staged, timeout=20.0)

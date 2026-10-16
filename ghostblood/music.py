@@ -4,13 +4,7 @@ import re
 from pathlib import Path
 from time import monotonic
 
-try:
-    from mutagen.id3 import ID3, ID3NoHeaderError
-except ImportError:  # Graceful fallback for source-only environments.
-    ID3 = None  # type: ignore[assignment]
-
-    class ID3NoHeaderError(Exception):
-        pass
+from .id3_reader import ID3NoHeaderError, read_id3_text_frames
 
 from PySide6.QtCore import QRectF, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
@@ -32,27 +26,19 @@ def _filename_title(path: Path) -> str:
 def _track_metadata(path: Path) -> tuple[int | None, str]:
     """Read the embedded numeric track number and title, with safe fallbacks."""
     fallback = _filename_title(path)
-    if ID3 is None:
-        return None, fallback
     try:
-        tags = ID3(path)
+        tags = read_id3_text_frames(path)
     except (OSError, ID3NoHeaderError, ValueError):
         return None, fallback
 
-    title = fallback
-    title_frames = tags.getall("TIT2")
-    if title_frames:
-        candidate = str(title_frames[0]).strip()
-        if candidate:
-            title = candidate
+    title = tags.get("TIT2") or fallback
 
     number: int | None = None
-    track_frames = tags.getall("TRCK")
-    if track_frames:
-        raw = str(track_frames[0]).split("/", 1)[0].strip()
+    raw = tags.get("TRCK", "").split("/", 1)[0].strip()
+    if raw:
         try:
             parsed = int(raw)
-        except (TypeError, ValueError):
+        except ValueError:
             parsed = 0
         if parsed > 0:
             number = parsed
@@ -266,7 +252,96 @@ class MusicTitleMarquee(QWidget):
 
 
 
-class MusicMiniPlayer(QWidget):
+class MiniBarBase(QWidget):
+    """The compact dark bar shared by the music player and the queue display.
+
+    Previous and Next sections flank a centre title area. Subclasses supply the
+    three buttons and the scrolling title; this class owns only the look.
+    """
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._scale = 1.0
+        self._texture = QPixmap()
+
+    def set_texture(self, texture_path: Path) -> None:
+        self._texture = QPixmap(str(texture_path))
+        self.update()
+
+    def _layout_bar(self, scale: float, previous_button, center_button, next_button, marquee) -> None:
+        self._scale = max(0.5, float(scale))
+        bar_height = max(1, self.height())
+        side_width = _scaled(92, self._scale)
+        side_width = min(side_width, max(1, self.width() // 3))
+        center_x = side_width
+        center_width = max(1, self.width() - side_width * 2)
+
+        previous_button.setGeometry(0, 0, side_width, bar_height)
+        center_button.setGeometry(center_x, 0, center_width, bar_height)
+        next_button.setGeometry(center_x + center_width, 0, side_width, bar_height)
+        for button in (previous_button, center_button, next_button):
+            button.set_visual_scale(self._scale)
+            button.set_text_visible(False)
+
+        marquee_inset = _scaled(14, self._scale)
+        marquee.setGeometry(
+            center_x + marquee_inset,
+            _scaled(4, self._scale),
+            max(1, center_width - marquee_inset * 2),
+            max(1, bar_height - _scaled(8, self._scale)),
+        )
+        marquee.set_visual_scale(self._scale)
+        marquee.raise_()
+        center_button.raise_()
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        rect = QRectF(0.8, 0.8, self.width() - 1.6, self.height() - 1.6)
+        radius = max(6.0, 8.0 * self._scale)
+        path = QPainterPath()
+        path.addRoundedRect(rect, radius, radius)
+        gradient = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+        gradient.setColorAt(0.0, QColor("#302F2E"))
+        gradient.setColorAt(0.52, QColor("#282726"))
+        gradient.setColorAt(1.0, QColor("#1F1F1E"))
+        painter.fillPath(path, QBrush(gradient))
+        if not self._texture.isNull():
+            painter.save()
+            painter.setClipPath(path)
+            painter.setOpacity(0.20)
+            painter.drawTiledPixmap(rect.toRect(), self._texture)
+            painter.restore()
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor("#5B5551"), max(1.0, self._scale)))
+        painter.drawPath(path)
+
+        side_width = _scaled(92, self._scale)
+        side_width = min(side_width, max(1, self.width() // 3))
+        separator_pen = QPen(QColor(112, 105, 99, 155), max(1.0, self._scale))
+        painter.setPen(separator_pen)
+        top = _scaled(7, self._scale)
+        bottom = self.height() - _scaled(7, self._scale)
+        painter.drawLine(side_width, top, side_width, bottom)
+        painter.drawLine(self.width() - side_width, top, self.width() - side_width, bottom)
+
+        accent = QColor("#8E3431")
+        painter.setPen(QPen(accent, max(1.0, self._scale)))
+        cy = round(self.height() / 2.0)
+        for x, direction in (
+            (round(side_width / 2.0), 1),
+            (self.width() - round(side_width / 2.0), -1),
+        ):
+            arm = _scaled(9, self._scale)
+            painter.drawLine(x, cy, x + direction * arm, cy)
+            diamond = _scaled(3, self._scale)
+            painter.drawLine(x, cy - diamond, x + direction * diamond, cy)
+            painter.drawLine(x + direction * diamond, cy, x, cy + diamond)
+
+
+class MusicMiniPlayer(MiniBarBase):
     """Password-unlocked, title-forward player for the packaged Reliquary OST.
 
     The visible interface uses one compact bar: icon-only Previous and Next
@@ -340,10 +415,6 @@ class MusicMiniPlayer(QWidget):
         path = self._tracks[self._current_index % len(self._tracks)]
         return self._track_titles.get(path, _filename_title(path))
 
-    def set_texture(self, texture_path: Path) -> None:
-        self._texture = QPixmap(str(texture_path))
-        self.update()
-
     def set_ost_root(self, ost_root: Path) -> None:
         try:
             candidates = [
@@ -377,31 +448,13 @@ class MusicMiniPlayer(QWidget):
         self._sync_controls()
 
     def apply_scale(self, scale: float) -> None:
-        self._scale = max(0.5, float(scale))
-        bar_height = max(1, self.height())
-        side_width = _scaled(92, self._scale)
-        side_width = min(side_width, max(1, self.width() // 3))
-        center_x = side_width
-        center_width = max(1, self.width() - side_width * 2)
-
-        self.previous_button.setGeometry(0, 0, side_width, bar_height)
-        self.play_button.setGeometry(center_x, 0, center_width, bar_height)
-        self.next_button.setGeometry(center_x + center_width, 0, side_width, bar_height)
-        for button in (self.previous_button, self.play_button, self.next_button):
-            button.set_visual_scale(self._scale)
-            button.set_text_visible(False)
-
-        marquee_inset = _scaled(14, self._scale)
-        self.track_marquee.setGeometry(
-            center_x + marquee_inset,
-            _scaled(4, self._scale),
-            max(1, center_width - marquee_inset * 2),
-            max(1, bar_height - _scaled(8, self._scale)),
+        self._layout_bar(
+            scale,
+            self.previous_button,
+            self.play_button,
+            self.next_button,
+            self.track_marquee,
         )
-        self.track_marquee.set_visual_scale(self._scale)
-        self.track_marquee.raise_()
-        self.play_button.raise_()
-        self.update()
 
     def marquee_bar_rect(self) -> QRectF:
         return QRectF(0.0, 0.0, float(self.width()), float(self.height()))
@@ -560,48 +613,51 @@ class MusicMiniPlayer(QWidget):
         self.track_marquee.set_progress(0.0)
         self.player.setSource(QUrl())
 
-    def paintEvent(self, _event) -> None:
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
-        rect = QRectF(0.8, 0.8, self.width() - 1.6, self.height() - 1.6)
-        radius = max(6.0, 8.0 * self._scale)
-        path = QPainterPath()
-        path.addRoundedRect(rect, radius, radius)
-        gradient = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-        gradient.setColorAt(0.0, QColor("#302F2E"))
-        gradient.setColorAt(0.52, QColor("#282726"))
-        gradient.setColorAt(1.0, QColor("#1F1F1E"))
-        painter.fillPath(path, QBrush(gradient))
-        if not self._texture.isNull():
-            painter.save()
-            painter.setClipPath(path)
-            painter.setOpacity(0.20)
-            painter.drawTiledPixmap(rect.toRect(), self._texture)
-            painter.restore()
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.setPen(QPen(QColor("#5B5551"), max(1.0, self._scale)))
-        painter.drawPath(path)
+class QueueMiniBar(MiniBarBase):
+    """The download queue shown in the music bar's place.
 
-        side_width = _scaled(92, self._scale)
-        side_width = min(side_width, max(1, self.width() // 3))
-        separator_pen = QPen(QColor(112, 105, 99, 155), max(1.0, self._scale))
-        painter.setPen(separator_pen)
-        top = _scaled(7, self._scale)
-        bottom = self.height() - _scaled(7, self._scale)
-        painter.drawLine(side_width, top, side_width, bottom)
-        painter.drawLine(self.width() - side_width, top, self.width() - side_width, bottom)
+    It reuses the bar's look and controls: Previous and Next browse the queued
+    items, the title scrolls "2 of 3 - title - status", and pressing the title
+    removes the shown item while it is still waiting.
+    """
 
-        accent = QColor("#8E3431")
-        painter.setPen(QPen(accent, max(1.0, self._scale)))
-        cy = round(self.height() / 2.0)
-        for x, direction in (
-            (round(side_width / 2.0), 1),
-            (self.width() - round(side_width / 2.0), -1),
-        ):
-            arm = _scaled(9, self._scale)
-            painter.drawLine(x, cy, x + direction * arm, cy)
-            diamond = _scaled(3, self._scale)
-            painter.drawLine(x, cy - diamond, x + direction * diamond, cy)
-            painter.drawLine(x + direction * diamond, cy, x, cy + diamond)
+    previous_requested = Signal()
+    next_requested = Signal()
+    remove_requested = Signal()
 
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("QueueMiniBar")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.previous_button = MusicControlButton(MusicControlButton.PREVIOUS, self)
+        self.title_button = MusicControlButton(MusicControlButton.PLAY_PAUSE, self)
+        self.next_button = MusicControlButton(MusicControlButton.NEXT, self)
+        for button in (self.previous_button, self.title_button, self.next_button):
+            button.set_text_visible(False)
+        self.track_marquee = MusicTitleMarquee(self)
+        self.previous_button.setToolTip("Previous in queue")
+        self.next_button.setToolTip("Next in queue")
+        self.previous_button.clicked.connect(self.previous_requested.emit)
+        self.next_button.clicked.connect(self.next_requested.emit)
+        self.title_button.clicked.connect(self.remove_requested.emit)
+
+    def set_entry(self, text: str, *, removable: bool, browsable: bool) -> None:
+        self.track_marquee.set_text(text)
+        self.title_button.setEnabled(removable)
+        self.title_button.setToolTip("Remove from queue" if removable else "")
+        self.title_button.setCursor(
+            Qt.CursorShape.PointingHandCursor if removable else Qt.CursorShape.ArrowCursor
+        )
+        self.previous_button.setEnabled(browsable)
+        self.next_button.setEnabled(browsable)
+
+    def apply_scale(self, scale: float) -> None:
+        self._layout_bar(
+            scale,
+            self.previous_button,
+            self.title_button,
+            self.next_button,
+            self.track_marquee,
+        )

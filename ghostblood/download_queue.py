@@ -9,6 +9,9 @@ QUEUE_STATUSES = frozenset(
 )
 
 
+QUALITY_LEVELS = ("Lowest", "Low", "Medium", "High", "Highest")
+
+
 @dataclass
 class QueueItem:
     url: str
@@ -38,6 +41,12 @@ class QueueItem:
     status: str = "waiting"
     output_path: str = ""
     error: str = ""
+    # Optional quality chosen for this one video (for example in Preview). Empty
+    # means the queue-wide quality applies.
+    quality: str = ""
+    # Optional folder chosen for this one item in the location step. Empty means
+    # the queue's destination.
+    destination: str = ""
 
     def __post_init__(self) -> None:
         self.url = str(self.url or "").strip()
@@ -66,6 +75,10 @@ class QueueItem:
         self.source_type = str(self.source_type or "queue").strip() or "queue"
         self.output_path = str(self.output_path or "").strip()
         self.error = str(self.error or "").strip()
+        self.quality = str(self.quality or "").strip()
+        self.destination = str(self.destination or "").strip()
+        if self.quality not in QUALITY_LEVELS:
+            self.quality = ""
         self.set_status(self.status)
 
     def set_status(self, status: str) -> None:
@@ -101,6 +114,7 @@ class QueueItem:
             "status": self.status,
             "output_path": self.output_path,
             "error": self.error,
+            "quality": self.quality,
         }
 
 
@@ -130,7 +144,8 @@ class QueueRun:
         return None if self.finished else self.items[self.index]
 
     def destination_for(self, item: QueueItem) -> Path:
-        return self.destination / item.folder_name if item.folder_name else self.destination
+        base = Path(item.destination) if item.destination else self.destination
+        return base / item.folder_name if item.folder_name else base
 
     def mark_current(self, status: str) -> QueueItem | None:
         item = self.current
@@ -161,4 +176,4 @@ class QueueRun:
         if item_percent is None or not self.items:
             return None
         bounded = max(0.0, min(100.0, float(item_percent)))
-        return (self.index + bounded / 100.0) / self.total * 100.0
+        return min(100.0, (self.index + bounded / 100.0) / self.total * 100.0)

@@ -4,6 +4,7 @@ import re
 import shutil
 from dataclasses import replace
 from pathlib import Path
+from urllib.parse import urlparse
 
 from PySide6.QtCore import QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
@@ -11,8 +12,10 @@ from PySide6.QtWidgets import QFileDialog, QInputDialog, QMessageBox
 
 from .acceleration import ACCELERATION_LEVELS
 from .config import APP_NAME
+from .diagnostics import attempt_started, failure_line, resolution_lines
 from .dialogs import CustomRedownloadDialog
 from .download_queue import QueueItem, QueueRun
+from .parallel_queue import MAX_PARALLEL, ParallelPlan, looks_throttled, partial_key, source_host
 from .download_location import DownloadLocationPlan, safe_output_component
 from .downloader import (
     DownloadFailureKind, DownloadRequest, DownloadResult, DownloadWorker, ProgressUpdate, SourceInspector,
@@ -22,7 +25,11 @@ from .downloader import (
 )
 from .maintenance import clear_disposable_cache, disposable_cache_usage
 from .profiles import is_probable_url
-from .source_resolver import ResolvedSource
+from .signin_worker import SignInWorker
+from .site_login import Outcome, installed_cookie_browsers
+from .site_sessions import browser_cookie_source, set_browser_cookie_source
+from .preview_stream import PreviewInput, PreviewResolution
+from .source_resolver import ResolutionState, ResolvedSource
 from .media_capabilities import compatibility_error, media_capability_decision
 from .execution_plan import (
     PlanningError,
@@ -32,6 +39,144 @@ from .execution_plan import (
 )
 
 _PASSCODE_TRIGGER = "password"
+
+
+
+def _format_duration(seconds: object) -> str:
+    try:
+        total = int(round(float(seconds)))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return ""
+    if total <= 0:
+        return ""
+    hours, rest = divmod(total, 3600)
+    minutes, secs = divmod(rest, 60)
+    return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes}:{secs:02d}"
+
+
+def chosen_video_note(result: ResolvedSource) -> str:
+    """Say which video was picked when a page holds several.
+
+    Until Ghostblood has a choose-a-video step, the longest known video is
+    downloaded; the user is told so instead of finding out afterward.
+    """
+    candidates = tuple(result.target_candidates or ())
+    if not result.requires_target_selection or len(candidates) < 2:
+        return ""
+    chosen_url = str(result.resolved_url or "")
+    chosen = next(
+        (item for item in candidates if str(item.get("url") or "") == chosen_url),
+        candidates[0],
+    )
+    title = " ".join(
+        str(
+            chosen.get("title")
+            or (chosen.get("metadata") or {}).get("title")
+            or result.media_title
+            or ""
+        ).split()
+    )
+    duration = _format_duration(chosen.get("duration_seconds"))
+    label = title or "the longest video"
+    if title and duration:
+        label = f"{title} ({duration})"
+    elif duration:
+        label = f"{label} ({duration})"
+    return f"{len(candidates)} videos on this page. Downloading {label}."
+
+_DIRECT_KINDS = {"direct-media", "hls", "dash"}
+
+
+def snatch_needs_confirmation(result: ResolvedSource) -> bool:
+    """True when Ghostblood found media on a page the user did not name directly.
+
+    A recognised site (yt-dlp or gallery-dl) is trusted. Media lifted out of an
+    ordinary web page, or several distinct files found on one page, is shown to
+    the user first. A pasted direct media URL resolves with no failed attempts
+    before it, so it never asks.
+    """
+    if not result.success:
+        return False
+    candidates = tuple(result.target_candidates or ())
+    if result.requires_target_selection and len(candidates) > 1:
+        return True
+    return result.method in _DIRECT_KINDS and bool(result.diagnostics)
+
+
+def _snatch_title(result: ResolvedSource, descriptor: dict | None = None) -> str:
+    descriptor = descriptor or {}
+    title = " ".join(str(descriptor.get("title") or result.media_title or "").split())
+    if title:
+        return title
+    url = str(descriptor.get("url") or result.resolved_url or result.original_url)
+    return url.rstrip("/").rsplit("/", 1)[-1].split("?", 1)[0] or url
+
+
+def snatch_variants(result: ResolvedSource) -> list[tuple[str, ResolvedSource]]:
+    """One (title, single-target ResolvedSource) per file found on the page."""
+    candidates = tuple(result.target_candidates or ())
+    single = replace(result, target_candidates=(), requires_target_selection=False)
+    if not (result.requires_target_selection and len(candidates) > 1):
+        return [(_snatch_title(result), single)]
+    variants: list[tuple[str, ResolvedSource]] = []
+    for descriptor in candidates:
+        descriptor = dict(descriptor)
+        url = str(descriptor.get("url") or "").strip()
+        if not url:
+            continue
+        title = _snatch_title(result, descriptor)
+        if url == str(result.resolved_url or ""):
+            variants.append((title, single))
+            continue
+        variants.append(
+            (
+                title,
+                replace(
+                    single,
+                    resolved_url=url,
+                    method=str(descriptor.get("method") or result.method),
+                    protocol=str(descriptor.get("protocol") or result.protocol),
+                    media_title=title,
+                    media_items=(
+                        {
+                            "url": url,
+                            "direct": True,
+                            "metadata": dict(descriptor.get("metadata") or {}),
+                        },
+                    ),
+                    entries=(),
+                    request_headers=tuple(descriptor.get("request_headers") or result.request_headers),
+                    cookie_file=str(descriptor.get("cookie_file") or result.cookie_file),
+                    temporary_source=bool(descriptor.get("temporary_source", result.temporary_source)),
+                    available_formats=tuple(descriptor.get("available_formats") or result.available_formats),
+                    has_audio=descriptor.get("has_audio", result.has_audio),
+                    has_video=descriptor.get("has_video", result.has_video),
+                ),
+            )
+        )
+    return variants or [(_snatch_title(result), single)]
+
+
+def snatch_preview_resolution(variant: ResolvedSource, mode: str, title: str) -> PreviewResolution:
+    """Preview the exact file that was found, with the headers it needs."""
+    url = str(variant.resolved_url or variant.original_url)
+    audio_only = variant.has_video is False
+    return PreviewResolution(
+        inputs=(
+            PreviewInput(
+                url=url,
+                headers=dict(variant.request_headers),
+                has_video=variant.has_video is not False,
+                has_audio=variant.has_audio is not False,
+            ),
+        ),
+        mode="audio" if (mode == "audio" or audio_only) else "video",
+        profile_id=variant.profile_id,
+        profile_name=variant.profile_name,
+        is_live=bool(variant.is_live),
+        title=title,
+        source_url=variant.original_url,
+    )
 
 
 class DownloadWorkflowMixin:
@@ -226,12 +371,16 @@ class DownloadWorkflowMixin:
         )  # type: ignore[attr-defined]
         self._launch_download_worker(refreshed)
 
-    def _show_download_complete_actions(self, output_path: str) -> None:
+    def _show_download_complete_actions(
+        self, output_path: str, *, heading: str = "", detail: str = ""
+    ) -> None:
         path = Path(output_path)
         if not path.exists():
             return
         self.show_home()
-        self.pages["home"].show_download_complete(path)  # type: ignore[attr-defined]
+        self.pages["home"].show_download_complete(  # type: ignore[attr-defined]
+            path, heading=heading, detail=detail
+        )
 
     def _handle_download_complete_action(self, action: str, output_path: str) -> None:
         path = Path(output_path)
@@ -240,6 +389,9 @@ class DownloadWorkflowMixin:
             self._open_in_ghostblood(path)
         elif chosen == "external" and path.is_file():
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+        elif chosen == "send":
+            paths = [Path(p) for p in getattr(self, "_completion_paths", [])] or [path]
+            self._choose_send_target(paths)
         elif chosen == "folder":
             folder = path if path.is_dir() else path.parent
             if folder.exists():
@@ -380,11 +532,13 @@ class DownloadWorkflowMixin:
         preview_active = self.preview_worker is not None and self.preview_worker.isRunning()
         return worker_active or inspector_active or preview_active
 
-    def _choose_download_quality(self) -> str | None:
+    def _default_download_quality(self) -> str:
         default = str(self.settings.value("downloads/default_quality", "Highest"))
+        return default if default in ("Lowest", "Low", "Medium", "High", "Highest") else "Highest"
+
+    def _choose_download_quality(self) -> str | None:
+        default = self._default_download_quality()
         choices = ["Lowest", "Low", "Medium", "High", "Highest"]
-        if default not in choices:
-            default = "Highest"
         confirm = self.settings.value("downloads/ask_quality", False, type=bool)
         if not confirm:
             return default
@@ -399,11 +553,21 @@ class DownloadWorkflowMixin:
         return str(selected) if accepted else None
 
     def _inspect_download_sources(self, urls: list[str]) -> None:
+        self._attempt_serial = getattr(self, "_attempt_serial", 0) + 1
+        self._attempt_id = f"d{self._attempt_serial}"
+        self._append_message_log(
+            attempt_started(
+                self._attempt_id,
+                self.pages["home"].media_mode(),  # type: ignore[attr-defined]
+                list(urls),
+            )
+        )
         self._inspection_urls = list(urls)
         self._inspection_index = 0
         self._inspection_items = []
         self._inspection_profiles = []
         self._inspection_titles = []
+        self._inspection_notes = []
         self._set_download_controls(False)
         home = self.pages["home"]
         home.begin_progress("Probing beyond the veil")  # type: ignore[attr-defined]
@@ -434,6 +598,101 @@ class DownloadWorkflowMixin:
         self.source_inspector = inspector
         inspector.start()
 
+    # ----- confirm-and-pick for media found on a page -----------------------
+
+    def _begin_snatch_confirmation(self, source_url: str, result: ResolvedSource) -> None:
+        variants = snatch_variants(result)
+        mode = self.pages["home"].media_mode()  # type: ignore[attr-defined]
+        self._snatch = {
+            "source_url": source_url,
+            "variants": variants,
+            "mode": mode,
+        }
+        self._append_message_log(
+            f"[{getattr(self, '_attempt_id', 'd0')}] Found {len(variants)} file(s) on a page; asking the user to confirm."
+        )
+        page = self.preview_page
+        self._cancel_preview_worker()  # type: ignore[attr-defined]
+        self._stop_preview_stream()  # type: ignore[attr-defined]
+        page.clear_media()  # type: ignore[attr-defined]
+        self._preview_items = [(title, str(v.resolved_url or v.original_url)) for title, v in variants]
+        self._preview_index = 0
+        self._preview_context = "snatch"
+        self._preview_media_mode = mode
+        self._preview_overrides = {}
+        self._sync_preview_preferences()  # type: ignore[attr-defined]
+        if self._current_page_id != "preview":
+            self.show_page("preview", remember=True)
+        page.set_snatch_mode(True)  # type: ignore[attr-defined]
+        page.set_queue([title for title, _v in variants], 0, "Highest")  # type: ignore[attr-defined]
+        self._play_snatch_item(0)
+
+    def _play_snatch_item(self, index: int) -> None:
+        snatch = getattr(self, "_snatch", None)
+        if snatch is None or not 0 <= index < len(snatch["variants"]):
+            return
+        self._cancel_preview_worker()  # type: ignore[attr-defined]
+        self._stop_preview_stream()  # type: ignore[attr-defined]
+        self._preview_index = index
+        self._preview_start_ms = 0
+        page = self.preview_page
+        page.clear_media()  # type: ignore[attr-defined]
+        title, variant = snatch["variants"][index]
+        resolution = snatch_preview_resolution(variant, snatch["mode"], title)
+        self._preview_resolved(resolution, self._preview_token)  # type: ignore[attr-defined]
+
+    def _finish_snatch(self, download_all: bool, index: int) -> None:
+        snatch = self._snatch
+        self._snatch = None
+        variants = snatch["variants"]
+        chosen = variants if download_all else [variants[index]]
+        self._cancel_preview_worker()  # type: ignore[attr-defined]
+        self._stop_preview_stream()  # type: ignore[attr-defined]
+        self.preview_page.clear_media()  # type: ignore[attr-defined]
+        self.preview_page.set_snatch_mode(False)  # type: ignore[attr-defined]
+        self.show_home()
+        try:
+            items = [
+                item
+                for _title, variant in chosen
+                for item in queue_items_from_source(variant)
+            ]
+        except PlanningError as exc:
+            self._reset_source_inspection()
+            self._show_target_not_found(str(exc))
+            return
+        names = [variant.profile_name for _t, variant in chosen if variant.profile_name]
+        for name in names:
+            if name not in self._inspection_profiles:
+                self._inspection_profiles.append(name)
+        if len(chosen) > 1:
+            self._inspection_titles.append(f"{len(chosen)} files from one page")
+        self._append_message_log(
+            f"[{getattr(self, '_attempt_id', 'd0')}] User confirmed {len(items)} found file(s)."
+        )
+        self._inspection_items.extend(items)
+        self._inspection_index += 1
+        QTimer.singleShot(0, self._inspect_next_download_source)
+
+    def _decline_snatch(self, *, navigate: bool = True) -> None:
+        if getattr(self, "_snatch", None) is None:
+            return
+        self._snatch = None
+        self._cancel_preview_worker()  # type: ignore[attr-defined]
+        self._stop_preview_stream()  # type: ignore[attr-defined]
+        self.preview_page.clear_media()  # type: ignore[attr-defined]
+        self.preview_page.set_snatch_mode(False)  # type: ignore[attr-defined]
+        self._reset_source_inspection()
+        self._append_message_log(
+            f"[{getattr(self, '_attempt_id', 'd0')}] User declined the file found on the page."
+        )
+        if navigate and self._current_page_id == "preview":
+            self.show_home()
+        self._set_download_controls(False)
+        self.pages["home"].request_progress_acknowledgement(  # type: ignore[attr-defined]
+            "That was not the file you wanted.", self._acknowledge_target_not_found
+        )
+
     def _show_target_not_found(self, detail: str = "") -> None:
         """Hold source/planning failure in Home until the user acknowledges it."""
         if detail:
@@ -456,9 +715,13 @@ class DownloadWorkflowMixin:
     ) -> None:
         home = self.pages["home"]
         self.source_inspector = None
+        for line in resolution_lines(getattr(self, "_attempt_id", "d0"), source_url, result):
+            self._append_message_log(line)
 
         if not result.success:
             message = result.error or f"{APP_NAME} could not inspect this URL."
+            if self._offer_sign_in(source_url, result):
+                return
             self._reset_source_inspection()
             if result.error == "Inspection cancelled.":
                 self._set_download_controls(True)
@@ -467,6 +730,150 @@ class DownloadWorkflowMixin:
                 self._show_target_not_found(message)
             return
 
+        if snatch_needs_confirmation(result):
+            self._begin_snatch_confirmation(source_url, result)
+            return
+
+        self._accept_inspection_result(source_url, result)
+
+    # ----- signing in to sites that need it (hidden browser, nothing stored) ----
+
+    def _offer_sign_in(self, source_url: str, result: ResolvedSource) -> bool:
+        """Turn the function bar into the sign-in card when a site needs a login."""
+        if getattr(result, "state", None) != ResolutionState.AUTHENTICATION_REQUIRED:
+            return False
+        tried = getattr(self, "_signin_tried", None)
+        if tried is None:
+            tried = self._signin_tried = set()
+        host = (urlparse(source_url).hostname or "").casefold()
+        if host.startswith("www."):
+            host = host[4:]
+        if source_url in tried:
+            # Signed in (or used the browser's sign-in) and still refused.
+            used_browser = browser_cookie_source()
+            set_browser_cookie_source("")
+            tried.discard(source_url)
+            if used_browser:
+                name = used_browser.title()
+                self._signin_card_message = (
+                    f"{name} did not give access to {host or 'this site'}. Make sure you are "
+                    f"signed in there, close {name} and try again, pick another browser, "
+                    "or type your details instead."
+                )
+            else:
+                self._reset_source_inspection()
+                self._show_target_not_found(
+                    f"Signed in, but {host or 'the site'} still would not give access."
+                )
+                return True
+        self._signin_url = source_url
+        self._signin_urls = list(self._inspection_urls)
+        self._append_message_log(
+            f"[{getattr(self, '_attempt_id', 'd0')}] {host or 'The site'} needs a sign-in; asking the user."
+        )
+        home = self.pages["home"]
+        home.end_progress("Ready")  # type: ignore[attr-defined]
+        browsers = installed_cookie_browsers()
+        home.show_sign_in(  # type: ignore[attr-defined]
+            host or "this site", getattr(self, "_signin_card_message", ""), browsers,
+            browsers[0] if browsers else "",
+        )
+        self._signin_card_message = ""
+        return True
+
+    def _sign_in_submitted(self, username: str, password: str) -> None:
+        worker = getattr(self, "_signin_worker", None)
+        if worker is not None and worker.isRunning():
+            return
+        home = self.pages["home"]
+        worker = SignInWorker(self._signin_url, username, password, self)
+        worker.status_changed.connect(lambda text: home.sign_in.show_busy(text))  # type: ignore[attr-defined]
+        worker.code_needed.connect(lambda prompt: home.sign_in.ask_code(prompt))  # type: ignore[attr-defined]
+        worker.finished_result.connect(self._sign_in_finished)
+        worker.finished.connect(worker.deleteLater)
+        self._signin_worker = worker
+        home.sign_in.show_busy("Starting a hidden browser")  # type: ignore[attr-defined]
+        worker.start()
+
+    def _sign_in_code_submitted(self, code: str) -> None:
+        worker = getattr(self, "_signin_worker", None)
+        if worker is not None:
+            self.pages["home"].sign_in.show_busy("Checking the code")  # type: ignore[attr-defined]
+            worker.provide_code(code)
+
+    def _sign_in_finished(self, result) -> None:
+        self._signin_worker = None
+        home = self.pages["home"]
+        log = f"[{getattr(self, '_attempt_id', 'd0')}] Sign-in finished: {result.outcome.value}"
+        if result.heading:
+            log += f" (page said: {result.heading[:80]})"
+        self._append_message_log(log)
+        if result.outcome is Outcome.CANCELLED:
+            return
+        if result.outcome is Outcome.SIGNED_IN:
+            self.site_session_store.add_browser_cookies(result.cookies)
+            self._signin_tried.add(self._signin_url)
+            urls = list(self._signin_urls)
+            home.hide_sign_in(on_finished=lambda: self._inspect_download_sources(urls))  # type: ignore[attr-defined]
+            return
+        messages = {
+            Outcome.WRONG_CREDENTIALS: "The site did not accept that username and password.",
+            Outcome.WAITING_APPROVAL: "Nobody approved the sign-in in time. Try again.",
+            Outcome.CAPTCHA: (
+                "The site asked for a captcha, which a hidden browser cannot answer. "
+                "Try \"Use my browser's sign-in\"."
+            ),
+            Outcome.PASSKEY_ONLY: (
+                "This account only offers a passkey or fingerprint sign-in. "
+                "Try \"Use my browser's sign-in\"."
+            ),
+            Outcome.UNSUPPORTED: (
+                "The site asked for something Ghostblood cannot fill in"
+                + (f" (\"{result.heading[:40]}\")." if result.heading else ".")
+            ),
+            Outcome.NO_BROWSER: (
+                "Edge or Chrome is needed to sign in here. Try \"Use my browser's sign-in\"."
+            ),
+            Outcome.ERROR: "The sign-in did not finish. Try again.",
+        }
+        home.sign_in.show_error(  # type: ignore[attr-defined]
+            messages.get(result.outcome, "The sign-in did not finish.")
+        )
+
+    def _sign_in_use_browser(self, browser: str = "") -> None:
+        home = self.pages["home"]
+        browsers = installed_cookie_browsers()
+        if not browsers:
+            home.sign_in.show_error("No supported browser was found on this computer.")  # type: ignore[attr-defined]
+            return
+        choice = browser if browser in browsers else browsers[0]
+        set_browser_cookie_source(choice)
+        self._signin_tried.add(self._signin_url)
+        self._append_message_log(
+            f"[{getattr(self, '_attempt_id', 'd0')}] Using the sign-in of {choice} for this run."
+        )
+        urls = list(self._signin_urls)
+        home.hide_sign_in(on_finished=lambda: self._inspect_download_sources(urls))  # type: ignore[attr-defined]
+
+    def _sign_in_cancelled(self) -> None:
+        worker = getattr(self, "_signin_worker", None)
+        if worker is not None:
+            worker.cancel()
+        self._signin_worker = None
+        self._reset_source_inspection()
+        home = self.pages["home"]
+        home.hide_sign_in(  # type: ignore[attr-defined]
+            on_finished=lambda: (
+                self._set_download_controls(True),
+                home.end_progress("Ready"),  # type: ignore[attr-defined]
+            )
+        )
+
+    def cancel_sign_in(self) -> None:
+        self._sign_in_cancelled()
+
+    def _accept_inspection_result(self, source_url: str, result: ResolvedSource) -> None:
+        home = self.pages["home"]
         if result.profile_name and result.profile_name not in self._inspection_profiles:
             self._inspection_profiles.append(result.profile_name)
 
@@ -481,6 +888,9 @@ class DownloadWorkflowMixin:
         source_title = str(result.source_title or result.media_title or "").strip()
         if len(resolved_items) > 1 and source_title:
             self._inspection_titles.append(source_title)
+        note = chosen_video_note(result)
+        if note:
+            self._inspection_notes.append(note)
         self._inspection_items.extend(resolved_items)
         home.set_live_source(
             source_url, any(item.is_live for item in resolved_items)
@@ -495,6 +905,7 @@ class DownloadWorkflowMixin:
         items = list(self._inspection_items)
         profiles = list(self._inspection_profiles)
         titles = list(self._inspection_titles)
+        notes = list(self._inspection_notes)
         self._reset_source_inspection()
 
         if not items:
@@ -509,9 +920,15 @@ class DownloadWorkflowMixin:
         profile_name = ", ".join(profiles)
         entries = [item.to_display_dict() for item in items]
         home.set_download_queue(urls, queue_name, profile_name, entries)  # type: ignore[attr-defined]
-        home.finish_progress_notice("Host signature confirmed.", display_ms=700)  # type: ignore[attr-defined]
+        if notes:
+            # Name the chosen video before the next step replaces the message.
+            home.finish_progress_notice(" ".join(notes[:1]), display_ms=2600)  # type: ignore[attr-defined]
+            ready_delay = 2600
+        else:
+            home.finish_progress_notice("Host signature confirmed.", display_ms=700)  # type: ignore[attr-defined]
+            ready_delay = 450
         QTimer.singleShot(
-            450,
+            ready_delay,
             lambda prepared=entries, name=queue_name: self._source_inspection_ready(
                 prepared, name
             ),
@@ -529,6 +946,7 @@ class DownloadWorkflowMixin:
         self._inspection_items = []
         self._inspection_profiles = []
         self._inspection_titles = []
+        self._inspection_notes = []
 
     def _begin_queue_setup(
         self,
@@ -671,6 +1089,33 @@ class DownloadWorkflowMixin:
             resolver_profile_name=profile_name,
         )
 
+    def _download_location_plans(self) -> list[DownloadLocationPlan]:
+        """One plan per queued item, so each can be named and placed separately."""
+        destination = self._default_download_destination()
+        plans: list[DownloadLocationPlan] = []
+        for item in self._pending_queue_items:
+            detected = str(item.artist_name or "").strip()
+            plans.append(
+                DownloadLocationPlan(
+                    source_url=str(item.source_url or item.url).strip(),
+                    media_mode=self._pending_download_mode,
+                    destination_directory=Path(item.destination).expanduser()
+                    if item.destination
+                    else destination,
+                    queue_name=self._pending_queue_name,
+                    item_count=1,
+                    resolved_title=str(item.title or "").strip(),
+                    detected_artist=detected,
+                    artist_information_missing=not bool(detected),
+                    original_filename=str(item.title or "").strip(),
+                    artist_name=str(item.artist_override or item.artist_name or "").strip(),
+                    filename=str(item.filename_override or item.title or "").strip(),
+                    resolver_profile_id=str(item.resolver_profile_id or "").strip(),
+                    resolver_profile_name=str(item.resolver_profile_name or "").strip(),
+                )
+            )
+        return plans
+
     def _download_quality_selected(self, quality: str) -> None:
         if not self._pending_queue_items:
             return
@@ -683,12 +1128,58 @@ class DownloadWorkflowMixin:
         # Location confirmation is a required stage of the normal download
         # pipeline. Transfer one coherent plan into the location state instead
         # of reconstructing destination, artist, and filename independently.
-        plan = self._download_location_plan()
         home = self.pages["home"]
+        if len(self._pending_queue_items) > 1:
+            home.begin_download_location_step(  # type: ignore[attr-defined]
+                self._download_location_plans()
+            )
+            return
+        plan = self._download_location_plan()
         home.begin_download_location_step(plan)  # type: ignore[attr-defined]
+
+    def _download_item_locations_selected(self, plans: list[DownloadLocationPlan]) -> None:
+        """Apply one confirmed plan per queued item: its folder, artist and name."""
+        items = self._pending_queue_items
+        if len(plans) != len(items) or any(
+            not isinstance(plan, DownloadLocationPlan) for plan in plans
+        ):
+            self._post_download_failure(
+                "The download queue changed while the location state was open."
+            )
+            self._cancel_inline_download_setup()
+            return
+        first_destination: Path | None = None
+        for item, plan in zip(items, plans):
+            if plan.source_url != str(item.source_url or item.url).strip():
+                self._post_download_failure(
+                    "The download source changed while the location state was open."
+                )
+                self._cancel_inline_download_setup()
+                return
+            destination = self._ensure_download_destination(plan.destination_directory)
+            if destination is None:
+                return
+            first_destination = first_destination or destination
+            item.destination = str(destination)
+            artist = self._safe_completion_name(plan.artist_name)
+            filename = self._safe_completion_name(plan.filename)
+            detected_artist = self._safe_completion_name(plan.detected_artist)
+            original_filename = self._safe_completion_name(plan.original_filename)
+            item.artist_override = (
+                artist
+                if artist and artist.casefold() != "unknown" and artist != detected_artist
+                else ""
+            )
+            item.filename_override = (
+                filename if filename and filename != original_filename else ""
+            )
+        self._complete_inline_download_setup(first_destination or self._default_download_destination())
 
     def _download_location_selected(self, plan: object) -> None:
         if not self._pending_queue_items:
+            return
+        if isinstance(plan, list):
+            self._download_item_locations_selected(plan)
             return
         if not isinstance(plan, DownloadLocationPlan):
             self._post_download_failure("The download location state was invalid.")
@@ -781,6 +1272,13 @@ class DownloadWorkflowMixin:
             self.settings.value("downloads/default_quality", "Highest")
         )
         items = list(self._pending_queue_items)
+        overrides = getattr(self, "_preview_overrides", {})
+        if overrides:
+            for item in items:
+                level = overrides.get(item.source_url) or overrides.get(item.url)
+                if level and level != quality:
+                    item.quality = level
+            self._preview_overrides = {}
         name = self._pending_queue_name or "Download Queue"
         mode = self._pending_download_mode
         self._pending_queue_items = []
@@ -797,6 +1295,9 @@ class DownloadWorkflowMixin:
         )
         self._set_download_controls(False)
         home = self.pages["home"]
+        if self._parallel_limit() > 1 and self.queue_run.total > 1:
+            self._start_parallel_run()
+            return
         first = self.queue_run.current
         home.begin_progress(
             "Recording" if first is not None and first.is_live else "Preparing ritual",
@@ -805,6 +1306,7 @@ class DownloadWorkflowMixin:
         self._start_next_queue_item()
 
     def _cancel_inline_download_setup(self) -> None:
+        self._preview_overrides = {}
         self._pending_queue_items = []
         self._pending_queue_name = "Download Queue"
         self._pending_download_quality = ""
@@ -874,7 +1376,7 @@ class DownloadWorkflowMixin:
         return DownloadRequest(
             url=item.url,
             mode=run.media_mode,
-            quality=run.quality,
+            quality=item.quality or run.quality,
             destination=destination,
             source_type=self._queue_item_source_type(item),
             queue_name=run.name,
@@ -970,7 +1472,7 @@ class DownloadWorkflowMixin:
             request = self._download_request_from_item(
                 item,
                 mode=run.media_mode,
-                quality=run.quality,
+                quality=item.quality or run.quality,
                 destination=destination,
                 source_type=self._queue_item_source_type(item),
                 queue_name=run.name,
@@ -991,6 +1493,274 @@ class DownloadWorkflowMixin:
             return
         self.active_request = request
         self._launch_download_worker(request)
+
+    # ----- simultaneous queue downloads (1 to 3 at once) ----------------------
+
+    def _parallel_limit(self) -> int:
+        try:
+            value = int(self.settings.value("downloads/parallel_count", 1))
+        except (TypeError, ValueError):
+            value = 1
+        return max(1, min(MAX_PARALLEL, value))
+
+    def _start_parallel_run(self) -> None:
+        run = self.queue_run
+        if run is None:
+            return
+        self._parallel_plan = ParallelPlan(run.items, self._parallel_limit())
+        self._parallel_workers = {}
+        self._parallel_requests = {}
+        self._parallel_progress = {}
+        self._parallel_stops = {}
+        self._append_message_log(
+            f"[{getattr(self, '_attempt_id', 'd0')}] Starting {run.total} downloads, "
+            f"up to {self._parallel_plan.limit} at a time."
+        )
+        self.pages["home"].show_parallel_downloads(  # type: ignore[attr-defined]
+            self._parallel_heading(), []
+        )
+        self._schedule_parallel()
+
+    def _parallel_heading(self) -> str:
+        run = self.queue_run
+        if run is None:
+            return "Downloading"
+        done = sum(run.counts.values())
+        return f"Downloading \u00b7 {done} of {run.total} done"
+
+    def _schedule_parallel(self) -> None:
+        run, plan = self.queue_run, self._parallel_plan
+        if run is None or plan is None:
+            return
+        if not run.cancel_requested:
+            while True:
+                index = plan.pick_next()
+                if index is None:
+                    break
+                self._start_parallel_item(index)
+        if not plan.running and (run.cancel_requested or plan.is_idle()):
+            self._finish_queue()
+            return
+        self._refresh_parallel_card()
+
+    def _start_parallel_item(self, index: int) -> bool:
+        run, plan = self.queue_run, self._parallel_plan
+        if run is None or plan is None:
+            return False
+        item = run.items[index]
+        home = self.pages["home"]
+        destination = run.destination_for(item)
+        try:
+            destination.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            message = f"{APP_NAME} could not create the download folder: {exc}"
+            self._parallel_fail_before_start(index, message, DownloadFailureKind.FILESYSTEM)
+            return False
+        try:
+            request = self._download_request_from_item(
+                item,
+                mode=run.media_mode,
+                quality=item.quality or run.quality,
+                destination=destination,
+                source_type=self._queue_item_source_type(item),
+                queue_name=run.name,
+                queue_index=index + 1,
+                queue_total=run.total,
+            )
+        except PlanningError as exc:
+            self._parallel_fail_before_start(index, str(exc), DownloadFailureKind.MEDIA)
+            return False
+        request = replace(
+            request,
+            partial_key=partial_key(run.name, index, item, run.media_mode, item.quality or run.quality),
+        )
+        request = self._configured_download_request(request)
+        worker = DownloadWorker(
+            self.profile_store, request, self, session_store=self.site_session_store
+        )
+        worker.progress_changed.connect(
+            lambda update, i=index: self._parallel_progress_changed(i, update)
+        )
+        worker.status_changed.connect(
+            lambda status, i=index: self._parallel_status_changed(i, status)
+        )
+        worker.finished_result.connect(
+            lambda result, i=index: self._parallel_item_finished(i, result)
+        )
+        worker.finished.connect(worker.deleteLater)
+        item.set_status("downloading")
+        plan.mark_started(index)
+        self._parallel_workers[index] = worker
+        self._parallel_requests[index] = request
+        home.set_queue_item_status(index, "Downloading")  # type: ignore[attr-defined]
+        worker.start()
+        return True
+
+    def _parallel_fail_before_start(
+        self, index: int, message: str, kind: DownloadFailureKind
+    ) -> None:
+        run = self.queue_run
+        if run is None:
+            return
+        item = run.items[index]
+        item.set_status("failed")
+        item.error = message
+        run.counts["failed"] += 1
+        self.pages["home"].set_queue_item_status(index, "Failed")  # type: ignore[attr-defined]
+        self._append_message_log(message)
+        self._record_queue_failure_before_worker(
+            item, run, index, run.destination_for(item), message, kind
+        )
+
+    def _parallel_progress_changed(self, index: int, update) -> None:
+        self._parallel_progress[index] = update
+        self._refresh_parallel_card()
+
+    def _parallel_status_changed(self, index: int, status: str) -> None:
+        self._refresh_parallel_card()
+
+    def _refresh_parallel_card(self) -> None:
+        timer = getattr(self, "_parallel_card_timer", None)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.setInterval(200)
+            timer.timeout.connect(self._paint_parallel_card)
+            self._parallel_card_timer = timer
+        if not timer.isActive():
+            timer.start()
+
+    def _paint_parallel_card(self) -> None:
+        run, plan = self.queue_run, self._parallel_plan
+        if run is None or plan is None:
+            return
+        rows = []
+        for index in sorted(plan.running):
+            item = run.items[index]
+            update = self._parallel_progress.get(index)
+            stopping = index in self._parallel_stops or run.cancel_requested
+            percent = getattr(update, "percent", None)
+            parts: list[str] = []
+            if stopping:
+                parts.append("Stopping")
+            elif update is not None:
+                stage = str(getattr(update, "stage", "") or "")
+                if percent is None and stage:
+                    parts.append(stage)
+                if percent is not None:
+                    parts.append(f"{max(0.0, min(100.0, float(percent))):.0f}%")
+                speed = getattr(update, "speed_bytes", None)
+                if speed:
+                    parts.append(f"{float(speed) / 1048576:.1f} MB/s")
+                eta = getattr(update, "eta_seconds", None)
+                if eta is not None:
+                    minutes, seconds = divmod(max(0, int(eta)), 60)
+                    parts.append(f"{minutes}:{seconds:02d} left")
+            else:
+                parts.append("Preparing")
+            rows.append(
+                {
+                    "key": index,
+                    "title": item.title or item.url,
+                    "percent": percent,
+                    "detail": "  \u2022  ".join(parts),
+                    "cancellable": not stopping and not item.is_live,
+                }
+            )
+        self.pages["home"].update_parallel_downloads(  # type: ignore[attr-defined]
+            self._parallel_heading(), rows
+        )
+
+    def _parallel_row_action(self, index: int, action: str) -> None:
+        worker = self._parallel_workers.get(index)
+        run = self.queue_run
+        if worker is None or run is None or index in self._parallel_stops:
+            return
+        keep = action == "return"
+        self._parallel_stops[index] = "return" if keep else "remove"
+        self._append_message_log(
+            f"[{getattr(self, '_attempt_id', 'd0')}] "
+            f"{'Returning' if keep else 'Removing'} \"{run.items[index].title}\" "
+            f"{'to the queue' if keep else 'from the queue'}."
+        )
+        worker.cancel(keep_partial=keep)
+        self._refresh_parallel_card()
+
+    def _parallel_cancel_all(self) -> None:
+        run = self.queue_run
+        if run is None or self._parallel_plan is None:
+            return
+        run.cancel_requested = True
+        self._cancel_unstarted_queue_items()
+        for index, worker in list(self._parallel_workers.items()):
+            self._parallel_stops[index] = "remove"
+            worker.cancel(keep_partial=False)
+        self._schedule_parallel()
+
+    def _parallel_item_finished(self, index: int, result: DownloadResult) -> None:
+        run, plan = self.queue_run, self._parallel_plan
+        if run is None or plan is None:
+            return
+        self._parallel_workers.pop(index, None)
+        request = self._parallel_requests.pop(index, None)
+        self._parallel_progress.pop(index, None)
+        stop = self._parallel_stops.pop(index, "")
+        plan.mark_finished(index)
+        item = run.items[index]
+        home = self.pages["home"]
+        result = self._validated_download_result(result)
+
+        if result.cancelled and stop == "return" and not run.cancel_requested:
+            item.set_status("waiting")
+            plan.return_to_queue(index)
+            home.set_queue_item_status(index, "Waiting")  # type: ignore[attr-defined]
+            self._schedule_parallel()
+            return
+
+        if request is not None:
+            history_file = self.paths.history / "download-history.json"
+            try:
+                if self._history_enabled():
+                    if result.cancelled:
+                        append_history_record(history_file, "cancelled", cancelled_history_record(request, result))
+                    elif result.success:
+                        append_history_record(history_file, "completed", history_record(request, result))
+                    else:
+                        append_history_record(history_file, "failed", failed_history_record(request, result))
+            except Exception as exc:  # a history failure must never stall the queue
+                self._append_message_log(f"Download history could not be saved: {exc}")
+
+        if result.cancelled:
+            item.error = result.error
+            status, label = "cancelled", "Cancelled"
+        elif result.success:
+            item.output_path = result.output_path
+            self._note_download_success(result.output_path or "")
+            status, label = "completed", "Completed"
+        else:
+            item.error = result.error or "The selected URL could not be downloaded."
+            status, label = "failed", "Failed"
+            self._append_message_log(
+                failure_line(
+                    getattr(self, "_attempt_id", "d0"),
+                    str(result.failure_kind or ""),
+                    tuple(result.checked_profiles or ()),
+                    item.error,
+                )
+            )
+            if looks_throttled(item.error):
+                host = source_host(item)
+                plan.throttle(host)
+                self._append_message_log(
+                    f"[{getattr(self, '_attempt_id', 'd0')}] {host or 'The site'} is limiting "
+                    "requests; it now runs one at a time for the rest of this queue."
+                )
+        item.set_status(status)
+        run.counts[status] += 1
+        home.set_queue_item_status(  # type: ignore[attr-defined]
+            index, label, (result.title or item.title) if status == "completed" else ""
+        )
+        self._schedule_parallel()
 
     def _configured_download_request(self, request: DownloadRequest) -> DownloadRequest:
         enabled = self.settings.value(
@@ -1022,6 +1792,9 @@ class DownloadWorkflowMixin:
         worker.start()
 
     def cancel_download(self) -> None:
+        if self._parallel_plan is not None:
+            self._parallel_cancel_all()
+            return
         inspector = self.source_inspector
         if inspector is not None and inspector.isRunning():
             home = self.pages["home"]
@@ -1140,25 +1913,28 @@ class DownloadWorkflowMixin:
 
         result = self._validated_download_result(result)
         history_file = self.paths.history / "download-history.json"
-        if self._history_enabled():
-            if result.cancelled:
-                append_history_record(
-                    history_file,
-                    "cancelled",
-                    cancelled_history_record(request, result),
-                )
-            elif result.success:
-                append_history_record(
-                    history_file,
-                    "completed",
-                    history_record(request, result),
-                )
-            else:
-                append_history_record(
-                    history_file,
-                    "failed",
-                    failed_history_record(request, result),
-                )
+        try:
+            if self._history_enabled():
+                if result.cancelled:
+                    append_history_record(
+                        history_file,
+                        "cancelled",
+                        cancelled_history_record(request, result),
+                    )
+                elif result.success:
+                    append_history_record(
+                        history_file,
+                        "completed",
+                        history_record(request, result),
+                    )
+                else:
+                    append_history_record(
+                        history_file,
+                        "failed",
+                        failed_history_record(request, result),
+                    )
+        except Exception as exc:  # a history failure must never leave Home locked
+            self._append_message_log(f"Download history could not be saved: {exc}")
 
         if self.queue_run is not None:
             self._queue_item_finished(result)
@@ -1166,6 +1942,8 @@ class DownloadWorkflowMixin:
 
         self._set_download_controls(True)
         home = self.pages["home"]
+        if not result.success:
+            home.invalidate_prepared_queue()  # type: ignore[attr-defined]
         if result.cancelled:
             home.finish_progress_notice(  # type: ignore[attr-defined]
                 "The download was cancelled and incomplete files were removed."
@@ -1178,13 +1956,26 @@ class DownloadWorkflowMixin:
             self.refresh_recent_menu()
             self.pages["preferences"].refresh_history()  # type: ignore[attr-defined]
             output = result.output_path or str(request.destination)
+            self._note_download_success(output)
+            self._remember_completion([output])
             self._show_download_complete_actions(output)
             return
         error_message = result.error or "The selected URL could not be downloaded."
-        self._append_message_log(error_message)
+        self._append_message_log(
+            failure_line(
+                getattr(self, "_attempt_id", "d0"),
+                str(result.failure_kind or ""),
+                tuple(result.checked_profiles or ()),
+                error_message,
+            )
+        )
         home.end_progress("Download failed")  # type: ignore[attr-defined]
         self.pages["preferences"].refresh_history()  # type: ignore[attr-defined]
-        QMessageBox.critical(self, "Download Failed", error_message)
+        QMessageBox.critical(
+            self,
+            "Download Failed",
+            f"{error_message}\n\nDetails are in the message log:\n{self.message_log_file}",
+        )
 
     def _queue_item_finished(self, result: DownloadResult) -> None:
         run = self.queue_run
@@ -1199,6 +1990,7 @@ class DownloadWorkflowMixin:
             home.set_queue_item_status(run.index, "Cancelled")  # type: ignore[attr-defined]
         elif result.success:
             item.output_path = result.output_path
+            self._note_download_success(result.output_path or "")
             run.mark_current("completed")
             home.set_queue_item_status(
                 run.index,
@@ -1209,7 +2001,14 @@ class DownloadWorkflowMixin:
             item.error = result.error or "The selected URL could not be downloaded."
             run.mark_current("failed")
             home.set_queue_item_status(run.index, "Failed")  # type: ignore[attr-defined]
-            self._append_message_log(item.error)
+            self._append_message_log(
+                failure_line(
+                    getattr(self, "_attempt_id", "d0"),
+                    str(result.failure_kind or ""),
+                    tuple(result.checked_profiles or ()),
+                    item.error,
+                )
+            )
 
         run.advance()
         if run.cancel_requested:
@@ -1231,7 +2030,7 @@ class DownloadWorkflowMixin:
                 request = self._download_request_from_item(
                     item,
                     mode=run.media_mode,
-                    quality=run.quality,
+                    quality=item.quality or run.quality,
                     destination=destination,
                     source_type=self._queue_item_source_type(item),
                     queue_name=run.name,
@@ -1261,6 +2060,16 @@ class DownloadWorkflowMixin:
         run = self.queue_run
         if run is None:
             return
+        if self._parallel_plan is not None:
+            self._parallel_plan = None
+            self._parallel_workers.clear()
+            self._parallel_requests.clear()
+            self._parallel_progress.clear()
+            self._parallel_stops.clear()
+            home = self.pages["home"]
+            if home.parallel_active():  # type: ignore[attr-defined]
+                home.hide_parallel_downloads(on_finished=self._finish_queue)  # type: ignore[attr-defined]
+                return
         self.queue_run = None
         self._set_download_controls(True)
         home = self.pages["home"]
@@ -1282,6 +2091,18 @@ class DownloadWorkflowMixin:
 
         if counts["failed"] == 0 and counts["cancelled"] == 0:
             home.clear_download_urls()  # type: ignore[attr-defined]
+        else:
+            # Old targets, headers and cookies must not be reused on a retry.
+            home.invalidate_prepared_queue()  # type: ignore[attr-defined]
+            # Only what did not finish stays queued, visibly, so a retry never
+            # repeats finished downloads or adds items the user cannot see.
+            home.keep_unfinished_sources(  # type: ignore[attr-defined]
+                [
+                    (item.source_url or item.url, item.status)
+                    for item in run.items
+                    if item.status != "completed"
+                ]
+            )
 
         self.refresh_recent_menu()
         self.pages["preferences"].refresh_history()  # type: ignore[attr-defined]
@@ -1290,6 +2111,7 @@ class DownloadWorkflowMixin:
             item = run.items[0]
             if counts["completed"]:
                 output = item.output_path or str(run.destination_for(item))
+                self._remember_completion([output])
                 self._show_download_complete_actions(output)
             elif counts["cancelled"]:
                 home.finish_progress_notice(  # type: ignore[attr-defined]
@@ -1303,14 +2125,31 @@ class DownloadWorkflowMixin:
                 )
             return
 
-        QMessageBox.information(
-            self,
-            "Download Queue Finished",
-            f"Processed {total} item(s).\n\n"
-            f"Completed: {counts['completed']}\n"
-            f"Failed: {counts['failed']}\n"
-            f"Cancelled: {counts['cancelled']}",
-        )
+        # A finished queue uses the same function-bar completion card as a
+        # single download; no dialog.
+        parts = [f"{counts['completed']} completed"]
+        if counts["failed"]:
+            parts.append(f"{counts['failed']} failed")
+        if counts["cancelled"]:
+            parts.append(f"{counts['cancelled']} cancelled")
+        finished = [
+            Path(item.output_path or run.destination_for(item))
+            for item in run.items
+            if item.status == "completed"
+        ]
+        finished = [path for path in finished if path.exists()]
+        if finished:
+            self._remember_completion([str(p) for p in finished])
+            all_done = counts["completed"] == total
+            self._show_download_complete_actions(
+                str(finished[0]),
+                heading="Downloads complete" if all_done else "Queue finished",
+                detail=f"{total} downloads" if all_done else ", ".join(parts),
+            )
+        else:
+            home.finish_progress_notice(  # type: ignore[attr-defined]
+                "Queue finished: " + ", ".join(parts) + "."
+            )
 
     @staticmethod
     def _format_storage_size(byte_count: int) -> str:
@@ -1326,7 +2165,33 @@ class DownloadWorkflowMixin:
         usage = disposable_cache_usage(self.paths)
         return usage.files, usage.bytes
 
+    def _create_diagnostics_bundle(self) -> None:
+        from .app_health import create_diagnostics_bundle
+
+        try:
+            target = create_diagnostics_bundle(self.paths)
+        except Exception as exc:
+            QMessageBox.warning(self, "Diagnostics Bundle", f"The bundle could not be created: {exc}")
+            return
+        self._append_message_log(f"Diagnostics bundle saved to {target}")
+        answer = QMessageBox.question(
+            self,
+            "Diagnostics Bundle",
+            f"Saved to:\n{target}\n\nShow it in its folder?",
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(target).parent)))
+
     def handle_history_action(self, action: str) -> None:
+        if action == "diagnostics":
+            self._create_diagnostics_bundle()
+            return
+        if action == "update_tools":
+            self._begin_profile_update_check()
+            return
+        if action.startswith("install_tool:"):
+            self._install_single_tool(action.partition(":")[2])
+            return
         if action == "clear_cache":
             if self._operation_active():
                 QMessageBox.information(
