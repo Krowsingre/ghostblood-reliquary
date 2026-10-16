@@ -59,7 +59,8 @@ from .download_controller import DownloadWorkflowMixin
 try:
     from .transfer_controller import TransferController
     from .server_controller import ServerController
-    
+    from . import server_dialogs
+
     TRANSFER_IMPORT_ERROR = ""
 except ImportError as _transfer_import_error:  # a package added for Transfer is not installed yet
     TransferController = ServerController = server_dialogs = None  # type: ignore[assignment,misc]
@@ -2521,12 +2522,14 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         panel.set_receiving(False)
         controller.devices_changed.connect(lambda: panel.set_devices(controller.devices()))
         controller.status_changed.connect(panel.set_status)
+        controller.event_logged.connect(self._append_message_log)
         controller.approval_requested.connect(lambda who, what, _fp: (home_page.set_mode("transfer"), panel.show_approval(who, what)))
-        controller.progress_changed.connect(panel.show_progress)
+        controller.item_progress.connect(panel.queue_progress)
         controller.receiving_changed.connect(panel.set_receiving)
 
-        def finished(_label: str, _ok: bool, message: str) -> None:
-            panel.hide_progress()
+        def finished(label: str, ok: bool, message: str) -> None:
+            who = label.split(" ", 1)[1] if label.startswith(("To ", "From ")) else label
+            panel.queue_finish(who, ok, message)
             panel.set_status(message)
 
         controller.transfer_finished.connect(finished)
@@ -2617,10 +2620,24 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         servers.password_needed.connect(need_password)
         servers.identity_question.connect(identity)
         servers.status.connect(panel.set_status)
-        servers.progress.connect(panel.show_progress)
+        operation = {"number": 0}
 
-        def server_done(_ok: bool, message: str) -> None:
-            panel.hide_progress()
+        def server_progress(label: str, done: int, total: int) -> None:
+            site = servers.current_site()
+            who = site.name if site is not None else "server"
+            where = f"{site.protocol}://{site.host}" if site is not None else ""
+            kind, _, name = label.partition(": ")
+            panel.queue_progress(
+                "from" if kind == "Download" else "to", who, name or kind, done, total,
+                where, f"op{operation['number']}",
+            )
+
+        servers.progress.connect(server_progress)
+
+        def server_done(ok: bool, message: str) -> None:
+            site = servers.current_site()
+            panel.queue_finish(site.name if site is not None else "server", ok, message)
+            operation["number"] += 1
             panel.set_status(message)
             panel.refresh_local()
 

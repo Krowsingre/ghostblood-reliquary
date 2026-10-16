@@ -60,6 +60,8 @@ class ReceiveServer:
         on_progress: Callable[[Session, FileMeta, int], None] | None = None,
         on_session_end: Callable[[Session, str], None] | None = None,
         on_peer: Callable[[DeviceInfo], None] | None = None,
+        on_event: Callable[[str], None] | None = None,
+        accepting: bool = True,
         port: int = PORT,
         host: str = "0.0.0.0",
     ) -> None:
@@ -70,6 +72,9 @@ class ReceiveServer:
         self._on_progress = on_progress or (lambda *_: None)
         self._on_session_end = on_session_end or (lambda *_: None)
         self._on_peer = on_peer or (lambda *_: None)
+        self._event = on_event or (lambda _text: None)
+        # Off while only listening: the device can be seen and answered, but no files are taken.
+        self.accepting = accepting
         self._host, self._port = host, port
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -184,6 +189,7 @@ def _make_handler(server: ReceiveServer):
                 if peer is None:
                     self._send(400)
                     return
+                server._event(f"{peer.alias} at {peer.address} said hello.")
                 server._on_peer(peer)
                 self._send(200, dumps(server._info().to_wire()))
             elif route == f"{API}/prepare-upload":
@@ -200,6 +206,11 @@ def _make_handler(server: ReceiveServer):
                 self._send(400)
                 return
             sender = self._sender(data.get("info"))
+            if not server.accepting:
+                who = sender.alias if sender else self.client_address[0]
+                server._event(f"{who} tried to send files, but receiving is switched off.")
+                self._send(403, dumps({"message": "This device is not receiving right now."}))
+                return
             raw_files = data.get("files")
             if sender is None or not isinstance(raw_files, dict) or not raw_files or len(raw_files) > MAX_FILES:
                 self._send(400)

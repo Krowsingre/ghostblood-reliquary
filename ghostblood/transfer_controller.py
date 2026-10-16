@@ -46,7 +46,10 @@ class TransferController(QObject):
     progress_changed = Signal(str, int, int)  # label, done, total
     transfer_finished = Signal(str, bool, str)  # label, ok, message
     receiving_changed = Signal(bool)
+    item_progress = Signal(str, str, str, int, int)  # "to"/"from", device, file name, done, total
+    event_logged = Signal(str)  # a line for the message log
     _announced = Signal()
+    _event = Signal(str)
     _incoming_progress = Signal(str, int, int)
     _incoming_end = Signal(str, str)
     _send_done = Signal(str, bool, str, list, bool, object)
@@ -68,6 +71,7 @@ class TransferController(QObject):
         self._incoming_total = 0
         self.error = ""
         self._announced.connect(self.devices_changed)
+        self._event.connect(self._log_event)
         self._incoming_progress.connect(self.progress_changed)
         self._incoming_end.connect(self._on_incoming_end)
         self._send_done.connect(self._after_send)
@@ -87,7 +91,43 @@ class TransferController(QObject):
         self.settings.setValue("transfer/receive_folder", str(folder))
 
     def receiving(self) -> bool:
-        return self._server is not None
+        return self._server is not None and self._server.accepting
+
+    def _note(self, text: str) -> None:
+        """Safe to call from any thread, even while the window is closing."""
+        try:
+            self._event.emit(text)
+        except RuntimeError:
+            pass
+
+    def _log_event(self, text: str) -> None:
+        self.event_logged.emit(f"Transfer: {text}")
+
+    def _make_server(self, accepting: bool) -> ReceiveServer | None:
+        server = ReceiveServer(
+            self._ensure_identity(),
+            self._me,
+            self.receive_folder,
+            self._approve,
+            on_progress=self._server_progress,
+            on_session_end=self._server_session_end,
+            on_peer=lambda _peer: self._announced.emit(),
+            on_event=self._note,
+            accepting=accepting,
+        )
+        try:
+            if accepting:
+                self.receive_folder().mkdir(parents=True, exist_ok=True)
+            server.start()
+        except OSError as exc:
+            self._note(f"The listener could not start on port {PORT}: {exc}")
+            self.error = (
+                "Receiving could not start. Another program may be using the port "
+                f"({exc.strerror or exc})."
+            )
+            return None
+        self._note(f"Listening on port {server.port} ({'receiving' if accepting else 'visible only'}).")
+        return server
 
     def wants_receiving(self) -> bool:
         value = self.settings.value("transfer/receive_enabled", False)
@@ -109,52 +149,59 @@ class TransferController(QObject):
         if self._discovery is not None:
             return
         self._ensure_identity()
-        self._discovery = Discovery(self._me, on_announce=lambda _p: self._announced.emit())
+        self._discovery = Discovery(self._me, on_announce=lambda _p: self._announced.emit(), on_event=self._note)
         if not self._discovery.start():
             self.error = self._discovery.error or "Nearby search could not start."
+            self._note(self.error)
             self.status_changed.emit(self.error)
+        if self._server is None:
+            # Stay reachable while this page is open so other devices can answer us
+            # and list this one, even when receiving is off.
+            self._server = self._make_server(accepting=False)
         self._tick.start()
         self.devices_changed.emit()
+        self._discovery.scan()
 
     def stop_discovery(self) -> None:
         self._tick.stop()
         discovery, self._discovery = self._discovery, None
         if discovery is not None:
             discovery.stop()
+        if self._server is not None and not self._server.accepting:
+            server, self._server = self._server, None
+            server.stop()
 
     def set_receiving(self, enabled: bool) -> bool:
         self.settings.setValue("transfer/receive_enabled", bool(enabled))
-        if enabled and self._server is None:
-            identity = self._ensure_identity()
-            server = ReceiveServer(
-                identity,
-                self._me,
-                self.receive_folder,
-                self._approve,
-                on_progress=self._server_progress,
-                on_session_end=self._server_session_end,
-                on_peer=lambda _peer: self._announced.emit(),
-            )
-            try:
-                self.receive_folder().mkdir(parents=True, exist_ok=True)
-                server.start()
-            except OSError as exc:
-                self.error = (
-                    "Receiving could not start. Another program may be using the port "
-                    f"({exc.strerror or exc})."
-                )
-                self.status_changed.emit(self.error)
-                self.receiving_changed.emit(False)
-                return False
-            self._server = server
+        if enabled:
+            if self._server is None:
+                self._server = self._make_server(accepting=True)
+                if self._server is None:
+                    self.status_changed.emit(self.error)
+                    self.receiving_changed.emit(False)
+                    return False
+            else:
+                try:
+                    self.receive_folder().mkdir(parents=True, exist_ok=True)
+                except OSError as exc:
+                    self.error = f"Receiving could not start ({exc.strerror or exc})."
+                    self.status_changed.emit(self.error)
+                    self.receiving_changed.emit(False)
+                    return False
+                self._server.accepting = True
+            self._note("Receiving is on; other devices can send here.")
             if self._discovery is not None:
                 self._discovery.announce()
-        elif not enabled and self._server is not None:
+        elif self._server is not None:
             self._grants.clear()
             self.answer_approval(False)
-            server, self._server = self._server, None
-            server.stop()
-        self.receiving_changed.emit(self._server is not None)
+            self._server.cancel_session()
+            self._server.accepting = False
+            if self._discovery is None:
+                server, self._server = self._server, None
+                server.stop()
+            self._note("Receiving is off.")
+        self.receiving_changed.emit(self.receiving())
         return True
 
     def shutdown(self) -> None:
@@ -172,6 +219,7 @@ class TransferController(QObject):
     def refresh_devices(self) -> None:
         if self._discovery is not None:
             self._discovery.announce()
+            self._discovery.scan()
         self.devices_changed.emit()
 
     def add_by_address(self, address: str) -> DeviceInfo | None:
@@ -247,7 +295,11 @@ class TransferController(QObject):
         )
 
     def _server_progress(self, session: Session, meta: FileMeta, received: int) -> None:
-        self._incoming_progress.emit(f"From {session.sender.alias}: {meta.file_name}", received, meta.size)
+        try:
+            self._incoming_progress.emit(f"From {session.sender.alias}: {meta.file_name}", received, meta.size)
+            self.item_progress.emit("from", session.sender.alias, meta.file_name, received, meta.size)
+        except RuntimeError:
+            pass
 
     def _server_session_end(self, session: Session, outcome: str) -> None:
         self._incoming_end.emit(session.sender.alias, outcome)
@@ -323,10 +375,18 @@ class TransferController(QObject):
                 if state["last"] is not None:
                     state["bytes"] += state["size"]
                 state["last"], state["size"] = meta.id, size
-            self.progress_changed.emit(label, state["bytes"] + sent, total)
+            try:
+                self.progress_changed.emit(label, state["bytes"] + sent, total)
+                self.item_progress.emit("to", peer.alias, meta.file_name, sent, size)
+            except RuntimeError:
+                pass  # the window closed while sending
 
         def work() -> None:
             ok, message, sent = True, f"Sent to {peer.alias}.", []
+            self._note(
+                f"Sending {len(files)} file(s) to {peer.alias} at {peer.address}:{peer.port}; "
+                "waiting for the other device to accept."
+            )
             try:
                 sent = send_files(peer, me, files, on_progress=progress, cancel=self._cancel)
             except Declined:
@@ -339,7 +399,11 @@ class TransferController(QObject):
                 ok, message = False, str(exc)
             except Exception as exc:  # noqa: BLE001 - never leave the page stuck
                 ok, message = False, f"Sending failed: {exc}"
-            self._send_done.emit(label, ok, message, [str(i.path) for i in sent], len(sent) == len(files), on_done)
+            self._note(f"Send to {peer.alias}: {'finished' if ok else 'failed'}. {message}")
+            try:
+                self._send_done.emit(label, ok, message, [str(i.path) for i in sent], len(sent) == len(files), on_done)
+            except RuntimeError:
+                pass  # the window closed while sending
 
         threading.Thread(target=work, name="nearby-send", daemon=True).start()
         return True

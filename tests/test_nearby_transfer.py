@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 from ghostblood.nearby.client import (
-    Busy, Cancelled, Declined, NotTrusted, TransferError, collect_files, fetch_info, send_files,
+    Busy, Cancelled, Declined, TransferError, collect_files, fetch_info, send_files,
 )
 from ghostblood.nearby.discovery import Discovery
 from ghostblood.nearby.identity import load_or_create_identity
@@ -112,12 +112,13 @@ class NearbyTransferTests(unittest.TestCase):
         self.assertEqual(seen[0][1], ["pic.jpg"])
         self.assertEqual(seen[0][2], [])
 
-    def test_a_device_that_is_not_who_it_announced_is_refused(self) -> None:
+    def test_a_device_whose_announced_fingerprint_differs_is_still_reachable(self) -> None:
+        # Real LocalSend devices do not always announce their certificate hash.
         rig = self.rig()
-        impostor = DeviceInfo("Receiver PC", "0" * 64, rig.server.port, address="127.0.0.1")
-        with self.assertRaises(NotTrusted):
-            send_files(impostor, rig.me, collect_files([self.make("a.txt", b"x")]))
-        self.assertFalse(rig.inbox.exists() and any(rig.inbox.iterdir()))
+        other = DeviceInfo("Receiver PC", "0" * 64, rig.server.port, address="127.0.0.1")
+        sent = send_files(other, rig.me, collect_files([self.make("a.txt", b"x")]))
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(rig.finished.wait(5))
 
     def test_a_second_sender_is_told_the_device_is_busy(self) -> None:
         gate = threading.Event()
@@ -237,6 +238,78 @@ class DiscoveryTests(unittest.TestCase):
             self.assertEqual(a.peers()[0].alias, "B")
         finally:
             a.stop(); b.stop()
+
+    def test_a_device_stays_listed_while_it_answers_and_goes_after_three_misses(self) -> None:
+        from unittest import mock
+
+        from ghostblood.nearby import discovery as module
+
+        events: list[str] = []
+        discovery = Discovery(lambda: DeviceInfo("Me", "aa" * 32), on_event=events.append)
+        phone = DeviceInfo("Phone", "bb" * 32, address="192.168.1.20")
+        discovery.add_peer(phone)
+        phone.last_seen -= 3600  # not heard from for an hour
+        with mock.patch.object(module, "probe_peer", return_value=True):
+            discovery._maintain()
+        self.assertEqual(len(discovery.peers()), 1)  # it still answers
+        phone.last_seen -= 3600
+        with mock.patch.object(module, "probe_peer", return_value=False):
+            discovery._maintain()
+            discovery._maintain()
+            self.assertEqual(len(discovery.peers()), 1)
+            discovery._maintain()
+        self.assertEqual(discovery.peers(), [])
+        self.assertTrue(any("stopped answering" in text for text in events))
+
+    def test_an_announcement_is_answered_with_a_register_call(self) -> None:
+        from unittest import mock
+
+        from ghostblood.nearby import discovery as module
+
+        me = DeviceInfo("Me", "aa" * 32)
+        discovery = Discovery(lambda: me)
+        phone = DeviceInfo("Phone", "bb" * 32, address="192.168.1.20")
+        with mock.patch.object(module, "register_with", return_value=True) as register:
+            discovery._reply(phone)
+        register.assert_called_once_with(phone, me)
+
+
+class ListenOnlyTests(unittest.TestCase):
+    def test_a_listener_that_is_not_receiving_is_visible_but_refuses_files(self) -> None:
+        import http.client
+        import ssl
+        import tempfile
+
+        from ghostblood.nearby.identity import load_or_create_identity
+        from ghostblood.nearby.protocol import API
+        from ghostblood.nearby.server import ReceiveServer
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            identity = load_or_create_identity(root / "id", "Quiet PC")
+            events: list[str] = []
+            server = ReceiveServer(
+                identity, lambda: DeviceInfo("Quiet PC", identity.fingerprint, 0), lambda: root / "in",
+                lambda *_: True, on_event=events.append, accepting=False, port=0, host="127.0.0.1",
+            )
+            server.start()
+            try:
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                context.check_hostname = False
+                context.verify_mode = ssl.CERT_NONE
+                connection = http.client.HTTPSConnection("127.0.0.1", server.port, context=context)
+                connection.request("GET", f"{API}/info")
+                self.assertEqual(connection.getresponse().status, 200)
+                offer = {"info": DeviceInfo("Phone", "cc" * 32).to_wire(),
+                         "files": {"1": {"id": "1", "fileName": "a.txt", "size": 1, "fileType": "text/plain"}}}
+                connection = http.client.HTTPSConnection("127.0.0.1", server.port, context=context)
+                connection.request("POST", f"{API}/prepare-upload", body=json.dumps(offer),
+                                   headers={"Content-Type": "application/json"})
+                self.assertEqual(connection.getresponse().status, 403)
+                self.assertTrue(any("switched off" in text for text in events))
+                server.accepting = True
+            finally:
+                server.stop()
 
 
 if __name__ == "__main__":

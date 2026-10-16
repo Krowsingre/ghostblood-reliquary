@@ -181,7 +181,7 @@ class TransferPageTests(unittest.TestCase):
         self.assertTrue(panel.remote_list.isVisible())
         self.assertFalse(panel.devices.isVisible())
         # open the folder with a double click, then go back up
-        panel.remote_list.itemDoubleClicked.emit(panel.remote_list.item(0))
+        panel.remote_list.row_opened.emit(panel.remote_list.item(0))
         self.assertTrue(wait_for(lambda: panel.remote_list.count() == 2 and panel.remote_list.item(0).text().startswith("..")))
         panel.remote_list.setCurrentRow(1)
         panel.remote_list.item(1).setSelected(True)
@@ -410,15 +410,15 @@ class TransferPageTests(unittest.TestCase):
         panel.set_local_dir(top)
         names = [panel.local_list.item(i).text() for i in range(panel.local_list.count())]
         self.assertTrue(names[0].startswith(".."))
-        self.assertEqual(names[1], "[inner]")  # folders first
+        self.assertEqual(names[1], "inner")  # folders first
         self.assertTrue(names[2].startswith("a.txt"))
         self.assertEqual(len(names), 3)  # hidden files are not listed
         moved: list[str] = []
         panel.local_dir_changed.connect(moved.append)
-        panel.local_list.itemDoubleClicked.emit(panel.local_list.item(1))
+        panel.local_list.row_opened.emit(panel.local_list.item(1))
         self.assertEqual(panel.local_dir(), top / "inner")
         self.assertEqual(moved, [str(top / "inner")])
-        panel.local_list.itemDoubleClicked.emit(panel.local_list.item(0))  # up
+        panel.local_list.row_opened.emit(panel.local_list.item(0))  # up
         self.assertEqual(panel.local_dir(), top)
         # nothing to send until something is selected and a device chosen
         self.assertFalse(panel.send_button.isEnabled())
@@ -434,6 +434,44 @@ class TransferPageTests(unittest.TestCase):
         panel.send_requested.connect(lambda peer, paths: sent.append((peer.alias, [p.name for p in paths])))
         panel.send_button.click()
         self.assertEqual(sent, [("Phone", ["a.txt"])])
+
+    def test_queue_lists_transfers_and_clears_the_finished_ones(self) -> None:
+        self.home.set_mode("transfer")
+        panel = self.home.transfer_panel
+        panel.queue_progress("to", "Phone", "a.pdf", 50, 100)
+        panel.queue_progress("from", "Box", "b.csv", 100, 100, "ftp://box")
+        self.assertEqual(panel.queue_count(), 2)
+        self.assertIn("(2)", panel.queue_title.text())
+        rows = {r["name"]: r for r in panel.queue_rows()}
+        self.assertEqual((rows["a.pdf"]["state"], rows["a.pdf"]["percent"]), ("active", 50))
+        self.assertEqual(rows["b.csv"]["state"], "done")
+        panel.queue_finish("Phone", False, "Sending was cancelled.")
+        self.assertEqual({r["name"]: r["status"] for r in panel.queue_rows()}["a.pdf"], "Cancelled")
+        panel.clear_completed()
+        self.assertEqual(panel.queue_count(), 0)
+
+    def test_nearby_lists_devices_only_and_server_mode_has_download(self) -> None:
+        self.home.set_mode("transfer")
+        panel = self.home.transfer_panel
+        self.assertTrue(panel.nearby_button.isChecked())
+        self.assertEqual(panel.get_button.text(), "← Receive")
+        self.assertTrue(panel.get_button.isEnabled())
+        panel.get_button.click()  # the button turns receiving on
+        self.assertTrue(self.window.transfer.receiving())
+        self.assertEqual(panel.get_button.text(), "Stop receiving")
+        panel.get_button.click()
+        self.assertFalse(self.window.transfer.receiving())
+        # with no saved server the FTP button opens the add-server step instead
+        from unittest import mock
+
+        from ghostblood import server_dialogs
+
+        asked = []
+        panel.add_server_requested.connect(lambda: asked.append(True))
+        with mock.patch.object(server_dialogs.AddServerDialog, "exec", return_value=0):
+            panel.server_button.click()
+        self.assertEqual(asked, [True])
+        self.assertTrue(panel.nearby_button.isChecked())
 
     def test_recent_downloads_appear_in_the_left_pane(self) -> None:
         self.home.set_mode("transfer")

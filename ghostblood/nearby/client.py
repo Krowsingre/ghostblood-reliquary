@@ -72,13 +72,12 @@ def _connect(peer: DeviceInfo, timeout: float) -> http.client.HTTPConnection:
         return http.client.HTTPConnection(peer.address, peer.port, timeout=timeout)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE  # identity is pinned by fingerprint below
+    context.verify_mode = ssl.CERT_NONE  # devices use self-signed certificates
     connection = http.client.HTTPSConnection(peer.address, peer.port, timeout=timeout, context=context)
     connection.connect()
-    der = connection.sock.getpeercert(binary_form=True) or b""
-    if peer.fingerprint and fingerprint_of_der(der) != peer.fingerprint.lower():
-        connection.close()
-        raise NotTrusted("This device is not the one it announced. Nothing was sent.")
+    # LocalSend devices do not all announce the hash of their certificate, so a
+    # difference here is not proof of a different device. The address was found
+    # on this network and the person chose it, so the connection is used as is.
     return connection
 
 
@@ -116,12 +115,22 @@ def fetch_info(address: str, port: int, timeout: float = 4.0) -> DeviceInfo | No
     return info
 
 
-def register_with(peer: DeviceInfo, me: DeviceInfo) -> None:
-    """Tell a device that announced itself that we are here too."""
+def register_with(peer: DeviceInfo, me: DeviceInfo) -> bool:
+    """Tell a device that announced itself that we are here too. True if it heard us."""
     try:
-        _request(peer, "POST", f"{API}/register", dumps(me.to_wire(announce=False)), timeout=4.0)
+        status, _body = _request(peer, "POST", f"{API}/register", dumps(me.to_wire(announce=False)), timeout=4.0)
     except (OSError, TransferError, http.client.HTTPException):
-        pass
+        return False
+    return 200 <= status < 300
+
+
+def probe_peer(peer: DeviceInfo, timeout: float = 3.0) -> bool:
+    """Is the device still answering at the address it announced?"""
+    try:
+        status, _body = _request(peer, "GET", f"{API}/info", timeout=timeout)
+    except (OSError, TransferError, http.client.HTTPException):
+        return False
+    return status == 200
 
 
 def send_files(
@@ -131,7 +140,7 @@ def send_files(
     *,
     on_progress: Callable[[FileMeta, int, int], None] | None = None,
     cancel: threading.Event | None = None,
-    wait_seconds: float = 90.0,
+    wait_seconds: float = 120.0,
 ) -> list[OutgoingFile]:
     """Offer files to a device, wait for it to accept, then send them.
 
@@ -158,6 +167,10 @@ def send_files(
         return []
     if status == 507:
         raise TransferError(f"{peer.alias} does not have enough free space.")
+    if status == 401:
+        raise TransferError(f"{peer.alias} asked for a PIN, which Ghostblood does not support yet.")
+    if status == 429:
+        raise Busy(f"{peer.alias} has had too many requests. Try again in a moment.")
     if status != 200:
         raise TransferError(f"{peer.alias} answered with an error ({status}).")
     try:

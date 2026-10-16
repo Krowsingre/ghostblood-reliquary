@@ -83,6 +83,8 @@ class TitleControlButton(QPushButton):
     def __init__(self, control_type: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.control_type = control_type
+        self._focus_requested = False
+        self._focus_serial = 0
         self.setText("")
         self.setObjectName("TitleControlButton")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -105,7 +107,27 @@ class TitleControlButton(QPushButton):
                 return
         super().keyPressEvent(event)
 
+    def setFocus(self, *args) -> None:  # noqa: N802
+        """Focus asked for by the program (the Tab key handling) is always honoured."""
+        self._focus_requested = True
+        self._focus_serial += 1
+        super().setFocus(*args)
+
+    def _clear_if_not_requested(self, serial: int) -> None:
+        if serial == self._focus_serial:
+            self.clearFocus()
+
     def focusInEvent(self, event) -> None:
+        requested, self._focus_requested = self._focus_requested, False
+        if self.control_type == self.MENU and not requested and event.reason() in {
+            Qt.FocusReason.ActiveWindowFocusReason,
+            Qt.FocusReason.OtherFocusReason,
+        }:
+            # When a window opens or is brought back, Qt hands focus to the first
+            # control it finds. Only the Tab key should land here.
+            serial = self._focus_serial
+            QTimer.singleShot(0, lambda: self._clear_if_not_requested(serial))
+            return
         super().focusInEvent(event)
         self.update()
 
