@@ -2706,6 +2706,7 @@ class DownloadLocationBar(QWidget):
     cancelled = Signal()
     browser_visibility_changed = Signal(bool)
     layout_changed = Signal()
+    after_download_requested = Signal()
 
     EXPANDED_HEIGHT = 302
     EXPANDED_METADATA_COLLAPSED_HEIGHT = 264
@@ -2785,6 +2786,16 @@ class DownloadLocationBar(QWidget):
         self.cancel_button.setObjectName("DownloadStepCancelButton")
         self.cancel_button.clicked.connect(self.cancelled.emit)
 
+        # Where finished downloads go next (only offered once Transfer is unlocked).
+        self.after_button = GhostbloodStoneButton(
+            GhostbloodStoneButton.SECONDARY, "After: keep here", self
+        )
+        self.after_button.setObjectName("LocationAfterDownload")
+        self.after_button.setToolTip("Choose what happens to each file once it has downloaded")
+        self.after_button.clicked.connect(lambda _c=False: self.after_download_requested.emit())
+        self.after_button.hide()
+        self._after_text = ""
+
         self.item_prev_button = GhostbloodStoneButton(
             GhostbloodStoneButton.SECONDARY, "<", self
         )
@@ -2811,8 +2822,16 @@ class DownloadLocationBar(QWidget):
             self.cancel_button,
             self.item_prev_button,
             self.item_next_button,
+            self.after_button,
         ):
             button.set_textures(dark_path, red_path)
+
+    def set_after_download_text(self, text: str | None) -> None:
+        """Label for the after-download choice; None hides it (Transfer is locked)."""
+        self._after_text = str(text or "")
+        self.after_button.setText(self._after_text)
+        self.after_button.setToolTip(self._after_text or "")
+        self.apply_scale(self._scale)
 
     def configure_items(self, plans: list[DownloadLocationPlan]) -> None:
         """Location step for a queue: one plan per item, browsed with < and >."""
@@ -3277,6 +3296,13 @@ class DownloadLocationBar(QWidget):
             cancel_w,
             footer_height,
         )
+        left = margin + (toggle_w + gap if self._browser_visible else 0)
+        room = (self.width() - margin - confirm_w - gap - cancel_w) - gap - left
+        self.after_button.set_visual_scale(self._scale)
+        shown = bool(self._after_text) and room >= max(96, round(110 * self._scale))
+        if shown:
+            self.after_button.setGeometry(left, footer_y, min(room, round(300 * self._scale)), footer_height)
+        self.after_button.setVisible(shown)
 
         nav_item_w = max(26, round(30 * self._scale))
         label_w = max(54, round(66 * self._scale))
@@ -4117,7 +4143,7 @@ class ParallelDownloadsExtender(QWidget):
 
     row_action = Signal(int, str)  # queue index, "return" | "remove"
     cancel_all_requested = Signal()
-    MAX_ROWS = 3
+    MAX_ROWS = 4  # up to three downloads plus the send that shares their queue
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -4127,6 +4153,7 @@ class ParallelDownloadsExtender(QWidget):
         self._texture = QPixmap()
         self._indicator_parent_y: float | None = None
         self._keys: list[int] = []
+        self._rows_by_key: dict[int, dict] = {}
 
         self.heading = QLabel("Downloading", self)
         self.heading.setObjectName("ParallelHeading")
@@ -4163,6 +4190,7 @@ class ParallelDownloadsExtender(QWidget):
     def set_rows(self, rows: list[dict]) -> None:
         rows = list(rows)[: self.MAX_ROWS]
         self._keys = [int(row["key"]) for row in rows]
+        self._rows_by_key = {int(row["key"]): row for row in rows}
         for slot in range(self.MAX_ROWS):
             visible = slot < len(rows)
             for widget in (
@@ -4192,13 +4220,23 @@ class ParallelDownloadsExtender(QWidget):
         if not 0 <= slot < len(self._keys):
             return
         key = self._keys[slot]
+        row = self._rows_by_key.get(key, {})
         menu = QMenu(self)
-        menu.addAction("Return to queue (keep what is downloaded)").triggered.connect(
-            lambda _c=False: self.row_action.emit(key, "return")
-        )
-        menu.addAction("Remove (delete what is downloaded)").triggered.connect(
-            lambda _c=False: self.row_action.emit(key, "remove")
-        )
+        if row.get("kind") == "send":
+            if row.get("can_return", True):
+                menu.addAction("Return to queue (send it later)").triggered.connect(
+                    lambda _c=False: self.row_action.emit(key, "return")
+                )
+            menu.addAction("Remove (stop sending)").triggered.connect(
+                lambda _c=False: self.row_action.emit(key, "remove")
+            )
+        else:
+            menu.addAction("Return to queue (keep what is downloaded)").triggered.connect(
+                lambda _c=False: self.row_action.emit(key, "return")
+            )
+            menu.addAction("Remove (delete what is downloaded)").triggered.connect(
+                lambda _c=False: self.row_action.emit(key, "remove")
+            )
         button = self.row_buttons[slot]
         menu.exec(button.mapToGlobal(QPoint(0, button.height())))
 
@@ -4575,6 +4613,8 @@ class HomePage(QWidget):
     sign_in_browser_requested = Signal(str)
     parallel_row_action = Signal(int, str)
     mode_changed = Signal(str)
+    modes_changed = Signal(tuple)
+    after_download_requested = Signal()
     parallel_cancel_all = Signal()
     sign_in_cancelled = Signal()
     download_completion_rename = Signal(str, str, str)
@@ -4724,6 +4764,7 @@ class HomePage(QWidget):
 
         self.folder_picker = DownloadLocationBar(self.download_card)
         self.folder_picker.selection_confirmed.connect(self._folder_picker_confirmed)
+        self.folder_picker.after_download_requested.connect(self.after_download_requested)
         self.folder_picker.cancelled.connect(self._folder_picker_cancelled)
         self.folder_picker.browser_visibility_changed.connect(
             self._folder_browser_visibility_changed
@@ -5379,6 +5420,10 @@ class HomePage(QWidget):
             self.invalid_url_label.setText(f"{found} secrets discovered.")
         self._sync_mode_visibility()
         self.apply_scale(self._scale_factor)
+        self.modes_changed.emit(self.available_modes())
+
+    def set_after_download_text(self, text: str | None) -> None:
+        self.folder_picker.set_after_download_text(text)
 
     def show_invalid_url_message(self) -> None:
         if self._password_mode or self._progress_visible:
@@ -6136,6 +6181,9 @@ class HomePage(QWidget):
             return True
         feature = FUTURE_FEATURE_BY_ID.get(mode)
         return feature is not None and bool(self._unlock_mask & feature.unlock_bit)
+
+    def active_mode(self) -> str:
+        return self.current_mode
 
     def available_modes(self) -> tuple[str, ...]:
         return tuple(mode for mode in self.MODES if self._mode_available(mode))
@@ -6929,9 +6977,10 @@ class HomePage(QWidget):
             return
         download = self.current_mode == "download"
         available_modes = self.available_modes()
-        show_tab_row = any(mode != "download" for mode in available_modes)
-        for mode, button in self.mode_tabs.items():
-            button.setVisible(show_tab_row and mode in available_modes)
+        # Functions are switched from the sigil rail beside the window; the old
+        # tab buttons stay as hidden objects so nothing else depends on them.
+        for button in self.mode_tabs.values():
+            button.setVisible(False)
 
         if self._application_confirmation_visible:
             for button in self.mode_tabs.values():

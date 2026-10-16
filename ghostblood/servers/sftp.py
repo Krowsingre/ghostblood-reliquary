@@ -117,6 +117,13 @@ class SftpSession(RemoteSession):
             if not self.exists(path):
                 raise RemoteError(f"Could not create {path}: {exc}") from exc
 
+    def set_mtime(self, path: str, when: float) -> bool:
+        try:
+            self._client().utime(path, (int(when), int(when)))
+            return True
+        except (OSError, paramiko.SSHException):
+            return False
+
     def download(self, remote: str, local: Path, progress: Progress | None = None,
                  cancel: threading.Event | None = None, resume: bool = True) -> None:
         local = Path(local)

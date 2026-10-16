@@ -15,7 +15,7 @@ from PySide6.QtCore import (
     QEvent, QEasingCurve, QPoint, QPropertyAnimation, QRect, QSettings, Qt, QTimer, QUrl
 )
 from PySide6.QtGui import (
-    QColor, QCloseEvent, QCursor, QDesktopServices, QKeyEvent
+    QColor, QCloseEvent, QCursor, QDesktopServices, QKeyEvent, QKeySequence, QShortcut
 )
 from PySide6.QtWidgets import (
     QApplication, QDialog, QGraphicsDropShadowEffect, QMenu, QMessageBox, QStackedWidget, QToolTip, QWidget
@@ -53,6 +53,7 @@ from .downloader import DownloadRequest, DownloadWorker, SourceInspector
 from .download_queue import QueueItem, QueueRun
 from .unlocks import ALL_UNLOCK_BITS, COOLDOWN_UNLOCK_BIT, MUSIC_UNLOCK_BIT
 from .future_features import FUTURE_FEATURES
+from .sigil_rail import SigilRail
 from .themes import build_palette, build_stylesheet, ghostblood_tokens
 from .download_controller import DownloadWorkflowMixin
 from .transfer_controller import TransferController
@@ -319,6 +320,7 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         self.pages["home"].download_completion_rename.connect(  # type: ignore[attr-defined]
             self._handle_download_complete_rename
         )
+        self._install_sigil_rail(home_page)
         self.pages["home"].set_unlock_mask(self._unlock_mask)  # type: ignore[attr-defined]
         self._sync_preview_availability()
         self.pages["preferences"].set_unlock_mask(self._effective_unlock_mask())  # type: ignore[attr-defined]
@@ -1652,6 +1654,9 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         if remember:
             self._previous_page_id = self._current_page_id
         self._current_page_id = page_id
+        rail = getattr(self, "sigil_rail", None)
+        if rail is not None:
+            rail.set_page_active(page_id == "home")
         self._sync_body_background_for_page(page_id)
         if requested_page in {"preferences", "downloads", "guide"}:
             self._navigation_selection = requested_page
@@ -2046,6 +2051,9 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
 
     def _apply_scale(self) -> None:
         scale = self.scale_factor
+        rail = getattr(self, "sigil_rail", None)
+        if rail is not None:
+            rail.set_scale(scale)
         border = round(WINDOW.resize_border * scale)
         title_height = round(WINDOW.title_bar_height * scale)
         inner_width = self.width() - border * 2
@@ -2458,6 +2466,31 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
     _FORCE_QUIT_EXIT_SECONDS = 10.0
     _WORKER_STOP_WAIT_MS = 4000
 
+    def _install_sigil_rail(self, home_page) -> None:
+        """Create the edge rail that replaces the Home mode tabs."""
+        raw = str(self.settings.value("secrets/unlock_order", "") or "")
+        saved = [part for part in raw.split(",") if part]
+        rail = SigilRail(self, home_page.MODES, saved)
+        rail.set_textures(
+            self.paths.packaged_data / "ghostblood-dark-stone.png",
+            self.paths.packaged_data / "ghostblood-red-stone.png",
+        )
+        self.sigil_rail = rail
+
+        def switch(mode: str) -> None:
+            home_page.set_mode(mode)
+            rail.set_current(home_page.active_mode())
+
+        rail.mode_requested.connect(switch)
+        rail.order_changed.connect(
+            lambda order: self.settings.setValue("secrets/unlock_order", ",".join(order))
+        )
+        home_page.mode_changed.connect(rail.set_current)
+        home_page.modes_changed.connect(rail.set_available)
+        home_page.modes_changed.connect(lambda _modes: self._refresh_after_label())
+        home_page.after_download_requested.connect(self._choose_after_download)
+        QShortcut(QKeySequence("Ctrl+Shift+R"), self, activated=rail.toggle)
+
     def _connect_transfer(self, home_page) -> None:
         controller = TransferController(
             self.settings,
@@ -2505,7 +2538,12 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         start = Path(str(self.settings.value("transfer/local_dir", "") or "")) if self.settings.value("transfer/local_dir", "") else Path.home() / "Downloads"
         panel.set_local_dir(start if start.is_dir() else Path.home())
         panel.local_dir_changed.connect(lambda name: self.settings.setValue("transfer/local_dir", name))
-        panel.set_recent(list(getattr(self, "_recent_downloads", [])))
+        panel.set_recent(list(getattr(self, "_recent_downloads", [])), getattr(self, "_sent_marks", {}))
+        servers.background_progress.connect(self._send_progress)
+        self.transfer.progress_changed.connect(
+            lambda label, done, total: self._send_progress(done, total) if label.startswith("To ") else None
+        )
+        panel.cancel_requested.connect(self._cancel_active_send)
         panel.set_places(servers.sites.list())
         servers.sites_changed.connect(lambda: panel.set_places(servers.sites.list()))
 
@@ -2557,6 +2595,7 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         panel.cancel_requested.connect(servers.cancel)
         panel.refresh_requested.connect(lambda: servers.refresh() if servers.is_connected() else None)
         panel.key_file_requested.connect(self._choose_ssh_key)
+        panel.compare_requested.connect(lambda: self._compare_folders(servers, panel))
         servers.listing.connect(panel.set_listing)
         servers.password_needed.connect(need_password)
         servers.identity_question.connect(identity)
@@ -2576,6 +2615,19 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
             panel.select_place("nearby")
 
         nearby.approval_requested.connect(incoming)
+
+    def _compare_folders(self, servers, panel) -> None:
+        if not servers.is_connected() or servers.busy():
+            panel.set_status("Connect to a server and wait for transfers to finish first.")
+            return
+        dialog = server_dialogs.CompareDialog(str(panel.local_dir()), servers.path, self)
+        local, remote = dialog.local_dir, dialog.remote_dir
+        dialog.compare_requested.connect(lambda by: servers.compare(Path(local), remote, by))
+        dialog.sync_requested.connect(lambda actions: servers.sync(Path(local), remote, actions))
+        servers.compared.connect(dialog.set_results)
+        dialog.finished.connect(lambda _r: servers.compared.disconnect(dialog.set_results))
+        dialog.start()
+        dialog.open()
 
     def _choose_ssh_key(self, site_id: str) -> None:
         servers = self.servers

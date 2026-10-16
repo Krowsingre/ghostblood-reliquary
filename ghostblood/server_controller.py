@@ -17,6 +17,7 @@ from .servers.base import (
     join,
 )
 from .servers.sites import PasswordVault, SavedSite, SiteStore, connect
+from .servers.sync import Action, compare as compare_folders, run_sync
 from .servers.tree import CONFLICT_RULES, RENAME, download_paths, upload_paths
 from .servers.trust import TrustStore
 
@@ -33,6 +34,8 @@ class ServerController(QObject):
     status = Signal(str)
     progress = Signal(str, int, int)
     finished = Signal(bool, str)
+    compared = Signal(list, str, str)  # [Difference], local folder, server folder
+    background_progress = Signal(int, int)  # bytes done, bytes total of the running background send
     background_done = Signal(str, bool, str)  # site name, ok, message
     _bg_callback = Signal(object, bool, list)
 
@@ -45,11 +48,13 @@ class ServerController(QObject):
         self.path = "/"
         self._cancel = threading.Event()
         self._cancel_bg = threading.Event()
+        self._shutting_down = False
         self._busy = False
         self._lock = threading.Lock()
         self._run_passwords: dict[str, str] = {}  # entered this run only, never written anywhere
         self._bg_jobs: list[tuple] = []
         self._bg_thread: threading.Thread | None = None
+        self._bg_running = False
         self._bg_callback.connect(lambda cb, ok, paths: cb(ok, paths) if cb else None)
 
     # -- saved sites -----------------------------------------------------
@@ -83,7 +88,8 @@ class ServerController(QObject):
                           on_done: Callable[[bool, list[Path]], None] | None = None) -> None:
         with self._lock:
             self._bg_jobs.append((site, password, [Path(p) for p in paths], remote_dir, on_done))
-            if self._bg_thread is None or not self._bg_thread.is_alive():
+            if not self._bg_running:
+                self._bg_running = True
                 self._bg_thread = threading.Thread(target=self._bg_worker, name="server-send", daemon=True)
                 self._bg_thread.start()
 
@@ -94,9 +100,12 @@ class ServerController(QObject):
             while True:
                 with self._lock:
                     if not self._bg_jobs:
+                        self._bg_running = False  # decided under the lock, so a job added now starts a new worker
                         return
                     site, password, paths, remote_dir, on_done = self._bg_jobs.pop(0)
                 ok, message = True, ""
+                if not self._shutting_down:
+                    self._cancel_bg.clear()  # a stop only ever applies to the job that was running
                 try:
                     if session is None or session_site != site.id:
                         if session is not None:
@@ -104,7 +113,10 @@ class ServerController(QObject):
                         session = connect(site, password, self.trust)
                         session_site = site.id
                     target = remote_dir or session.home()
-                    summary = upload_paths(session, paths, target, conflict=RENAME, cancel=self._cancel_bg)
+                    summary = upload_paths(
+                        session, paths, target, conflict=RENAME, cancel=self._cancel_bg,
+                        report=lambda _name, done, total: self.background_progress.emit(done, total),
+                    )
                     if summary.failed or summary.skipped:
                         ok = False
                         message = summary.failed[0][1] if summary.failed else "Some files were skipped."
@@ -125,6 +137,9 @@ class ServerController(QObject):
                 self.background_done.emit(site.name, ok, message)
                 self._bg_callback.emit(on_done, ok, paths if ok else [])
         finally:
+            with self._lock:
+                if self._bg_thread is threading.current_thread():
+                    self._bg_running = False  # also covers a worker that died on an error
             if session is not None:
                 session.close()
 
@@ -223,6 +238,45 @@ class ServerController(QObject):
         return self._transfer("Upload", lambda s, c, r: upload_paths(
             s, paths, target, conflict=conflict, cancel=c, report=r), refresh=True)
 
+    def compare(self, local_dir: Path, remote_dir: str, by: str = "time") -> bool:
+        """Look at both folders and report how they differ. Changes nothing."""
+        session = self._session
+        if session is None or self._busy:
+            return False
+        self._busy = True
+        self._cancel.clear()
+        self.status.emit("Comparing folders...")
+
+        def work() -> None:
+            try:
+                differences = compare_folders(session, Path(local_dir), remote_dir, by, self._cancel)
+            except Cancelled:
+                self._busy = False
+                self.status.emit("Comparing was cancelled.")
+                self.compared.emit([], str(local_dir), remote_dir)
+                return
+            except RemoteError as exc:
+                self._busy = False
+                self.status.emit(str(exc))
+                self.compared.emit([], str(local_dir), remote_dir)
+                return
+            except Exception as exc:  # noqa: BLE001 - never leave the page stuck
+                self._busy = False
+                self.status.emit(f"Could not compare the folders: {exc}")
+                self.compared.emit([], str(local_dir), remote_dir)
+                return
+            self._busy = False
+            self.status.emit(f"Compared {len(differences)} files.")
+            self.compared.emit(differences, str(local_dir), remote_dir)
+
+        self._background(work)
+        return True
+
+    def sync(self, local_dir: Path, remote_dir: str, actions: list[Action]) -> bool:
+        """Copy what the chosen actions name. Never deletes anything."""
+        return self._transfer("Sync", lambda s, c, r: run_sync(
+            s, Path(local_dir), remote_dir, actions, cancel=c, report=r), refresh=True)
+
     def _transfer(self, label: str, run, refresh: bool = False) -> bool:
         session = self._session
         if session is None or self._busy:
@@ -258,7 +312,12 @@ class ServerController(QObject):
         self._background(work)
         return True
 
+    def cancel_background(self) -> None:
+        """Stop the send that is running in the background (the next one still runs)."""
+        self._cancel_bg.set()
+
     def shutdown(self) -> None:
+        self._shutting_down = True
         self._cancel.set()
         self._cancel_bg.set()
         self.disconnect_site()

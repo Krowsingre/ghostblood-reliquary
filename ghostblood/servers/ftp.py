@@ -5,6 +5,7 @@ import hashlib
 import re
 import ssl
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -139,6 +140,14 @@ class FtpSession(RemoteSession):
         except (OSError, ftplib.Error, EOFError) as exc:
             self._drop()
             raise RemoteError(f"Could not create {path}: {exc}") from exc
+
+    def set_mtime(self, path: str, when: float) -> bool:
+        stamp = time.strftime("%Y%m%d%H%M%S", time.gmtime(when))
+        try:
+            self._conn().voidcmd(f"MFMT {stamp} {path}")
+            return True
+        except (OSError, ftplib.Error, EOFError):
+            return False
 
     # -- transfer --------------------------------------------------------
     def download(self, remote: str, local: Path, progress: Progress | None = None,

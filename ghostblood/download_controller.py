@@ -1526,7 +1526,9 @@ class DownloadWorkflowMixin:
         if run is None:
             return "Downloading"
         done = sum(run.counts.values())
-        return f"Downloading \u00b7 {done} of {run.total} done"
+        sending = self._outbox_summary() if hasattr(self, "_outbox_summary") else ""
+        suffix = f" \u00b7 {sending}" if sending else ""
+        return f"Downloading \u00b7 {done} of {run.total} done{suffix}"
 
     def _schedule_parallel(self) -> None:
         run, plan = self.queue_run, self._parallel_plan
@@ -1667,11 +1669,16 @@ class DownloadWorkflowMixin:
                     "cancellable": not stopping and not item.is_live,
                 }
             )
+        if hasattr(self, "_send_rows"):
+            rows.extend(self._send_rows())  # sends share the queue's rows
         self.pages["home"].update_parallel_downloads(  # type: ignore[attr-defined]
             self._parallel_heading(), rows
         )
 
     def _parallel_row_action(self, index: int, action: str) -> None:
+        if index < 0:
+            self._send_row_action(index, action)  # a send, not a download
+            return
         worker = self._parallel_workers.get(index)
         run = self.queue_run
         if worker is None or run is None or index in self._parallel_stops:

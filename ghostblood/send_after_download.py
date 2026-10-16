@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import shutil
+from dataclasses import dataclass, field
 from pathlib import Path
 
+from PySide6.QtCore import QTimer
 from PySide6.QtGui import QAction, QCursor
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -18,6 +20,31 @@ from PySide6.QtWidgets import (
 
 RULE_KEY = "transfer/after_download"
 REMOVE_KEY = "transfer/remove_after_send"
+
+
+@dataclass
+class SendJob:
+    """One thing waiting to be sent, shown in the same rows as the downloads."""
+
+    key: int  # negative, so it can never clash with a download's queue index
+    paths: list[Path]
+    target: dict
+    remove: bool
+    state: str = "waiting"  # waiting | sending
+    attempt: int = 0
+    done: int = 0
+    total: int = 0
+    marked: list[Path] = field(default_factory=list)
+
+    @property
+    def name(self) -> str:
+        return str(self.target.get("name") or "the other device")
+
+    @property
+    def title(self) -> str:
+        first = self.paths[0].name if self.paths else "files"
+        extra = len(self.paths) - 1
+        return f"Sending {first}" + (f" and {extra} more" if extra > 0 else "") + f" to {self.name}"
 
 
 class SendAfterDownloadMixin:
@@ -39,6 +66,44 @@ class SendAfterDownloadMixin:
 
     def set_after_download_rule(self, rule: dict | None) -> None:
         self.settings.setValue(RULE_KEY, json.dumps(rule) if rule else "")  # type: ignore[attr-defined]
+        self._refresh_after_label()
+
+    def _refresh_after_label(self) -> None:
+        """Keep the location step's after-download button in step with the rule."""
+        home = self.pages.get("home")  # type: ignore[attr-defined]
+        if home is None:
+            return
+        if not self._transfer_available():
+            home.set_after_download_text(None)
+            return
+        rule = self.after_download_rule()
+        name = str(rule.get("name") or "") if rule else ""
+        home.set_after_download_text(f"After: send to {name}" if name else "After: keep here")
+
+    def _choose_after_download(self) -> None:
+        """The After button in the location step: pick where finished downloads go."""
+        self.transfer.start_discovery()  # type: ignore[attr-defined]
+        menu = QMenu(self)  # type: ignore[arg-type]
+        current = self.after_download_rule()
+        keep = QAction("Keep on this computer", menu)
+        keep.setCheckable(True)
+        keep.setChecked(not current)
+        keep.triggered.connect(lambda _c=False: self.set_after_download_rule(None))
+        menu.addAction(keep)
+        for label, target in self._places_for_sending():
+            action = QAction(f"Send to {label}", menu)
+            action.setCheckable(True)
+            action.setChecked(bool(current) and current.get("id") == target["id"])
+            action.triggered.connect(lambda _c=False, t=target: self.set_after_download_rule(t))
+            menu.addAction(action)
+        menu.addSeparator()
+        remove = QAction("Remove my copy once it has arrived", menu)
+        remove.setCheckable(True)
+        remove.setChecked(self.remove_after_send())
+        remove.triggered.connect(lambda checked=False: self.settings.setValue(REMOVE_KEY, bool(checked)))  # type: ignore[attr-defined]
+        menu.addAction(remove)
+        button = self.pages["home"].folder_picker.after_button  # type: ignore[attr-defined]
+        menu.exec(button.mapToGlobal(button.rect().bottomLeft()))
 
     def remove_after_send(self) -> bool:
         return str(self.settings.value(REMOVE_KEY, False)).lower() in {"1", "true", "yes"}  # type: ignore[attr-defined]
@@ -56,7 +121,7 @@ class SendAfterDownloadMixin:
         if output_path not in self._recent_downloads:
             self._recent_downloads.append(output_path)
             del self._recent_downloads[:-100]
-        self.pages["home"].transfer_panel.set_recent(self._recent_downloads)  # type: ignore[attr-defined]
+        self.pages["home"].transfer_panel.set_recent(self._recent_downloads, getattr(self, "_sent_marks", {}))  # type: ignore[attr-defined]
         rule = self.after_download_rule()
         if rule and self._transfer_available():
             self._send_outputs([Path(output_path)], rule, self.remove_after_send())
@@ -64,28 +129,88 @@ class SendAfterDownloadMixin:
     def _remember_completion(self, paths: list[str]) -> None:
         self._completion_paths = [p for p in paths if p]
 
-    # -- sending -----------------------------------------------------------
+    # -- sending: one queue, shared with the download rows ----------------------
+    def _outbox(self) -> list[SendJob]:
+        if not hasattr(self, "_outbox_jobs"):
+            self._outbox_jobs: list[SendJob] = []
+            self._outbox_next_key = 0
+            self._sent_marks: dict[str, str] = {}
+        return self._outbox_jobs
+
     def _send_outputs(self, paths: list[Path], target: dict, remove: bool) -> None:
         paths = [p for p in paths if p.exists()]
         if not paths:
             return
+        jobs = self._outbox()
+        self._outbox_next_key -= 1
+        jobs.append(SendJob(self._outbox_next_key, paths, target, remove))
+        self._outbox_changed()
+        self._pump_outbox()
+
+    def _outbox_changed(self) -> None:
+        refresh = getattr(self, "_refresh_parallel_card", None)
+        if refresh is not None:
+            refresh()
+
+    def _panel(self):
+        return self.pages["home"].transfer_panel  # type: ignore[attr-defined]
+
+    def _pump_outbox(self) -> None:
+        jobs = self._outbox()
+        if any(job.state == "sending" for job in jobs):
+            return
+        job = next((j for j in jobs if j.state == "waiting"), None)
+        if job is None:
+            return
+        job.state = "sending"
+        job.attempt += 1
+        job.done = job.total = 0
+        self._outbox_changed()
+        self._start_job(job)
+
+    def _finish_job(self, job: SendJob, attempt: int, ok: bool, arrived: list[Path]) -> None:
+        jobs = self._outbox()
+        if job not in jobs or job.state != "sending" or job.attempt != attempt:
+            self._pump_outbox()  # a stopped attempt reports back late
+            return
+        jobs.remove(job)
+        done_paths = arrived or (job.paths if ok else [])
+        if ok:
+            for path in done_paths:
+                self._sent_marks[str(path)] = job.name
+            self._panel().set_recent(self._recent_downloads, self._sent_marks)
+            if job.remove:
+                self._remove_local(done_paths)
+        self._append_message_log(  # type: ignore[attr-defined]
+            f"Send after download to {job.name}: {'done' if ok else 'not completed'}"
+            + (" (local copy removed)." if ok and job.remove else ".")
+        )
+        self._outbox_changed()
+        self._pump_outbox()
+
+    def _fail_job(self, job: SendJob, message: str) -> None:
+        jobs = self._outbox()
+        if job in jobs:
+            jobs.remove(job)
+        self._panel().set_status(message)
+        self._outbox_changed()
+        self._pump_outbox()
+
+    def _start_job(self, job: SendJob) -> None:
         transfer = self.transfer  # type: ignore[attr-defined]
         servers = self.servers  # type: ignore[attr-defined]
-        panel = self.pages["home"].transfer_panel  # type: ignore[attr-defined]
-        name = str(target.get("name") or "the other device")
+        panel = self._panel()
+        target, paths, attempt = job.target, job.paths, job.attempt
 
         def done(ok: bool, arrived: list[Path]) -> None:
-            if ok and remove:
-                self._remove_local(arrived or paths)
-            self._append_message_log(  # type: ignore[attr-defined]
-                f"Send after download to {name}: {'done' if ok else 'not completed'}"
-                + (" (local copy removed)." if ok and remove else ".")
-            )
+            self._finish_job(job, attempt, ok, arrived)
 
         if target["kind"] == "device":
             def found(peer) -> None:
+                if job.state != "sending" or job.attempt != attempt:
+                    return
                 if peer is None:
-                    panel.set_status(f"{name} was not found on the network, so the files stayed here.")
+                    self._fail_job(job, f"{job.name} was not found on the network, so the files stayed here.")
                     return
                 transfer.send(peer, paths, done)
 
@@ -93,7 +218,7 @@ class SendAfterDownloadMixin:
             return
         site = next((s for s in servers.sites.list() if s.id == target["id"]), None)
         if site is None:
-            panel.set_status("That server is no longer saved, so the files stayed here.")
+            self._fail_job(job, "That server is no longer saved, so the files stayed here.")
             return
         password = servers.credentials_for(site)
         if password is None:
@@ -101,6 +226,7 @@ class SendAfterDownloadMixin:
 
             dialog = server_dialogs.PasswordDialog(site, "", servers.vault_available(), self)  # type: ignore[arg-type]
             if not dialog.exec():
+                self._fail_job(job, f"Sending to {job.name} was cancelled.")
                 return
             password = dialog.password.text()
             servers.remember_for_run(site.id, password)
@@ -109,7 +235,70 @@ class SendAfterDownloadMixin:
 
                 PasswordVault.store(site.id, password)
         servers.upload_background(site, password, paths, str(target.get("dir") or ""), done)
-        panel.set_status(f"Sending to {name}...")
+        panel.set_status(f"Sending to {job.name}...")
+
+    def _sending_job(self) -> SendJob | None:
+        return next((j for j in self._outbox() if j.state == "sending"), None)
+
+    def _send_progress(self, done: int, total: int) -> None:
+        job = self._sending_job()
+        if job is not None:
+            job.done, job.total = done, total
+            self._outbox_changed()
+
+    def _send_rows(self) -> list[dict]:
+        """Rows for the function bar's progress card, one per job in the shared queue."""
+        jobs = self._outbox()
+        waiting = [j for j in jobs if j.state == "waiting"]
+        rows = []
+        for job in jobs:
+            if job.state != "sending":
+                continue
+            percent = (100.0 * job.done / job.total) if job.total else None
+            rows.append({
+                "key": job.key,
+                "kind": "send",
+                "title": job.title,
+                "percent": percent,
+                "detail": "Sending" + (f"  \u2022  {len(waiting)} waiting" if waiting else ""),
+                "can_return": bool(waiting),
+                "cancellable": True,
+            })
+        return rows
+
+    def _outbox_summary(self) -> str:
+        count = len(self._outbox())
+        return f"{count} sending" if count else ""
+
+    def _send_row_action(self, key: int, action: str) -> None:
+        jobs = self._outbox()
+        job = next((j for j in jobs if j.key == key), None)
+        if job is None:
+            return
+        was_sending = job.state == "sending"
+        if action == "return" and any(j is not job and j.state == "waiting" for j in jobs):
+            job.state = "waiting"
+            jobs.remove(job)
+            jobs.append(job)  # to the back of the line
+        else:
+            jobs.remove(job)
+        if was_sending:
+            self._stop_backends()
+        self._outbox_changed()
+        if not was_sending:
+            return
+        # The stopped attempt reports back on its own and starts the next job.
+        if not any(j.state == "sending" for j in jobs):
+            QTimer.singleShot(0, self._pump_outbox)
+
+    def _stop_backends(self) -> None:
+        self.transfer.cancel_send()  # type: ignore[attr-defined]
+        self.servers.cancel_background()  # type: ignore[attr-defined]
+
+    def _cancel_active_send(self) -> None:
+        job = self._sending_job()
+        if job is not None:
+            self._send_row_action(job.key, "remove")
 
     @staticmethod
     def _remove_local(paths: list[Path]) -> None:

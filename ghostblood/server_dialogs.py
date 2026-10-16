@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -15,12 +17,15 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSpinBox,
+    QTableWidget,
+    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
 from .servers.base import ChangedIdentity, UnknownIdentity
 from .servers.sites import PROTOCOL_LABELS, PROTOCOLS, SavedSite
+from .servers import sync as folder_sync
 
 
 class AddServerDialog(QDialog):
@@ -195,3 +200,149 @@ class KeyFileDialog(QDialog):
 
     def key_file(self) -> str:
         return self.path.text().strip()
+
+
+def _size_text(size: int) -> str:
+    value = float(size)
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024 or unit == "GB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{size} B"
+
+
+def _date_text(when: float) -> str:
+    from datetime import datetime
+
+    return datetime.fromtimestamp(when).strftime("%Y-%m-%d %H:%M") if when else ""
+
+
+class CompareDialog(QDialog):
+    """Shows how a local folder and a server folder differ and copies what the person chooses.
+
+    Nothing is ever deleted. With rows selected only those rows are copied;
+    with none selected every difference is.
+    """
+
+    compare_requested = Signal(str)  # "time" or "size"
+    sync_requested = Signal(list)  # [Action]
+
+    def __init__(self, local_dir: str, remote_dir: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Compare folders")
+        self.resize(720, 460)
+        self._differences: list[folder_sync.Difference] = []
+        self.local_dir, self.remote_dir = local_dir, remote_dir
+        self.heading = QLabel(f"This computer: {local_dir}\nServer: {remote_dir}", self)
+        self.heading.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.by = QComboBox(self)
+        self.by.addItem("Compare size and date", folder_sync.BY_TIME)
+        self.by.addItem("Compare size only", folder_sync.BY_SIZE)
+        self.by.currentIndexChanged.connect(lambda _i: self.start())
+        self.show_same = QCheckBox("Show files that match", self)
+        self.show_same.toggled.connect(lambda _on: self._fill())
+        self.table = QTableWidget(0, 4, self)
+        self.table.setHorizontalHeaderLabels(["File", "Difference", "This computer", "Server"])
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.setColumnWidth(0, 260)
+        self.table.setColumnWidth(1, 170)
+        self.table.setColumnWidth(2, 140)
+        self.summary = QLabel("Looking at both folders...", self)
+        self.upload_button = QPushButton("Copy to server", self)
+        self.download_button = QPushButton("Copy to this computer", self)
+        self.both_button = QPushButton("Make both match", self)
+        self.close_button = QPushButton("Close", self)
+        self.upload_button.clicked.connect(lambda _c=False: self._sync(folder_sync.UPLOAD))
+        self.download_button.clicked.connect(lambda _c=False: self._sync(folder_sync.DOWNLOAD))
+        self.both_button.clicked.connect(lambda _c=False: self._sync(folder_sync.BOTH))
+        self.close_button.clicked.connect(self.reject)
+        self.table.itemSelectionChanged.connect(self._update_buttons)
+        self.note = QLabel(
+            "Nothing is deleted. \"Make both match\" copies new and newer files each way; "
+            "files with the same date but a different size are left for you to decide.",
+            self,
+        )
+        self.note.setWordWrap(True)
+        options = QHBoxLayout()
+        options.addWidget(self.by)
+        options.addWidget(self.show_same)
+        options.addStretch(1)
+        buttons = QHBoxLayout()
+        buttons.addWidget(self.upload_button)
+        buttons.addWidget(self.download_button)
+        buttons.addWidget(self.both_button)
+        buttons.addStretch(1)
+        buttons.addWidget(self.close_button)
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.heading)
+        layout.addLayout(options)
+        layout.addWidget(self.table, 1)
+        layout.addWidget(self.summary)
+        layout.addWidget(self.note)
+        layout.addLayout(buttons)
+        self._update_buttons()
+
+    def start(self) -> None:
+        self._set_busy(True)
+        self.compare_requested.emit(str(self.by.currentData()))
+
+    def _set_busy(self, busy: bool) -> None:
+        self.summary.setText("Looking at both folders..." if busy else self.summary.text())
+        for button in (self.upload_button, self.download_button, self.both_button):
+            button.setEnabled(not busy)
+        self.by.setEnabled(not busy)
+
+    def set_results(self, differences: list) -> None:
+        self._differences = list(differences)
+        self.by.setEnabled(True)
+        self._fill()
+
+    def _visible(self) -> list[folder_sync.Difference]:
+        return [d for d in self._differences if self.show_same.isChecked() or d.kind != folder_sync.SAME]
+
+    def _fill(self) -> None:
+        rows = self._visible()
+        self.table.setRowCount(len(rows))
+        for row, diff in enumerate(rows):
+            local = f"{_size_text(diff.local_size)}  {_date_text(diff.local_mtime)}" if diff.kind != folder_sync.ONLY_REMOTE else ""
+            remote = f"{_size_text(diff.remote_size)}  {_date_text(diff.remote_mtime)}" if diff.kind != folder_sync.ONLY_LOCAL else ""
+            for column, text in enumerate((diff.rel, folder_sync.describe(diff), local, remote)):
+                item = QTableWidgetItem(text)
+                item.setData(Qt.ItemDataRole.UserRole, diff.rel)
+                self.table.setItem(row, column, item)
+        differing = [d for d in self._differences if d.kind != folder_sync.SAME]
+        if not self._differences:
+            self.summary.setText("No files found in either folder.")
+        elif not differing:
+            self.summary.setText("Both folders match.")
+        else:
+            self.summary.setText(f"{len(differing)} of {len(self._differences)} files differ.")
+        self._update_buttons()
+
+    def _chosen(self) -> list[folder_sync.Difference]:
+        selected = {self.table.item(i.row(), 0).data(Qt.ItemDataRole.UserRole) for i in self.table.selectedIndexes()}
+        pool = self._visible()
+        if selected:
+            return [d for d in pool if d.rel in selected]
+        return [d for d in self._differences if d.kind != folder_sync.SAME]
+
+    def _update_buttons(self) -> None:
+        chosen = self._chosen()
+        for button, direction in (
+            (self.upload_button, folder_sync.UPLOAD),
+            (self.download_button, folder_sync.DOWNLOAD),
+            (self.both_button, folder_sync.BOTH),
+        ):
+            count = len(folder_sync.plan_sync(chosen, direction))
+            button.setEnabled(count > 0)
+            base = {"upload": "Copy to server", "download": "Copy to this computer", "both": "Make both match"}[direction]
+            button.setText(f"{base} ({count})" if count else base)
+
+    def _sync(self, direction: str) -> None:
+        actions = folder_sync.plan_sync(self._chosen(), direction)
+        if actions:
+            self.sync_requested.emit(actions)
+            self.accept()

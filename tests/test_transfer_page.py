@@ -302,6 +302,91 @@ class TransferPageTests(unittest.TestCase):
         QTest.qWait(1500)
         self.assertTrue(stay.exists())
 
+    def test_sends_share_the_queue_rows_and_can_be_returned_or_removed(self) -> None:
+        window = self.window
+        started: list[int] = []
+        stopped: list[int] = []
+        window._start_job = lambda job: started.append(job.key)  # no real network here
+        window._stop_backends = lambda: stopped.append(1)
+        a, b = self.root / "a.mp4", self.root / "b.mp4"
+        for f in (a, b):
+            f.write_bytes(b"x" * 10)
+        target = {"kind": "device", "id": "abc", "name": "Phone"}
+        window._send_outputs([a], target, False)
+        window._send_outputs([b], target, False)
+        self.assertEqual(len(started), 1)  # one at a time, in order
+        first = window._sending_job()
+        self.assertTrue(first.key < 0)
+        window._send_progress(5, 10)
+        rows = window._send_rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["percent"], 50.0)
+        self.assertEqual(rows[0]["kind"], "send")
+        self.assertTrue(rows[0]["can_return"])  # another file is waiting
+        self.assertIn("a.mp4", rows[0]["title"])
+        self.assertIn("2 sending", window._outbox_summary())
+        # the same card the downloads use shows the row and offers its choices
+        card = self.home.parallel_card
+        card.set_rows(rows)
+        self.assertEqual(card.row_count(), 1)
+        # Return to queue: stops it, it goes to the back, the next file starts
+        window._parallel_row_action(first.key, "return")
+        self.assertEqual(stopped, [1])
+        wait_for(lambda: len(started) == 2, 2000)
+        self.assertEqual(len(started), 2)
+        second = window._sending_job()
+        self.assertNotEqual(second.key, first.key)
+        self.assertEqual(sorted(j.state for j in window._outbox()), ["sending", "waiting"])
+        self.assertIs(window._outbox()[-1], first)  # the returned file went to the back
+        # nothing is waiting behind the running one now except the returned file
+        window._parallel_row_action(second.key, "remove")
+        wait_for(lambda: len(started) == 3, 2000)
+        self.assertEqual(len(started), 3)  # the returned file starts again
+        last = window._sending_job()
+        self.assertIs(last, first)
+        self.assertFalse(window._send_rows()[0]["can_return"])  # alone: only Remove makes sense
+        window._parallel_row_action(last.key, "remove")
+        self.assertEqual(window._outbox(), [])
+
+    def test_sent_files_are_marked_in_recently_downloaded(self) -> None:
+        window = self.window
+        clip = self.root / "clip.mp4"
+        clip.write_bytes(b"12345")
+        window._note_download_success(str(clip))
+        window._start_job = lambda job: None
+        window._send_outputs([clip], {"kind": "device", "id": "x", "name": "Phone"}, False)
+        job = window._sending_job()
+        window._finish_job(job, job.attempt, True, [clip])
+        panel = self.home.transfer_panel
+        panel.local_source.setCurrentIndex(1)
+        panel.local_source.activated.emit(1)
+        self.assertIn("sent to Phone", panel.local_list.item(0).text())
+        self.assertTrue(clip.exists())
+
+    def test_location_step_offers_the_after_download_choice(self) -> None:
+        from ghostblood.download_location import DownloadLocationPlan
+
+        window, home = self.window, self.home
+        plan = DownloadLocationPlan(
+            source_url="https://test.example/media", media_mode="video",
+            destination_directory=self.root,
+        )
+        home.begin_download_location_step(plan)
+        QTest.qWait(450)
+        button = home.folder_picker.after_button
+        self.assertTrue(button.isVisible())
+        self.assertEqual(button.text(), "After: keep here")
+        self.assertLess(button.geometry().right(), home.folder_picker.cancel_button.geometry().left())
+        self.assertGreater(button.geometry().left(), home.folder_picker.browser_toggle.geometry().right())
+        window.set_after_download_rule({"kind": "device", "id": "abc", "name": "Phone"})
+        self.assertEqual(button.text(), "After: send to Phone")
+        window.set_after_download_rule(None)
+        self.assertEqual(button.text(), "After: keep here")
+        # without Transfer unlocked the choice does not exist
+        window._unlock_mask = 0
+        home.set_unlock_mask(0)
+        self.assertTrue(button.isHidden())
+
     def test_completion_card_offers_send_only_when_transfer_is_unlocked(self) -> None:
         card = self.home.download_complete
         done = self.root / "video.mp4"

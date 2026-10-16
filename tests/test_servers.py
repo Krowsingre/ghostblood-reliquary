@@ -113,6 +113,14 @@ class _SftpFiles(paramiko.SFTPServerInterface):
             return paramiko.SFTPServer.convert_errno(exc.errno)
         return paramiko.SFTP_OK
 
+    def chattr(self, path, attr):
+        try:
+            if attr.st_mtime is not None:
+                os.utime(self._real(path), (attr.st_atime or attr.st_mtime, attr.st_mtime))
+        except OSError as exc:
+            return paramiko.SFTPServer.convert_errno(exc.errno)
+        return paramiko.SFTP_OK
+
     def canonicalize(self, path):
         return "/" + path.lstrip("/") if path not in {".", ""} else "/"
 

@@ -1857,7 +1857,7 @@ class PreferencesPage(ScrollSidebarPage):
                 ],
             },
             "transfer": {
-                "intro": "Transfer sends files and folders to nearby devices running Ghostblood (or LocalSend) and receives from them. Receiving is off until you turn it on, and every incoming transfer waits for your Accept. Server browsing (FTP, FTPS, SFTP) is planned.",
+                "intro": "Transfer sends files and folders to nearby devices running Ghostblood (or LocalSend) and receives from them. Receiving is off until you turn it on, and every incoming transfer waits for your Accept unless you chose to trust that device. It also browses FTP, FTPS and SFTP servers, can compare a folder with a server folder and copy what is missing or newer (nothing is ever deleted), and can send finished downloads on automatically. Show or hide the sigil rail beside the window with its edge handle or Ctrl+Shift+R.",
                 "steps": [
                     ("Choose Media", "Select local files or completed Reliquary downloads.", "folder"),
                     ("Choose a Destination", "Select a configured destination or connected device.", "transfer"),

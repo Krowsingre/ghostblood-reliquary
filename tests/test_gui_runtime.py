@@ -1098,7 +1098,7 @@ class GuiRuntimeTests(unittest.TestCase):
             "search": "Search is not yet available.",
         }
         for mode, message in expected.items():
-            self.assertFalse(home.mode_tabs[mode].isHidden())
+            self.assertTrue(home.mode_tabs[mode].isHidden())  # switching moved to the sigil rail
             home.set_mode(mode)
             self.app.processEvents()
             self.assertEqual(home.current_mode, mode)

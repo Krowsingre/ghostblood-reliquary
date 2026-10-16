@@ -68,6 +68,7 @@ class TransferPanel(QWidget):
     upload_requested = Signal(list, str)  # [Path], conflict rule
     after_download_requested = Signal()
     trusted_requested = Signal()
+    compare_requested = Signal()
     local_dir_changed = Signal(str)
     key_file_requested = Signal(str)  # site id
 
@@ -82,6 +83,7 @@ class TransferPanel(QWidget):
         self._sites: list[SavedSite] = []
         self._local_dir = Path.home()
         self._recent: list[str] = []
+        self._sent: dict[str, str] = {}
 
         # left pane
         self.local_source = QComboBox(self)
@@ -195,8 +197,9 @@ class TransferPanel(QWidget):
     def local_dir(self) -> Path:
         return self._local_dir
 
-    def set_recent(self, paths: list[str]) -> None:
+    def set_recent(self, paths: list[str], sent: dict[str, str] | None = None) -> None:
         self._recent = [p for p in paths if p]
+        self._sent = dict(sent or {})
         if self.local_source.currentData() == "recent":
             self._load_local()
 
@@ -208,7 +211,10 @@ class TransferPanel(QWidget):
             for raw in reversed(self._recent):
                 path = Path(raw)
                 if path.exists():
-                    item = QListWidgetItem(path.name + (f"   {_size_text(path.stat().st_size)}" if path.is_file() else ""))
+                    text = path.name + (f"   {_size_text(path.stat().st_size)}" if path.is_file() else "")
+                    if str(path) in self._sent:
+                        text += f"   \u2713 sent to {self._sent[str(path)]}"
+                    item = QListWidgetItem(text)
                     item.setData(_ROLE_PATH, str(path))
                     item.setToolTip(str(path))
                     self.local_list.addItem(item)
@@ -468,6 +474,7 @@ class TransferPanel(QWidget):
         site_id = self.current_place()
         if site_id != "nearby":
             menu.addAction("Disconnect").triggered.connect(lambda _c=False: self.disconnect_requested.emit())
+            menu.addAction("Compare this folder...").triggered.connect(lambda _c=False: self.compare_requested.emit())
             menu.addAction("Use an SSH key file...").triggered.connect(
                 lambda _c=False: self.key_file_requested.emit(site_id)
             )

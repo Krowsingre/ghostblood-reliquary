@@ -74,6 +74,10 @@ class RemoteSession:
     def mkdir(self, path: str) -> None:
         raise NotImplementedError
 
+    def set_mtime(self, path: str, when: float) -> bool:
+        """Best effort: give a remote file the modified time of its local original."""
+        return False
+
     def exists(self, path: str) -> bool:
         parent, name = posixpath.split(path.rstrip("/"))
         try:
