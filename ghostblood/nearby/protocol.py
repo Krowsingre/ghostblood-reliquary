@@ -36,6 +36,7 @@ class DeviceInfo:
         }
         if announce is not None:
             wire["announce"] = announce
+            wire["announcement"] = announce  # older LocalSend versions use this name
         return wire
 
     @classmethod

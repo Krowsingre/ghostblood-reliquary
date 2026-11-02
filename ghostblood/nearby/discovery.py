@@ -7,7 +7,8 @@ import threading
 import time
 from typing import Callable
 
-from .client import fetch_info, probe_peer, register_with
+from .client import fetch_info, is_listening, probe_peer, register_with
+from .identity import Identity
 from .protocol import MULTICAST_GROUP, PORT, DeviceInfo, dumps
 
 ANNOUNCE_EVERY_SECONDS = 6.0
@@ -53,11 +54,13 @@ class Discovery:
         group: str = MULTICAST_GROUP,
         loopback: bool = False,
         on_event: Callable[[str], None] | None = None,
+        identity: Callable[[], Identity | None] | None = None,
     ) -> None:
         self._me = me
         self._on_announce = on_announce or (lambda _peer: None)
         self._port, self._group, self._loopback = port, group, loopback
         self._event = on_event or (lambda _text: None)
+        self._identity = identity or (lambda: None)
         self._misses: dict[str, int] = {}
         self._joined: set[str] = set()
         self._scanning = False
@@ -135,7 +138,9 @@ class Discovery:
                         if not queue:
                             return
                         address = queue.pop()
-                    peer = fetch_info(address, self._port, timeout=SCAN_TIMEOUT)
+                    if not is_listening(address, self._port, SCAN_TIMEOUT):
+                        continue
+                    peer = fetch_info(address, self._port, timeout=3.0)
                     if peer is not None:
                         self.add_peer(peer)
                         self._on_announce(peer)
@@ -236,6 +241,12 @@ class Discovery:
                 pass
 
     def _announce_loop(self) -> None:
+        # Said a few times at the start, since one message is easily lost.
+        for pause in (0.5, 1.5):
+            self._join_groups()
+            self.announce()
+            if self._stop.wait(pause):
+                return
         while not self._stop.is_set():
             self._join_groups()
             self.announce()
@@ -248,7 +259,7 @@ class Discovery:
     def _reply(self, peer: DeviceInfo) -> None:
         """Answer an announcement so the other device lists us (LocalSend: HTTP register, else multicast)."""
         me = self._me()
-        if register_with(peer, me):
+        if register_with(peer, me, self._identity()):
             return
         self._event(f"Could not reach {peer.alias} at {peer.address}:{peer.port} to answer; replying by multicast.")
         sock = self._sock
@@ -277,7 +288,7 @@ class Discovery:
         if peer is None or peer.fingerprint == self._me().fingerprint:
             return
         self.add_peer(peer)
-        if isinstance(message, dict) and message.get("announce"):
+        if isinstance(message, dict) and (message.get("announce") or message.get("announcement")):
             self._on_announce(peer)
             if self._sock is not None:
                 threading.Thread(target=self._reply, args=(peer,), name="nearby-reply", daemon=True).start()

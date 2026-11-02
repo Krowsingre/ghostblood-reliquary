@@ -21,7 +21,7 @@ from .nearby.identity import default_alias, load_or_create_identity
 from .nearby.protocol import PORT, DeviceInfo, FileMeta
 from .nearby.server import ReceiveServer, Session
 
-APPROVAL_SECONDS = 60.0
+APPROVAL_SECONDS = 120.0
 
 
 def _size_text(size: int) -> str:
@@ -149,7 +149,10 @@ class TransferController(QObject):
         if self._discovery is not None:
             return
         self._ensure_identity()
-        self._discovery = Discovery(self._me, on_announce=lambda _p: self._announced.emit(), on_event=self._note)
+        self._discovery = Discovery(
+            self._me, on_announce=lambda _p: self._announced.emit(), on_event=self._note,
+            identity=lambda: self._identity,
+        )
         if not self._discovery.start():
             self.error = self._discovery.error or "Nearby search could not start."
             self._note(self.error)
@@ -388,7 +391,9 @@ class TransferController(QObject):
                 "waiting for the other device to accept."
             )
             try:
-                sent = send_files(peer, me, files, on_progress=progress, cancel=self._cancel)
+                sent = send_files(
+                    peer, me, files, on_progress=progress, cancel=self._cancel, identity=self._identity,
+                )
             except Declined:
                 ok, message = False, f"{peer.alias} declined the files."
             except Busy:

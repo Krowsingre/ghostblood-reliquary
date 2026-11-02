@@ -17,7 +17,7 @@ from .identity import Identity
 from .protocol import API, PORT, DeviceInfo, FileMeta, dumps, safe_relative_name
 
 APPROVAL_TIMEOUT_SECONDS = 60.0
-IDLE_SESSION_SECONDS = 120.0
+IDLE_SESSION_SECONDS = 180.0
 MAX_FILES = 20000
 CHUNK = 256 * 1024
 
@@ -45,6 +45,59 @@ def unique_path(path: Path) -> Path:
         if not candidate.exists():
             return candidate
     raise OSError("Too many files with the same name.")
+
+
+def put_in_place(source: Path, target: Path) -> None:
+    """Move a finished file into place. Antivirus software sometimes holds a new file for a
+    moment on Windows, so it is tried again, then copied instead."""
+    for _attempt in range(10):
+        try:
+            source.replace(target)
+            return
+        except OSError:
+            time.sleep(0.2)
+    shutil.copyfile(source, target)
+    source.unlink(missing_ok=True)
+
+
+def _body_chunks(stream, length: int | None, chunked: bool):
+    """The request body as pieces: exactly `length` bytes, HTTP chunks, or until the sender closes."""
+    if chunked:
+        while True:
+            line = stream.readline(1024)
+            if not line:
+                raise ConnectionError("The sender stopped.")
+            try:
+                size = int(line.split(b";", 1)[0].strip() or b"0", 16)
+            except ValueError as exc:
+                raise ConnectionError("Bad chunk.") from exc
+            if size == 0:
+                while True:  # trailers, up to the blank line
+                    tail = stream.readline(1024)
+                    if tail in (b"", b"\r\n", b"\n"):
+                        return
+            remaining = size
+            while remaining:
+                piece = stream.read(min(CHUNK, remaining))
+                if not piece:
+                    raise ConnectionError("The sender stopped.")
+                remaining -= len(piece)
+                yield piece
+            stream.readline(8)  # the line break after each chunk
+    elif length is not None:
+        left = length
+        while left:
+            piece = stream.read(min(CHUNK, left))
+            if not piece:
+                raise ConnectionError("The sender stopped.")
+            left -= len(piece)
+            yield piece
+    else:
+        while True:
+            piece = stream.read(CHUNK)
+            if not piece:
+                return
+            yield piece
 
 
 class ReceiveServer:
@@ -283,12 +336,17 @@ def _make_handler(server: ReceiveServer):
             if file_id in session.done:
                 self._send(409, dumps({"message": "Already received."}))
                 return
+            # HTTP says how long the body is, or sends it in chunks that end with a marker;
+            # a connection that drops part way is caught that way. The size announced
+            # beforehand is only shown: some phones announce a slightly different one.
+            declared = self.headers.get("Content-Length")
+            chunked = "chunked" in (self.headers.get("Transfer-Encoding") or "").lower()
             try:
-                length = int(self.headers.get("Content-Length", "-1"))
+                length = int(declared) if declared is not None and not chunked else None
             except ValueError:
-                length = -1
-            if length != meta.size:
-                self._send(400, dumps({"message": "Size does not match."}))
+                length = None
+            if length is None and not chunked and declared is not None:
+                self._send(400, dumps({"message": "Bad length."}))
                 return
             parts = safe_relative_name(meta.file_name) or ["file"]
             staging = session.folder / f".ghostblood-incoming-{session.id}"
@@ -298,22 +356,21 @@ def _make_handler(server: ReceiveServer):
             received = 0
             try:
                 with temp.open("wb") as handle:
-                    while received < length:
+                    for chunk in _body_chunks(self.rfile, length, chunked):
                         if session.cancelled:
                             raise ConnectionAbortedError("cancelled")
-                        chunk = self.rfile.read(min(CHUNK, length - received))
-                        if not chunk:
-                            raise ConnectionError("The sender stopped.")
                         handle.write(chunk)
                         digest.update(chunk)
                         received += len(chunk)
                         session.last_activity = time.monotonic()
                         server._on_progress(session, meta, received)
+                if length is not None and received != length:
+                    raise ConnectionError("The sender stopped.")
                 if meta.sha256 and digest.hexdigest() != meta.sha256:
                     raise ValueError("The file arrived damaged.")
                 target = unique_path(session.folder.joinpath(*parts))
                 target.parent.mkdir(parents=True, exist_ok=True)
-                temp.replace(target)
+                put_in_place(temp, target)
             except ValueError:
                 temp.unlink(missing_ok=True)
                 self._send(422, dumps({"message": "Checksum mismatch."}))

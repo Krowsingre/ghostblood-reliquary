@@ -120,6 +120,80 @@ class NearbyTransferTests(unittest.TestCase):
         self.assertEqual(len(sent), 1)
         self.assertTrue(rig.finished.wait(5))
 
+    def _raw_upload(self, rig, body: bytes, headers: list[tuple[str, str]], announced_size: int):
+        import http.client
+        import json as _json
+        import ssl
+
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        offer = {"info": rig.me.to_wire(),
+                 "files": {"f1": {"id": "f1", "fileName": "raw.bin", "size": announced_size, "fileType": "x/y"}}}
+        first = http.client.HTTPSConnection("127.0.0.1", rig.server.port, context=context)
+        first.request("POST", f"{API}/prepare-upload", body=_json.dumps(offer), headers={"Content-Type": "application/json"})
+        reply = _json.loads(first.getresponse().read())
+        query = f"sessionId={reply['sessionId']}&fileId=f1&token={reply['files']['f1']}"
+        second = http.client.HTTPSConnection("127.0.0.1", rig.server.port, context=context)
+        second.putrequest("POST", f"{API}/upload?{query}")
+        for name, value in headers:
+            second.putheader(name, value)
+        second.endheaders(body)
+        return second.getresponse().status
+
+    def test_chunked_uploads_and_a_different_announced_size_are_accepted(self) -> None:
+        rig = self.rig()
+        body = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+        status = self._raw_upload(rig, body, [("Transfer-Encoding", "chunked")], announced_size=999)
+        self.assertEqual(status, 200)
+        self.assertEqual((rig.inbox / "raw.bin").read_bytes(), b"hello world")
+
+    def test_a_length_that_does_not_match_what_was_announced_is_still_taken(self) -> None:
+        rig = self.rig()
+        status = self._raw_upload(rig, b"abc", [("Content-Length", "3")], announced_size=10)
+        self.assertEqual(status, 200)
+        self.assertEqual((rig.inbox / "raw.bin").read_bytes(), b"abc")
+
+    def test_cancelling_while_the_other_person_is_deciding_returns_at_once(self) -> None:
+        gate = threading.Event()
+        rig = self.rig(approve=lambda sender, files: gate.wait(10) or True)
+        cancel = threading.Event()
+        threading.Timer(0.4, cancel.set).start()
+        started = time.time()
+        with self.assertRaises(Cancelled):
+            send_files(rig.peer, rig.me, collect_files([self.make("a.txt", b"x")]), cancel=cancel)
+        self.assertLess(time.time() - started, 3)
+        gate.set()
+
+    def test_both_announcement_names_are_sent_and_understood(self) -> None:
+        wire = DeviceInfo("Me", "aa" * 32).to_wire(announce=True)
+        self.assertTrue(wire["announce"] and wire["announcement"])
+        asked = []
+        discovery = Discovery(lambda: DeviceInfo("Me", "aa" * 32), on_announce=asked.append)
+        older = DeviceInfo("Old phone", "bb" * 32).to_wire()
+        older["announcement"] = True  # the older name only
+        discovery.handle_datagram(json.dumps(older).encode(), "192.168.1.30")
+        self.assertEqual(len(asked), 1)
+
+    def test_a_file_is_put_in_place_even_if_the_first_tries_fail(self) -> None:
+        from unittest import mock
+
+        from ghostblood.nearby import server as module
+
+        source, target = self.make("held.bin", b"data"), self.root / "out.bin"
+        real = Path.replace
+        calls = {"n": 0}
+
+        def flaky(self_path, destination):
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise PermissionError("held by antivirus")
+            return real(self_path, destination)
+
+        with mock.patch.object(Path, "replace", flaky), mock.patch.object(module.time, "sleep"):
+            module.put_in_place(source, target)
+        self.assertEqual(target.read_bytes(), b"data")
+
     def test_a_second_sender_is_told_the_device_is_busy(self) -> None:
         gate = threading.Event()
         rig = self.rig(approve=lambda sender, files: gate.wait(10) or True)
@@ -271,7 +345,7 @@ class DiscoveryTests(unittest.TestCase):
         phone = DeviceInfo("Phone", "bb" * 32, address="192.168.1.20")
         with mock.patch.object(module, "register_with", return_value=True) as register:
             discovery._reply(phone)
-        register.assert_called_once_with(phone, me)
+        register.assert_called_once_with(phone, me, None)
 
 
 class ListenOnlyTests(unittest.TestCase):
