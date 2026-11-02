@@ -132,7 +132,15 @@ def ytdlp_js_runtime_args() -> list[str]:
 
 def ytdlp_runtime_args() -> list[str]:
     """Return all private runtime arguments required by Ghostblood's yt-dlp."""
-    args = ytdlp_js_runtime_args()
+    # Ignore any yt-dlp.conf on the machine (it can silently change output or
+    # add flags), and retry flaky networks instead of failing on the first blip.
+    args = [
+        "--ignore-config",
+        "--retries", "10",
+        "--fragment-retries", "10",
+        "--socket-timeout", "30",
+    ]
+    args.extend(ytdlp_js_runtime_args())
     ffmpeg_dir = private_ffmpeg_dir()
     if ffmpeg_dir is not None:
         args.extend(["--ffmpeg-location", str(ffmpeg_dir)])

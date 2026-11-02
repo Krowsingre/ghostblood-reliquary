@@ -197,7 +197,7 @@ class CurrentArchitectureTests(unittest.TestCase):
         self.assertIn("Only yt-dlp is bundled", build)
         self.assertIn("fetch_bundled_ytdlp.py", build)
         self.assertIn("finish_progress_notice", controller)
-        self.assertIn('_PROCESS_IDLE_TIMEOUT = 120.0', downloader)
+        self.assertIn('_PROCESS_IDLE_TIMEOUT = 900.0', downloader)
         self.assertIn('idle_timeout=_PROCESS_IDLE_TIMEOUT', downloader)
         # --print silences yt-dlp progress unless --progress is explicit; without
         # it the idle timeout above kills every transfer longer than 120 seconds.

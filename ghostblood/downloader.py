@@ -61,7 +61,9 @@ from .source_resolver import (
 
 
 # Seconds a downloader may stay silent before Ghostblood treats it as hung.
-_PROCESS_IDLE_TIMEOUT = 120.0
+# A long merge or conversion of a large file prints nothing for minutes, so
+# this is generous; network stalls are caught sooner by --socket-timeout.
+_PROCESS_IDLE_TIMEOUT = 900.0
 
 
 def _discover_dynamic_media(url: str, headers: dict[str, str], timeout_ms: int):
