@@ -2001,6 +2001,7 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
             self.preview_page.set_error(str(exc) or "Preview stream could not be started.")  # type: ignore[attr-defined]
             return
         self.preview_stream_proxy = proxy
+        self.preview_page.stream_completed_check = proxy.stream_completed  # type: ignore[attr-defined]
         self.preview_page.set_live(resolution.is_live)  # type: ignore[attr-defined]
         source_url = resolution.source_url.strip()
         if source_url:

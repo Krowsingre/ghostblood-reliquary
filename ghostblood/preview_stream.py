@@ -428,6 +428,12 @@ class PreviewStreamProxy:
         self._processes: set[subprocess.Popen[bytes]] = set()
         self._lock = threading.Lock()
         self._ffmpeg_tail: list[str] = []
+        self._completed = False
+
+    def stream_completed(self) -> bool:
+        """True when the last stream FFmpeg produced reached its natural end and was fully sent."""
+        with self._lock:
+            return self._completed
 
     @property
     def url(self) -> str:
@@ -475,17 +481,27 @@ class PreviewStreamProxy:
                 process = proxy._launch_ffmpeg(self._start_seconds())
                 with proxy._lock:
                     proxy._processes.add(process)
+                    proxy._completed = False
+                reached_end = False
                 try:
                     assert process.stdout is not None
                     while True:
                         chunk = process.stdout.read(64 * 1024)
                         if not chunk:
+                            reached_end = True
                             break
                         self.wfile.write(chunk)
                         self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     pass
                 finally:
+                    if reached_end:
+                        try:
+                            process.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            pass
+                        with proxy._lock:
+                            proxy._completed = process.returncode == 0
                     if process.poll() is None:
                         process.terminate()
                     try:

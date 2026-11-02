@@ -1012,15 +1012,41 @@ class PreviewPage(QWidget):
     def _player_error(self, _error, message: str) -> None:
         if self._ended or self.media_url.isEmpty():
             return
-        # The stream has no length, so Qt reports its natural end (and a live
+        # The stream has no length, so Qt can report its natural end (and a live
         # stream that stops) as a demuxing error. Treat both as "finished".
-        near_end = (
-            self._duration_ms > 0
-            and self.current_position_ms >= self._duration_ms - 3000
-        )
+        position = self.current_position_ms
+        duration = self._duration_ms
+        # The length from the site can be a little off the real one, so "near the
+        # end" is the last few seconds or the last few percent.
+        near_end = duration > 0 and position >= duration - max(3000, int(duration * 0.04))
         if near_end or (self._is_live and self.player.position() > 0):
             self._finish_playback()
             return
+        completed = False
+        check = self.stream_completed_check
+        if callable(check):
+            try:
+                completed = bool(check())
+            except Exception:  # noqa: BLE001 - a check must never break playback
+                completed = False
+        if completed and position > 0 and not self._is_live:
+            if duration <= 0 or position >= duration * 0.5:
+                # The source delivered everything and playback got well into it:
+                # this is the end of the video, not a failure.
+                self.diagnostic.emit(
+                    f"Preview reported '{message}' after the stream finished cleanly at "
+                    f"{position / 1000:.1f}s of {duration / 1000:.1f}s; treated as the end"
+                )
+                self._finish_playback()
+                return
+            if position - self._recovery_from_ms >= 2000:
+                # Stopped part-way although the whole stream arrived: carry on from here once.
+                self._recovery_from_ms = position
+                self.diagnostic.emit(
+                    f"Preview stopped part-way ('{message}') at {position / 1000:.1f}s; resuming from there"
+                )
+                self._load_stream(position)
+                return
         if message:
             self.set_error(message)
 
@@ -1392,6 +1418,8 @@ class PreviewPage(QWidget):
         self._stream_url = ""
         self._base_ms = 0
         self._duration_ms = 0
+        self._recovery_from_ms = -10_000
+        self.stream_completed_check = None  # set by the window: did the stream reach its natural end?
         self._ended = False
         self._last_error = ""
         self._loading = False

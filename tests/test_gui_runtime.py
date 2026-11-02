@@ -720,6 +720,41 @@ class GuiRuntimeTests(unittest.TestCase):
         self.assertTrue(page.previous_button.isHidden())
         self.assertTrue(page.next_button.isHidden())
 
+    def test_preview_end_of_video_error_is_the_end_not_a_failure(self) -> None:
+        window, _prepared = self._preview_window(["https://example.test/a"])
+        page = window.preview_page
+        page.set_stream("http://127.0.0.1:9/preview.ts", "video", duration_s=60.0)
+        self.app.processEvents()
+        notes: list[str] = []
+        page.diagnostic.connect(notes.append)
+        completed = {"yes": False}
+        page.stream_completed_check = lambda: completed["yes"]
+
+        def error_at(ms: int) -> None:
+            page._ended = False
+            with patch.object(type(page), "current_position_ms", new_callable=lambda: property(lambda self: ms)):
+                page._player_error(None, "Demuxing failed")
+
+        # a few percent short of the stated length still counts as the end
+        error_at(58_000)
+        self.assertTrue(page._ended)
+        self.assertTrue(page.error_label.isHidden())
+        # well short of the end, but the whole stream arrived and playback is past halfway
+        completed["yes"] = True
+        error_at(40_000)
+        self.assertTrue(page._ended)
+        self.assertTrue(page.error_label.isHidden())
+        self.assertTrue(any("treated as the end" in note for note in notes))
+        # early in the video with a complete stream: resume from there instead of failing
+        with patch.object(page, "_load_stream") as reload:
+            error_at(10_000)
+        reload.assert_called_once_with(10_000)
+        self.assertTrue(page.error_label.isHidden())
+        # a stream that did not finish cleanly is still an honest error
+        completed["yes"] = False
+        error_at(10_000)
+        self.assertFalse(page.error_label.isHidden())
+
     def test_preview_click_on_the_picture_does_not_pause(self) -> None:
         window, _prepared = self._preview_window(["https://example.test/a"])
         page = window.preview_page
