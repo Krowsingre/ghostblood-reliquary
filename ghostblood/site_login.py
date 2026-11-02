@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import random
 import time
 from dataclasses import dataclass, field
 from enum import Enum
@@ -26,6 +27,7 @@ class StepKind(str, Enum):
     APPROVAL = "approval"
     CAPTCHA = "captcha"
     PASSKEY = "passkey"
+    WARNING = "warning"
     SIGNED_IN = "signed_in"
     UNKNOWN = "unknown"
 
@@ -36,6 +38,7 @@ class Outcome(str, Enum):
     NEEDS_CODE = "needs_code"
     WAITING_APPROVAL = "waiting_approval"
     CAPTCHA = "captcha"
+    LOCKED = "locked"
     PASSKEY_ONLY = "passkey_only"
     UNSUPPORTED = "unsupported"
     NO_BROWSER = "no_browser"
@@ -135,6 +138,14 @@ _CONSENT_RE = re.compile(
 _ERROR_RE = re.compile(
     r"incorrect|wrong|invalid|not recogni[sz]ed|doesn.t match|couldn.t find|try again|"
     r"unable to log|sorry, your|failed", re.I)
+# The site is warning about the account or the sign-in itself. Ghostblood stops at
+# the first one: pressing on is how an account gets locked for good.
+_WARNING_RE = re.compile(
+    r"(account|profile)\s+(has\s+been\s+|is\s+|was\s+)?(temporarily\s+)?(locked|disabled|suspended|restricted|limited)|"
+    r"temporarily\s+(locked|blocked|restricted)|suspicious\s+(activity|login|sign-?in)|"
+    r"unusual\s+(activity|login|sign-?in)|automated\s+(behaviou?r|activity)|"
+    r"too\s+many\s+(failed\s+)?(attempts|requests|tries)|(try|come back)\s+again\s+(later|in\s+\d+)|"
+    r"(we|we've)\s+(limited|restricted|locked)\s+your|violat\w+\s+(our|the)\s+(terms|community)", re.I)
 _LOGIN_URL_RE = re.compile(r"login|signin|sign-in|log-in|auth|checkpoint|challenge|verify|two_factor", re.I)
 
 
@@ -144,6 +155,8 @@ def classify(page: dict[str, Any]) -> Step:
     body = str(page.get("body") or "")
     heading = str(page.get("heading") or "")
     url = str(page.get("url") or "")
+    if _WARNING_RE.search(heading + " " + body[:800]):
+        return Step(StepKind.WARNING, heading, url, error_text=heading or body[:100])
     has_password = any(i["type"] == "password" for i in inputs)
     others = [i for i in inputs if i["type"] != "password"]
 
@@ -182,10 +195,30 @@ def classify(page: dict[str, Any]) -> Step:
 class SiteLogin:
     """One sign-in attempt in one hidden browser. Call close() when finished."""
 
-    def __init__(self, browser: HiddenBrowser | None = None) -> None:
+    def __init__(self, browser: HiddenBrowser | None = None, *, human: bool = True,
+                 sleep: Callable[[float], None] = time.sleep, rng: random.Random | None = None) -> None:
         self.browser = browser or HiddenBrowser()
         self._started = False
         self.last_page: dict[str, Any] = {}
+        self.human = human
+        self._sleep = sleep
+        self._rng = rng or random.Random()
+
+    def _pause(self, low: float, high: float) -> None:
+        """A short, uneven wait, as a person has between actions."""
+        if self.human:
+            self._sleep(self._rng.uniform(low, high))
+
+    def _type(self, text: str) -> None:
+        """Type one character at a time with uneven gaps (a person, not a paste)."""
+        if not self.human:
+            self.browser.insert_text(text)
+            return
+        for index, char in enumerate(text):
+            self.browser.insert_text(char)
+            self._sleep(self._rng.uniform(0.05, 0.17))
+            if index and index % self._rng.randint(5, 9) == 0:
+                self._sleep(self._rng.uniform(0.2, 0.5))
 
     # -- lifecycle -----------------------------------------------------
     def open(self, source_url: str) -> Step:
@@ -252,6 +285,7 @@ class SiteLogin:
         point = self._center(element_id)
         if point is None:
             return False
+        self._pause(0.25, 0.7)
         self.browser.click_at(*point)
         return True
 
@@ -259,12 +293,14 @@ class SiteLogin:
         point = self._center(element_id)
         if point is None:
             return False
+        self._pause(0.3, 0.8)
         self.browser.click_at(*point)
         self.browser.evaluate(
             "(() => { const e = document.querySelector('[data-gb=\"%s\"]'); if (e) { e.focus();"
             " if (e.select) e.select(); } })()" % element_id
         )
-        self.browser.insert_text(text)
+        self._pause(0.15, 0.4)
+        self._type(text)
         return True
 
     def _submit(self) -> None:
@@ -318,6 +354,7 @@ class SiteLogin:
             target = next((i for i in inputs if i["type"] != "password"), None)
             if target and code:
                 self._fill(target["id"], code)
+        self._pause(0.4, 1.0)
         self._submit()
         self._settle(before_url, before_sig)
         return self.inspect()
@@ -347,9 +384,10 @@ def run_login(
     cancelled: Callable[[], bool] = lambda: False,
     login: SiteLogin | None = None,
     approval_seconds: float = 150.0,
+    human: bool = True,
 ) -> LoginResult:
     """Drive a whole sign-in. ``ask_code`` is called when a code is needed."""
-    login = login or SiteLogin()
+    login = login or SiteLogin(human=human)
     try:
         try:
             on_status("Opening the sign-in page")
@@ -360,6 +398,8 @@ def run_login(
         for _ in range(12):
             if cancelled():
                 return LoginResult(Outcome.CANCELLED)
+            if step.kind is StepKind.WARNING:
+                return LoginResult(Outcome.LOCKED, step.error_text, step.heading)
             if step.kind is StepKind.SIGNED_IN:
                 cookies = login.cookies()
                 return LoginResult(Outcome.SIGNED_IN, cookies=cookies, heading=step.heading)

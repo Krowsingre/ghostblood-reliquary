@@ -831,8 +831,15 @@ class DownloadWorkflowMixin:
                 "The site asked for something Ghostblood cannot fill in"
                 + (f" (\"{result.heading[:40]}\")." if result.heading else ".")
             ),
+            Outcome.LOCKED: (
+                "The site is warning about this sign-in"
+                + (f" (\"{result.message[:60]}\")" if result.message else "")
+                + ". Ghostblood stopped so it does not make things worse. Sign in on the site "
+                "yourself first, then try \"Use my browser's sign-in\"."
+            ),
             Outcome.NO_BROWSER: (
-                "Edge or Chrome is needed to sign in here. Try \"Use my browser's sign-in\"."
+                "Typing your details needs Edge, Chrome, Brave or Vivaldi, and none was found "
+                "(Firefox cannot be used for this). Try \"Use my browser's sign-in\"; Firefox works there."
             ),
             Outcome.ERROR: "The sign-in did not finish. Try again.",
         }

@@ -191,5 +191,72 @@ class HiddenBrowserDiscoveryTests(unittest.TestCase):
         self.assertIn("clip.mp4", urls)
 
 
+class HumanTypingAndWarningTests(unittest.TestCase):
+    def test_warnings_and_locks_are_recognised_but_normal_pages_are_not(self) -> None:
+        for text in (
+            "Your account has been temporarily locked",
+            "We detected suspicious activity on your account",
+            "Too many attempts. Try again later.",
+            "This account was suspended for violating our community standards",
+            "We suspect automated behavior on your account",
+        ):
+            step = classify({"url": "https://x.test/checkpoint", "heading": text, "body": "", "inputs": [], "buttons": []})
+            self.assertIs(step.kind, StepKind.WARNING, text)
+        normal = {"url": "https://x.test/login", "heading": "Log in", "body": "Welcome back. Sign in to continue.",
+                  "inputs": [{"type": "text", "name": "email", "domid": "", "ac": "", "label": "Email", "maxlength": 0, "inputmode": ""},
+                             {"type": "password", "name": "pass", "domid": "", "ac": "", "label": "Password", "maxlength": 0, "inputmode": ""}],
+                  "buttons": []}
+        self.assertIs(classify(normal).kind, StepKind.BOTH)
+
+    def test_typing_is_one_character_at_a_time_with_uneven_pauses(self) -> None:
+        import random
+
+        from ghostblood.site_login import SiteLogin
+
+        class Fake:
+            def __init__(self):
+                self.typed = []
+
+            def insert_text(self, text):
+                self.typed.append(text)
+
+        fake, pauses = Fake(), []
+        login = SiteLogin(fake, sleep=pauses.append, rng=random.Random(1))
+        login._type("hunter2-secret")
+        self.assertEqual("".join(fake.typed), "hunter2-secret")
+        self.assertEqual(len(fake.typed), len("hunter2-secret"))
+        self.assertGreaterEqual(len(pauses), len(fake.typed))
+        self.assertGreater(len(set(round(p, 3) for p in pauses)), 5)  # uneven
+        self.assertTrue(all(0.04 <= p <= 0.6 for p in pauses))
+        # turned off (tests, scripts): one insert, no waiting
+        fake2, pauses2 = Fake(), []
+        quick = SiteLogin(fake2, human=False, sleep=pauses2.append)
+        quick._type("abc")
+        self.assertEqual(fake2.typed, ["abc"])
+        self.assertEqual(pauses2, [])
+
+    def test_a_warning_page_stops_the_sign_in_at_once(self) -> None:
+        from ghostblood.site_login import SiteLogin, Step
+
+        class Warned(SiteLogin):
+            def __init__(self):
+                self.calls = 0
+                self.human = False
+
+            def open(self, source_url):
+                return Step(StepKind.WARNING, "Your account has been temporarily locked", "https://x.test", "Your account has been temporarily locked")
+
+            def submit(self, *a, **k):
+                self.calls += 1
+                raise AssertionError("nothing may be submitted after a warning")
+
+            def close(self):
+                pass
+
+        result = run_login("https://x.test/a", "me", "pw", ask_code=lambda _h: None, login=Warned())
+        self.assertIs(result.outcome, Outcome.LOCKED)
+        self.assertIn("locked", result.message)
+
+
 if __name__ == "__main__":
     unittest.main()

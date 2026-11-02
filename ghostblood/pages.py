@@ -3897,7 +3897,7 @@ class SignInExtender(QWidget):
             "Nothing is copied or stored."
         )
         self._form_message = (
-            "Ghostblood types your details into the site in a hidden browser and keeps nothing."
+            "Typed into a hidden browser, slowly like a person. It stops at the first warning from the site; nothing is kept."
         )
         self.note.setText(
             "You must already be signed in to this site in that browser. This can fail: "

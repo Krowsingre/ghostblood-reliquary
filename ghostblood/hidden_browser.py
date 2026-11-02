@@ -48,14 +48,18 @@ def find_browser() -> str | None:
                 continue
             candidates.append(str(Path(base) / "Microsoft" / "Edge" / "Application" / "msedge.exe"))
             candidates.append(str(Path(base) / "Google" / "Chrome" / "Application" / "chrome.exe"))
+            candidates.append(str(Path(base) / "BraveSoftware" / "Brave-Browser" / "Application" / "brave.exe"))
+            candidates.append(str(Path(base) / "Vivaldi" / "Application" / "vivaldi.exe"))
     elif sys.platform == "darwin":
         candidates += [
             "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
             "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
             "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            "/Applications/Vivaldi.app/Contents/MacOS/Vivaldi",
         ]
     else:
-        for name in ("microsoft-edge", "google-chrome", "chromium", "chromium-browser"):
+        for name in ("microsoft-edge", "google-chrome", "chromium", "chromium-browser", "brave-browser", "vivaldi"):
             found = shutil.which(name)
             if found:
                 candidates.append(found)
