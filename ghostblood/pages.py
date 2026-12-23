@@ -3749,8 +3749,18 @@ class DownloadCompleteExtender(QWidget):
         row = (self.internal_button, self.folder_button, *((self.send_button,) if self._send_available else ()), self.close_button)
         floor = 84 if self._send_available else 104
         pad = 22 if self._send_available else 30
-        widths = [max(self._button_width(b, pad), round(floor * self._scale)) for b in row]
+        natural = [self._button_width(b, pad) for b in row]
+        widths = [max(w, round(floor * self._scale)) for w in natural]
         total = sum(widths) + gap * (len(row) - 1)
+        if total > body_w:
+            # Wider fonts (Georgia on Windows) can make the row longer than the
+            # card: drop the minimum width first, then shrink evenly to fit.
+            widths = natural
+            room = max(len(row), body_w - gap * (len(row) - 1))
+            if sum(widths) > room:
+                factor = room / sum(widths)
+                widths = [max(1, int(w * factor)) for w in widths]
+            total = sum(widths) + gap * (len(row) - 1)
         x = body_x + max(0, (body_w - total) // 2)
         for button, width in zip(row, widths):
             button.setGeometry(x, button_y, width, button_h)
