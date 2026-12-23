@@ -365,6 +365,71 @@ class ParallelControllerTests(unittest.TestCase):
         self.assertNotIn("SECRET", text)
         self.assertIn("tools.txt", zipfile.ZipFile(bundles[0]).namelist())
 
+from ghostblood.download_controller import DownloadWorkflowMixin as _DownloadWorkflowMixin  # noqa: E402
+
+
+# ---------------------------------------------------------------- GB-007
+class _Worker:
+    def __init__(self, running: bool) -> None:
+        self._running = running
+
+    def isRunning(self) -> bool:
+        return self._running
+
+
+class _Busy(_DownloadWorkflowMixin):
+    def __init__(self) -> None:
+        self.download_worker = None
+        self.source_inspector = None
+        self.preview_worker = None
+        self._parallel_plan = None
+        self._parallel_workers = {}
+        self.failures: list[str] = []
+        self.updating = False
+
+    def _profile_update_active(self) -> bool:
+        return self.updating
+
+    def _post_download_failure(self, detail: str) -> None:
+        self.failures.append(detail)
+
+
+class ParallelBusyCheckTests(unittest.TestCase):
+    def test_idle_is_not_busy(self) -> None:
+        self.assertFalse(_Busy()._operation_active())
+
+    def test_a_parallel_queue_is_busy_for_its_whole_life(self) -> None:
+        busy = _Busy()
+        busy._parallel_plan = object()  # between items: no worker running
+        self.assertTrue(busy._operation_active())
+        busy._parallel_plan = None
+        busy._parallel_workers = {1: _Worker(True)}  # finishing after the plan is gone
+        self.assertTrue(busy._operation_active())
+        busy._parallel_workers = {1: _Worker(False)}
+        self.assertFalse(busy._operation_active())
+
+    def test_the_serial_workers_still_count(self) -> None:
+        for name in ("download_worker", "source_inspector", "preview_worker"):
+            busy = _Busy()
+            setattr(busy, name, _Worker(True))
+            self.assertTrue(busy._operation_active(), name)
+
+    def test_nothing_starts_while_tools_are_being_updated(self) -> None:
+        busy = _Busy()
+        self.assertFalse(busy._tools_update_blocks_start())
+        busy.updating = True
+        self.assertTrue(busy._tools_update_blocks_start())
+        self.assertIn("updating its tools", busy.failures[-1])
+
+    def test_every_download_entry_point_checks_for_a_tool_update(self) -> None:
+        import inspect
+
+        for name in ("start_download", "quick_redownload", "custom_redownload"):
+            method = getattr(_DownloadWorkflowMixin, name, None)
+            if method is None:
+                continue
+            self.assertIn("_tools_update_blocks_start", inspect.getsource(method), name)
+
 
 if __name__ == "__main__":
     unittest.main()
