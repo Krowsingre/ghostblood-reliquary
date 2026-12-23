@@ -410,10 +410,16 @@ class GuiRuntimeTests(unittest.TestCase):
         window = self.build_window()
         home = window.pages["home"]
         window._inspection_urls = ["https://www.example.test/private/1"]
-        window._source_inspection_finished(
-            "https://www.example.test/private/1",
-            self._auth_required("https://www.example.test/private/1"),
-        )
+        from unittest.mock import patch as _patch
+
+        # GB-017: the card depends on which browsers this computer has; with none
+        # it opens in typed mode, so this test pins that and does not depend on
+        # the machine it runs on.
+        with _patch("ghostblood.download_controller.installed_cookie_browsers", return_value=[]):
+            window._source_inspection_finished(
+                "https://www.example.test/private/1",
+                self._auth_required("https://www.example.test/private/1"),
+            )
         for _ in range(30):
             self.app.processEvents()
             QTest.qWait(20)
@@ -443,6 +449,67 @@ class GuiRuntimeTests(unittest.TestCase):
         home.sign_in.ask_code("Enter the code")
         self.assertTrue(home.sign_in.code_edit.isVisible())
         self.assertFalse(home.sign_in.password_edit.isVisible())
+        window._signin_worker = None
+
+    def _sign_in_card(self, browsers):
+        window = self.build_window()
+        home = window.pages["home"]
+        window._inspection_urls = ["https://www.example.test/private/1"]
+        from unittest.mock import patch as _patch
+
+        with _patch("ghostblood.download_controller.installed_cookie_browsers", return_value=list(browsers)):
+            window._source_inspection_finished(
+                "https://www.example.test/private/1",
+                self._auth_required("https://www.example.test/private/1"),
+            )
+        for _ in range(30):
+            self.app.processEvents()
+            QTest.qWait(10)
+        return window, home.sign_in
+
+    def test_sign_in_card_with_one_browser_preselects_it(self) -> None:
+        window, card = self._sign_in_card(["firefox"])
+        self.assertTrue(card.browser_combo.isVisible())
+        self.assertEqual(card.selected_browser(), "firefox")
+        self.assertTrue(card.sign_in_button.isEnabled())
+        self.assertEqual(card.sign_in_button.text(), "Use Firefox")
+        window._signin_worker = None
+
+    def test_sign_in_card_preselects_the_first_of_several_browsers(self) -> None:
+        window, card = self._sign_in_card(["chrome", "firefox", "edge"])
+        self.assertEqual(card.selected_browser(), "chrome")
+        self.assertEqual(card.browser_combo.count(), 3)
+        window._signin_worker = None
+
+    def test_sign_in_card_switches_between_browser_and_typed_modes(self) -> None:
+        window, card = self._sign_in_card(["firefox"])
+        card.browser_button.click()  # "Type my details instead"
+        self.assertTrue(card.user_edit.isVisible())
+        self.assertFalse(card.sign_in_button.isEnabled())
+        card.user_edit.setText("me@example.test")
+        self.assertFalse(card.sign_in_button.isEnabled())  # still incomplete
+        card.password_edit.setText("pw")
+        self.assertTrue(card.sign_in_button.isEnabled())
+        card.browser_button.click()  # back to the browser
+        self.assertTrue(card.browser_combo.isVisible())
+        self.assertTrue(card.sign_in_button.isEnabled())
+        self.assertEqual(card.selected_browser(), "firefox")
+        window._signin_worker = None
+
+    def test_sign_in_card_browser_choice_is_handed_over(self) -> None:
+        window, card = self._sign_in_card(["chrome", "firefox"])
+        asked = []
+        card.browser_requested.connect(asked.append)
+        card.browser_combo.setCurrentIndex(1)
+        card.sign_in_button.click()
+        self.assertEqual(asked, ["firefox"])
+        window._signin_worker = None
+
+    def test_sign_in_card_browser_failure_shows_an_error_and_stays_usable(self) -> None:
+        window, card = self._sign_in_card(["firefox"])
+        card.show_error("Firefox did not give access.")
+        self.assertIn("Firefox did not give access", card.status.text())
+        self.assertTrue(card.sign_in_button.isEnabled())
         window._signin_worker = None
 
     def test_sign_in_card_closes_on_escape_and_restores_home(self) -> None:
