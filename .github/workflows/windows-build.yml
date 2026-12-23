@@ -15,14 +15,16 @@ jobs:
   build:
     runs-on: windows-latest
     timeout-minutes: 60
-    env:
-      # The runner's default TEMP is an 8.3 short path (C:\Users\RUNNER~1\...),
-      # which tests that compare resolved paths read as a different folder.
-      # A normal user's temp folder is a long path, so use one here too.
-      TEMP: ${{ runner.temp }}
-      TMP: ${{ runner.temp }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Use a long-path temp folder
+        # The runner's default TEMP is an 8.3 short path (C:\Users\RUNNER~1\...),
+        # which tests that compare resolved paths read as a different folder.
+        # A normal user's temp folder is a long path, so use one here too.
+        run: |
+          "TEMP=$env:RUNNER_TEMP" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TMP=$env:RUNNER_TEMP" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - uses: actions/setup-python@v5
         with:
