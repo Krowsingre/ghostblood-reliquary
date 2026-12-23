@@ -53,6 +53,10 @@ jobs:
           python tools\check_source.py
 
       - name: Run regression suite
+        id: tests
+        # The app is still built and uploaded when tests fail, so it can be
+        # tried; the last step then fails the run, so a red run means a test failed.
+        continue-on-error: true
         # Runs on the real Windows desktop, not Qt's offscreen platform: the
         # native Explorer tests need real windows (BUILD_AND_TEST_WINDOWS.bat
         # also runs them without offscreen).
@@ -91,3 +95,9 @@ jobs:
             dist/Ghostblood Reliquary.release-manifest.json
           if-no-files-found: error
           retention-days: 30
+
+      - name: Fail the run if any test failed
+        if: steps.tests.outcome == 'failure'
+        run: |
+          Write-Output "The app was built and uploaded, but tests failed. See 'Run regression suite' above."
+          exit 1
