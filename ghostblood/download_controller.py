@@ -198,6 +198,8 @@ class DownloadWorkflowMixin:
             home.url_bar.setText(url)  # type: ignore[attr-defined]
             QTimer.singleShot(0, self.start_download)
             return
+        if self._tools_update_blocks_start():
+            return
         if self._operation_active():
             self._post_download_failure(
                 "A download is already active. Finish or cancel it before continuing."
@@ -220,6 +222,8 @@ class DownloadWorkflowMixin:
         self._start_history_redownload(request)
 
     def custom_redownload(self, record: dict) -> None:
+        if self._tools_update_blocks_start():
+            return
         if self._operation_active():
             self._post_download_failure(
                 "A download is already active. Finish or cancel it before continuing."
@@ -488,6 +492,8 @@ class DownloadWorkflowMixin:
             self.begin_password_entry()
             return
 
+        if self._tools_update_blocks_start():
+            return
         if self._operation_active():
             self._post_download_failure(
                 "A download is already active. Finish or cancel it before continuing."
@@ -530,7 +536,28 @@ class DownloadWorkflowMixin:
             self.source_inspector is not None and self.source_inspector.isRunning()
         )
         preview_active = self.preview_worker is not None and self.preview_worker.isRunning()
-        return worker_active or inspector_active or preview_active
+        # A parallel queue is busy for its whole life: while items run, in the gaps
+        # between items, and while it is cancelling or finishing (GB-007).
+        parallel_active = getattr(self, "_parallel_plan", None) is not None or any(
+            worker is not None and worker.isRunning()
+            for worker in getattr(self, "_parallel_workers", {}).values()
+        )
+        return worker_active or inspector_active or preview_active or parallel_active
+
+    def _tools_update_blocks_start(self) -> bool:
+        """True (and says so) while Ghostblood checks or replaces its tools.
+
+        The update side already refuses to start during a download; this is the
+        other direction, so a download, inspection or Preview never starts while
+        a runtime executable may be replaced (GB-007, V7A-019).
+        """
+        active = getattr(self, "_profile_update_active", None)
+        if active is None or not active():
+            return False
+        self._post_download_failure(
+            "Ghostblood is checking or updating its tools. Try again when that finishes."
+        )
+        return True
 
     def _default_download_quality(self) -> str:
         default = str(self.settings.value("downloads/default_quality", "Highest"))

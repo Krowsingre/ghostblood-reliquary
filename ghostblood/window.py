@@ -1939,6 +1939,11 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
     ) -> None:
         if not 0 <= index < len(self._preview_items):
             return
+        if self._profile_update_active():
+            self.preview_page.set_loading(  # type: ignore[attr-defined]
+                False, "Ghostblood is checking or updating its tools. Try again when that finishes."
+            )
+            return
         self._cancel_preview_worker()
         self._stop_preview_stream()
         self._preview_index = index
