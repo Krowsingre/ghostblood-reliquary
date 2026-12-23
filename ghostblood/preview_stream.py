@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import http.cookiejar
 import os
+import secrets
 import tempfile
 import json
 import subprocess
@@ -440,6 +441,9 @@ class PreviewResolver(QThread):
         )
 
 
+MAX_PREVIEW_PROCESSES = 2
+
+
 class PreviewStreamProxy:
     """Local, no-file proxy that remuxes original sources for Qt playback."""
 
@@ -451,6 +455,8 @@ class PreviewStreamProxy:
         self._lock = threading.Lock()
         self._ffmpeg_tail: list[str] = []
         self._completed = False
+        # GB-026: only this playback session's player knows the path.
+        self._token = secrets.token_urlsafe(18)
 
     def stream_completed(self) -> bool:
         """True when the last stream FFmpeg produced reached its natural end and was fully sent."""
@@ -462,7 +468,7 @@ class PreviewStreamProxy:
         if self._server is None:
             return ""
         host, port = self._server.server_address[:2]
-        return f"http://{host}:{port}/preview.ts"
+        return f"http://{host}:{port}/{self._token}/preview.ts"
 
     def start(self) -> str:
         if sandbox_which("ffmpeg") is None:
@@ -480,7 +486,7 @@ class PreviewStreamProxy:
                     return 0.0
 
             def do_HEAD(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
-                if self.path.split("?", 1)[0] != "/preview.ts":
+                if self.path.split("?", 1)[0] != f"/{proxy._token}/preview.ts":
                     self.send_error(404)
                     return
                 self.send_response(200)
@@ -491,7 +497,7 @@ class PreviewStreamProxy:
                 self.end_headers()
 
             def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
-                if self.path.split("?", 1)[0] != "/preview.ts":
+                if self.path.split("?", 1)[0] != f"/{proxy._token}/preview.ts":
                     self.send_error(404)
                     return
                 self.send_response(200)
@@ -502,8 +508,16 @@ class PreviewStreamProxy:
                 self.end_headers()
                 process = proxy._launch_ffmpeg(self._start_seconds())
                 with proxy._lock:
+                    # GB-026: seeking starts a new stream; older ones still
+                    # running are ended so the count stays bounded.
+                    older = [p for p in proxy._processes if p.poll() is None]
                     proxy._processes.add(process)
                     proxy._completed = False
+                for stale in older[: max(0, len(older) - (MAX_PREVIEW_PROCESSES - 1))]:
+                    try:
+                        stale.terminate()
+                    except OSError:
+                        pass
                 reached_end = False
                 try:
                     assert process.stdout is not None
@@ -648,12 +662,20 @@ class PreviewStreamProxy:
                     process.terminate()
                 except OSError:
                     pass
-        for process in processes:
-            try:
-                process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                process.kill()
         thread = self._thread
         self._thread = None
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=2)
+
+        def finish() -> None:
+            # GB-020: the bounded waits and the forced kill happen off the GUI thread.
+            for process in processes:
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    try:
+                        process.kill()
+                    except OSError:
+                        pass
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=2)
+
+        threading.Thread(target=finish, name="preview-stop", daemon=True).start()

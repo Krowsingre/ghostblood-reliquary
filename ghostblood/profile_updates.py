@@ -13,6 +13,7 @@ from typing import Any, Callable
 
 from PySide6.QtCore import QThread, Signal
 
+from . import tool_downloads
 from .release_checksums import (
     ChecksumUnavailable,
     checksum_from_release_assets,
@@ -540,6 +541,7 @@ def _download_file(
                 if progress_callback is not None:
                     progress_callback(0, total)
                 while True:
+                    tool_downloads.check()  # GB-021: quitting stops a download at once
                     chunk = response.read(1024 * 1024)
                     if not chunk:
                         break
@@ -559,6 +561,8 @@ def _download_file(
                 destination.unlink(missing_ok=True)
             except OSError:
                 pass
+            if isinstance(exc, tool_downloads.DownloadCancelled):
+                raise
             if attempt + 1 >= max(1, int(attempts)):
                 break
             time.sleep(0.35 * (2 ** attempt))

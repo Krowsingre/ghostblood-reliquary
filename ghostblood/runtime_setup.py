@@ -15,6 +15,7 @@ from typing import Any, Callable, Iterable
 
 from PySide6.QtCore import QThread, Signal
 
+from . import tool_downloads
 from .release_checksums import (
     ChecksumUnavailable,
     checksum_from_release_assets,
@@ -207,6 +208,7 @@ def _download(
                 if callback is not None:
                     callback(0, total)
                 while True:
+                    tool_downloads.check()  # GB-021: quitting stops a download at once
                     chunk = response.read(1024 * 1024)
                     if not chunk:
                         break
@@ -225,6 +227,8 @@ def _download(
                 destination.unlink(missing_ok=True)
             except OSError:
                 pass
+            if isinstance(exc, tool_downloads.DownloadCancelled):
+                raise
             if attempt + 1 >= max(1, int(attempts)):
                 break
             time.sleep(0.35 * (2 ** attempt))
@@ -1229,3 +1233,33 @@ class RuntimeInstallWorker(QThread):
             progress_callback=self.progress.emit,
         )
         self.completed.emit(result)
+
+
+class BundledRefreshWorker(QThread):
+    """Background check for a newer yt-dlp after a first install (GB-022).
+
+    Always emits exactly one result: the ready handlers after the attempt, or
+    None when nothing was attempted or the reassessment failed.
+    """
+
+    finished_result = Signal(object)
+
+    def __init__(self, app_data: Path, profiles_file: Path, parent=None) -> None:
+        super().__init__(parent)
+        self.app_data = Path(app_data)
+        self.profiles_file = Path(profiles_file)
+
+    def run(self) -> None:
+        from .profile_updates import refresh_bundled_profile
+
+        ready: object = None
+        try:
+            attempted = refresh_bundled_profile(self.app_data) is not None
+        except Exception:  # noqa: BLE001 - a failed refresh keeps the working copy
+            attempted = True
+        if attempted:
+            try:
+                ready = set(assess_initial_setup(self.app_data, self.profiles_file).ready_handlers)
+            except Exception:  # noqa: BLE001
+                ready = None
+        self.finished_result.emit(ready)

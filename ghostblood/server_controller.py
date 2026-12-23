@@ -128,6 +128,7 @@ class ServerController(QObject):
                     if session is None or session_site != site.id:
                         if session is not None:
                             session.close()
+                            session = None  # GB-018: a failed connect must not leave a closed one here
                         session = connect(site, password, self.trust)
                         session_site = site.id
                     target = remote_dir or session.home()
@@ -156,6 +157,11 @@ class ServerController(QObject):
                 except Cancelled:
                     ok, message = False, "Sending was cancelled."
                 except RemoteError as exc:
+                    if session is not None:
+                        try:
+                            session.close()
+                        except Exception:  # noqa: BLE001
+                            pass
                     session = None
                     ok, message = False, str(exc)
                 except Exception as exc:  # noqa: BLE001 - a local file error must still report back
@@ -191,6 +197,9 @@ class ServerController(QObject):
             return
         self.disconnect_site()
         self.status.emit(f"Connecting to {site.host}...")
+        with self._lock:
+            self._generation += 1
+            token = self._generation
 
         def work() -> None:
             try:
@@ -210,8 +219,13 @@ class ServerController(QObject):
             if save_password and password and site.id:
                 PasswordVault.store(site.id, password)
             with self._lock:
-                self._session, self._site = session, site
-                self._generation += 1
+                stale = token != self._generation  # another connect or a disconnect came first
+                if not stale:
+                    self._session, self._site = session, site
+                    self._generation += 1
+            if stale:
+                session.close()  # GB-018: never leak the earlier connection
+                return
             self.path = session.home()
             self.connected.emit(site.name, self.path)
             self._list(self.path)
@@ -228,6 +242,7 @@ class ServerController(QObject):
         with self._lock:
             session, self._session, self._site = self._session, None, None
             self._generation += 1
+            self._busy = False  # queued work for that connection is dropped, so nothing would clear it
         if session is not None:
             self._cancel.set()
             threading.Thread(target=session.close, daemon=True).start()
@@ -291,6 +306,15 @@ class ServerController(QObject):
     def busy(self) -> bool:
         return self._busy
 
+    def _claim(self) -> RemoteSession | None:
+        """GB-018: check and take the busy flag in one step."""
+        with self._lock:
+            session = self._session
+            if session is None or self._busy:
+                return None
+            self._busy = True
+            return session
+
     def cancel(self) -> None:
         self._cancel.set()
 
@@ -306,10 +330,9 @@ class ServerController(QObject):
 
     def compare(self, local_dir: Path, remote_dir: str, by: str = "time") -> bool:
         """Look at both folders and report how they differ. Changes nothing."""
-        session = self._session
-        if session is None or self._busy:
+        session = self._claim()
+        if session is None:
             return False
-        self._busy = True
         self._cancel.clear()
         self.status.emit("Comparing folders...")
 
@@ -344,10 +367,9 @@ class ServerController(QObject):
             s, Path(local_dir), remote_dir, actions, cancel=c, report=r), refresh=True)
 
     def _transfer(self, label: str, run, refresh: bool = False) -> bool:
-        session = self._session
-        if session is None or self._busy:
+        session = self._claim()
+        if session is None:
             return False
-        self._busy = True
         self._cancel.clear()
 
         def report(name: str, done: int, total: int) -> None:

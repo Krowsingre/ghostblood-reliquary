@@ -548,6 +548,8 @@ class DownloadWorker(QThread):
         self._last_failure_kind = DownloadFailureKind.UNKNOWN
         self._reported_output_paths: list[Path] = []
         self.staging_disposition: StagingDisposition | None = None
+        self._stopper: threading.Thread | None = None
+        self._stopper_lock = threading.Lock()
 
     def run(self) -> None:
         try:
@@ -702,7 +704,18 @@ class DownloadWorker(QThread):
                 profile_name=self._current_profile_name,
             )
         )
-        self._terminate_active_process_tree()
+        self._stop_processes_in_background()
+
+    def _stop_processes_in_background(self) -> None:
+        """GB-020: killing a process tree can block (taskkill, a 2 s wait), so it
+        never runs on the caller's (GUI) thread. Repeated calls start one stopper."""
+        with self._stopper_lock:
+            if self._stopper is not None and self._stopper.is_alive():
+                return
+            self._stopper = threading.Thread(
+                target=self._terminate_active_process_tree, name="download-stop", daemon=True
+            )
+            self._stopper.start()
 
     def stop_recording(self) -> None:
         """Gracefully stop a live recording and keep the captured media."""
@@ -724,6 +737,8 @@ class DownloadWorker(QThread):
     def stop_process_for_shutdown(self) -> None:
         self._shutdown_requested = True
         self._cancel_requested = True
+        # At exit the kill stays synchronous: a background stopper could be cut
+        # off with the app and leave the downloader running.
         self._terminate_active_process_tree()
 
     def _cancelled_result(self, checked: tuple[str, ...] = ()) -> DownloadResult:
@@ -2329,8 +2344,13 @@ class SourceInspector(QThread):
         self._cancel_requested = True
         with self._process_lock:
             processes = list(self._active_processes)
-        for process in processes:
-            self._terminate_process(process)
+
+        def stop() -> None:
+            for process in processes:
+                self._terminate_process(process)
+
+        # GB-020: taskkill can take a while; never on the GUI thread.
+        threading.Thread(target=stop, name="inspect-stop", daemon=True).start()
 
     def _run_capture(
         self, args: list[str], timeout: int = 90, *, split_stderr: bool = False
@@ -2415,6 +2435,10 @@ def _quarantine_corrupt_history(history_file: Path) -> None:
 
 
 def _append_history_record_unlocked(history_file: Path, section: str, record: dict) -> None:
+    _append_history_records_unlocked(history_file, section, [record])
+
+
+def _append_history_records_unlocked(history_file: Path, section: str, records: list[dict]) -> None:
     try:
         data = json.loads(history_file.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -2431,7 +2455,7 @@ def _append_history_record_unlocked(history_file: Path, section: str, record: di
             data[key] = []
     if section not in data:
         raise ValueError(f"Unknown history section: {section}")
-    data[section].append(record)
+    data[section].extend(records)
     temporary = history_file.with_name(history_file.name + f".{uuid.uuid4().hex}.tmp")
     temporary.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     temporary.replace(history_file)
@@ -2489,6 +2513,14 @@ _PUBLISH_LOCK = threading.Lock()
 def append_history_record(history_file: Path, section: str, record: dict) -> None:
     with _HISTORY_LOCK:
         _append_history_record_unlocked(history_file, section, record)
+
+
+def append_history_records(history_file: Path, section: str, records: list[dict]) -> None:
+    """Several records in one read-modify-write (GB-025)."""
+    if not records:
+        return
+    with _HISTORY_LOCK:
+        _append_history_records_unlocked(history_file, section, records)
 
 
 def update_completed_history_output(

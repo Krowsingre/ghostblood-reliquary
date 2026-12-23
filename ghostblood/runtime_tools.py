@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -177,22 +178,56 @@ def _version_cache_key(
     )
 
 
+# GB-023: a probe that failed is not repeated for a short while. The key holds
+# the file's size, mtime and inode, so installing or replacing the tool makes a
+# new key and is probed at once. Simultaneous probes of one key run once.
+_NEGATIVE_TTL_SECONDS = 30.0
+_FAILED_PROBES: dict[tuple, float] = {}
+_PROBES_IN_FLIGHT: dict[tuple, threading.Event] = {}
+
+
 def _probe_version(
     executable: Path,
     argument: str = "--version",
     timeout: float = 8.0,
+    *,
+    fresh: bool = False,
 ) -> str:
+    """``fresh`` (an explicit retry by the person) skips the failure cache."""
     key = _version_cache_key(executable, argument)
-    if key is not None:
+    if key is None:
+        return _probe_version_uncached(executable, argument, timeout)
+    while True:
         with _VERSION_CACHE_LOCK:
             cached = _VERSION_CACHE.get(key)
-        if cached:
-            return cached
-    version = _probe_version_uncached(executable, argument, timeout)
-    if key is not None and version:
+            if cached:
+                return cached
+            failed_at = _FAILED_PROBES.get(key)
+            if failed_at is not None and not fresh and time.monotonic() - failed_at < _NEGATIVE_TTL_SECONDS:
+                return ""
+            waiting = _PROBES_IN_FLIGHT.get(key)
+            if waiting is None:
+                mine = _PROBES_IN_FLIGHT[key] = threading.Event()
+                break
+        waiting.wait(timeout + 1.0)
+        fresh = False  # the other probe's answer counts
         with _VERSION_CACHE_LOCK:
-            _VERSION_CACHE[key] = version
-    return version
+            if key in _VERSION_CACHE or key in _FAILED_PROBES:
+                continue
+        return _probe_version_uncached(executable, argument, timeout)
+    try:
+        version = _probe_version_uncached(executable, argument, timeout)
+        with _VERSION_CACHE_LOCK:
+            if version:
+                _VERSION_CACHE[key] = version
+                _FAILED_PROBES.pop(key, None)
+            else:
+                _FAILED_PROBES[key] = time.monotonic()
+        return version
+    finally:
+        with _VERSION_CACHE_LOCK:
+            _PROBES_IN_FLIGHT.pop(key, None)
+        mine.set()
 
 
 def _probe_version_uncached(

@@ -17,6 +17,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from PySide6.QtWidgets import QApplication
 from ghostblood.servers import sync
 from ghostblood.servers.base import RemoteError, RemoteStat, SizeMismatch
 from ghostblood.servers.ftp import FtpSession, _check_size
@@ -248,7 +249,7 @@ class SessionQueueTests(unittest.TestCase):
         from PySide6.QtCore import QCoreApplication
         from ghostblood.server_controller import ServerController
 
-        QCoreApplication.instance() or QCoreApplication([])
+        QApplication.instance() or QApplication([])  # a full app, so later GUI tests still work
         with tempfile.TemporaryDirectory() as tmp:
             controller = ServerController(Path(tmp))
             ran: list[str] = []

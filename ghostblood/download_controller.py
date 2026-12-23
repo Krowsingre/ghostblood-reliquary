@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import shutil
+import threading
 from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlparse
@@ -19,7 +20,7 @@ from .parallel_queue import MAX_PARALLEL, ParallelPlan, looks_throttled, partial
 from .download_location import DownloadLocationPlan, safe_output_component
 from .downloader import (
     DownloadFailureKind, DownloadRequest, DownloadResult, DownloadWorker, ProgressUpdate, SourceInspector,
-    append_history_record, cancelled_history_record, clear_history_file,
+    append_history_record, append_history_records, cancelled_history_record, clear_history_file,
     export_history_file, failed_history_record, history_record, read_history,
     update_completed_history_output,
 )
@@ -2066,38 +2067,37 @@ class DownloadWorkflowMixin:
             return
         history_file = self.paths.history / "download-history.json"
         home = self.pages["home"]
+        keep_history = self._history_enabled()
+        records: list[dict] = []
+        # GB-025: items that never start are not planned; the queue is updated
+        # in full first, and the history is written once, off the GUI thread,
+        # so a failed write cannot leave the queue half-cancelled.
         for index, item in run.cancel_remaining():
             home.set_queue_item_status(index, "Cancelled")  # type: ignore[attr-defined]
-            destination = run.destination_for(item)
-            try:
-                request = self._download_request_from_item(
-                    item,
-                    mode=run.media_mode,
-                    quality=item.quality or run.quality,
-                    destination=destination,
-                    source_type=self._queue_item_source_type(item),
-                    queue_name=run.name,
-                    queue_index=index + 1,
-                    queue_total=run.total,
-                )
-            except PlanningError:
-                request = self._queue_request_without_plan(item, run, index, destination)
-            if self._history_enabled():
-                append_history_record(
-                    history_file,
-                    "cancelled",
-                    cancelled_history_record(
-                        request,
-                        DownloadResult(
-                            success=False,
-                            cancelled=True,
-                            profile_id=item.resolver_profile_id,
-                            profile_name=item.resolver_profile_name,
-                            title=item.title or "Cancelled download",
-                            error="Queue cancelled before this item started.",
-                        ),
+            if not keep_history:
+                continue
+            request = self._queue_request_without_plan(item, run, index, run.destination_for(item))
+            records.append(
+                cancelled_history_record(
+                    request,
+                    DownloadResult(
+                        success=False,
+                        cancelled=True,
+                        profile_id=item.resolver_profile_id,
+                        profile_name=item.resolver_profile_name,
+                        title=item.title or "Cancelled download",
+                        error="Queue cancelled before this item started.",
                     ),
-                )
+                ),
+            )
+        if records:
+            def write() -> None:
+                try:
+                    append_history_records(history_file, "cancelled", records)
+                except (OSError, ValueError):
+                    pass  # the queue state is already correct; only the history entry is missing
+
+            threading.Thread(target=write, name="history-cancelled", daemon=True).start()
 
     def _finish_queue(self) -> None:
         run = self.queue_run
