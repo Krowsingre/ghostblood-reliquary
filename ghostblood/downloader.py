@@ -42,6 +42,8 @@ from .execution_plan import (
 )
 from .download_queue import QueueItem
 from .profiles import DownloadProfile, ProfileStore
+from .capabilities import with_runtime_hint
+from .failure_evidence import primary_error, redact
 from .runtime_tools import (
     sandbox_program_ready,
     sandbox_ready_which as sandbox_which,
@@ -171,6 +173,41 @@ class DownloadFailureKind(str, Enum):
     MEDIA = "media"
     SOURCE = "source"
     UNKNOWN = "unknown"
+
+
+class StagingDisposition(str, Enum):
+    """What happens to a worker's staging folder when it finishes (GB-012, RP-010)."""
+
+    PUBLISH = "publish"                       # output published; the folder is then cleaned
+    KEEP_FOR_RETRY = "keep-for-retry"         # failed, but a retry can resume the partial
+    KEEP_FOR_QUEUE = "keep-for-queue"         # Return to queue: resume later this session
+    DISCARD_INVALID = "discard-invalid"       # nothing worth keeping
+    DISCARD_ON_APPLICATION_EXIT = "discard-on-exit"  # quit erases partials (product rule)
+    CLEANUP_COMPLETED = "cleanup-completed"
+
+
+# A resumed download that fails with one of these cannot continue from the
+# partial file; it restarts from zero once (owner's rule, 2026-10-15).
+_RESUME_INCOMPATIBLE_MARKERS = (
+    "http error 416",
+    "status code 416",
+    "416 requested range",
+    "range not satisfiable",
+    "cannot resume",
+    "unable to resume",
+    "does not support resum",
+    "http error 403",
+    "status code 403",
+    "403 forbidden",
+)
+
+# Failures after which the same item can be retried and resume its partial.
+_RETRYABLE_KINDS = {"network", "session", "authentication", "filesystem"}
+
+
+def resume_incompatible(detail: str) -> bool:
+    text = str(detail or "").casefold()
+    return any(marker in text for marker in _RESUME_INCOMPATIBLE_MARKERS)
 
 
 def classify_download_failure(
@@ -510,6 +547,7 @@ class DownloadWorker(QThread):
         self._temporary_refresh_required = False
         self._last_failure_kind = DownloadFailureKind.UNKNOWN
         self._reported_output_paths: list[Path] = []
+        self.staging_disposition: StagingDisposition | None = None
 
     def run(self) -> None:
         try:
@@ -523,10 +561,11 @@ class DownloadWorker(QThread):
                 and not result.success
                 and not result.cancelled
                 and not self._cancel_requested
+                and resume_incompatible(result.error)
             ):
                 # The source refused to continue the partial file (range
                 # refused, 403, 416...). That is not an error: start this item
-                # again from zero.
+                # again from zero. Any other failure keeps the partial (GB-012).
                 self._resumed = False
                 self._reset_staging_contents()
                 self._emit_progress("Restarting from the beginning")
@@ -566,7 +605,7 @@ class DownloadWorker(QThread):
                     success=False,
                     profile_id=self._current_profile_id,
                     profile_name=self._current_profile_name,
-                    error=str(exc),
+                    error=redact(str(exc)),
                     failure_kind=classify_download_failure(str(exc)).value,
                 )
 
@@ -574,8 +613,30 @@ class DownloadWorker(QThread):
             self._emit_progress("Cancelling")
             self._cleanup_cancelled_download()
             result = self._cancelled_result(result.checked_profiles)
-        self._cleanup_staging_workspace(keep_partial=self._keep_partial and self._cancel_requested)
+        self.staging_disposition = self._staging_disposition(result)
+        self._cleanup_staging_workspace(keep_partial=self.staging_disposition in {
+            StagingDisposition.KEEP_FOR_QUEUE, StagingDisposition.KEEP_FOR_RETRY,
+        })
+        if not result.success and result.error and not self._cancel_requested:
+            hinted = with_runtime_hint(result.error, deno_available=sandbox_which("deno") is not None)
+            if hinted != result.error:
+                result = replace(result, error=hinted)
         self.finished_result.emit(result)
+
+    def _staging_disposition(self, result: "DownloadResult") -> StagingDisposition:
+        """One rule for every exit path (RP-010)."""
+        if self._cancel_requested:
+            return StagingDisposition.KEEP_FOR_QUEUE if self._keep_partial else StagingDisposition.DISCARD_INVALID
+        if result.success:
+            return StagingDisposition.CLEANUP_COMPLETED
+        stable = bool("".join(ch for ch in str(self.request.partial_key or "") if ch.isalnum()))
+        if (
+            stable
+            and str(result.failure_kind or "") in _RETRYABLE_KINDS
+            and not resume_incompatible(result.error)
+        ):
+            return StagingDisposition.KEEP_FOR_RETRY
+        return StagingDisposition.DISCARD_INVALID
 
     def _prepare_staging_workspace(self) -> None:
         if self._staging_root is not None:
@@ -960,7 +1021,7 @@ class DownloadWorker(QThread):
             if str(name).strip().casefold() == "cookie" and value
         )
         cookie_file = self._request_cookie_file(cookie_file, cookie_header)
-        return (["--cookies", cookie_file] if cookie_file else []) + browser_cookie_args()
+        return (["--cookies", cookie_file] if cookie_file else []) + browser_cookie_args(self.request.url)
 
     def _ytdlp_request_context_args(self) -> list[str]:
         args: list[str] = []
@@ -974,7 +1035,7 @@ class DownloadWorker(QThread):
         cookie_file = self._request_cookie_file(cookie_file, cookie_header)
         if cookie_file:
             args.extend(["--cookies", cookie_file])
-        args.extend(browser_cookie_args())
+        args.extend(browser_cookie_args(self.request.url))
         for name, value in headers:
             if str(name).strip().casefold() == "cookie":
                 continue  # never on the command line, where other programs can read it
@@ -1846,7 +1907,7 @@ class DownloadWorker(QThread):
                     live_stopped=bool(self._stop_requested),
                 )
         if code != 0:
-            last = next((line for line in reversed(lines) if line.strip()), "yt-dlp failed")
+            last = primary_error(lines, "yt-dlp failed")
             return DownloadResult(success=False, error=last)
 
         return DownloadResult(
@@ -2102,6 +2163,7 @@ class DownloadWorker(QThread):
             return [
                 gallery_dl,
                 "--no-input",
+                "--config-ignore",  # GB-014: never read the user's own gallery-dl config
                 *self._gallery_cookie_args(),
                 "-D",
                 str(target),
@@ -2140,7 +2202,7 @@ class DownloadWorker(QThread):
             if self._cancel_requested:
                 return self._cancelled_result()
             if code != 0:
-                last = next((line for line in reversed(lines) if line.strip()), "gallery-dl failed")
+                last = primary_error(lines, "gallery-dl failed")
                 return DownloadResult(success=False, error=last)
             # Handler-backed gallery execution may legitimately hide its
             # direct media URL until download time. Do not choose a newest or
@@ -2174,7 +2236,7 @@ class DownloadWorker(QThread):
             if self._cancel_requested:
                 return self._cancelled_result()
             if code != 0:
-                last = next((line for line in reversed(lines) if line.strip()), "gallery-dl failed")
+                last = primary_error(lines, "gallery-dl failed")
                 return DownloadResult(success=False, error=last)
 
             media_files = [

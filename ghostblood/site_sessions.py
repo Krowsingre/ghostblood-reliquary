@@ -17,29 +17,58 @@ from urllib.parse import urlparse
 _LOCK = threading.RLock()
 _COOKIES: dict[tuple[str, str, str], http.cookiejar.Cookie] = {}
 _RUN_FILES: list[Path] = []
-_BROWSER_SOURCE = ""
+# GB-016: a browser's sign-in is used only for the sites it was chosen for,
+# never for every later download. Host (without "www.") -> browser name.
+_BROWSER_SOURCES: dict[str, str] = {}
 
 BROWSER_CHOICES = ("edge", "chrome", "firefox", "brave", "chromium", "opera", "vivaldi")
 
 
-def set_browser_cookie_source(browser: str) -> None:
-    """Choose a browser whose existing sign-in yt-dlp and gallery-dl may read."""
-    global _BROWSER_SOURCE
+def _site_host(url: str) -> str:
+    host = (urlparse(str(url or "")).hostname or "").casefold()
+    return host[4:] if host.startswith("www.") else host
+
+
+def set_browser_cookie_source(browser: str, urls: Iterable[str] = ()) -> None:
+    """Let yt-dlp and gallery-dl read ``browser``'s sign-in for these sites only.
+
+    An empty browser clears the choice for those sites, or for all sites when
+    no site is given.
+    """
     name = str(browser or "").strip().lower()
-    _BROWSER_SOURCE = name if name in BROWSER_CHOICES else ""
+    hosts = {h for h in (_site_host(u) for u in urls) if h}
+    if not name or name not in BROWSER_CHOICES:
+        if hosts:
+            for host in hosts:
+                _BROWSER_SOURCES.pop(host, None)
+        else:
+            _BROWSER_SOURCES.clear()
+        return
+    for host in hosts:
+        _BROWSER_SOURCES[host] = name
 
 
-def browser_cookie_source() -> str:
-    return _BROWSER_SOURCE
+def browser_cookie_source(url: str = "") -> str:
+    host = _site_host(url)
+    if not host:
+        return next(iter(_BROWSER_SOURCES.values()), "") if url == "" else ""
+    for site, browser in _BROWSER_SOURCES.items():
+        if host == site or host.endswith("." + site):
+            return browser
+    return ""
 
 
-def browser_cookie_args() -> list[str]:
-    return ["--cookies-from-browser", _BROWSER_SOURCE] if _BROWSER_SOURCE else []
+def browser_cookie_args(url: str) -> list[str]:
+    """``--cookies-from-browser`` only for a site the person chose it for."""
+    browser = browser_cookie_source(url) if _site_host(url) else ""
+    return ["--cookies-from-browser", browser] if browser else []
 
 
 def _host_matches(host: str, domain: str) -> bool:
     domain = domain.casefold().lstrip(".")
-    return not domain or host == domain or host.endswith("." + domain)
+    if not domain or not host:
+        return False  # GB-016: an empty domain or host matches nothing
+    return host == domain or host.endswith("." + domain)
 
 
 def _cookie_from_cdp(item: dict[str, Any]) -> http.cookiejar.Cookie | None:

@@ -15,6 +15,8 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable
 from urllib.parse import unquote, urljoin, urlparse
 
+from .capabilities import javascript_runtime_hint
+from .failure_evidence import http_status, primary_error
 from .profiles import DownloadProfile, is_probable_url
 from .media_capabilities import normalize_capabilities
 from .media_identity import TEMPORARY_QUERY_KEYS, source_item_key, stable_url_identity
@@ -215,8 +217,8 @@ def _output_text(output: str | list[str]) -> str:
 
 
 def _last_detail(output: str | list[str], fallback: str) -> str:
-    lines = _output_text(output).splitlines()
-    return next((line.strip() for line in reversed(lines) if line.strip()), fallback)
+    # GB-013: the tool's own error record first, never a trailing progress line.
+    return primary_error(_output_text(output), fallback)
 
 
 def _number(value: Any) -> float | None:
@@ -405,6 +407,15 @@ def classify_resolution_failure(detail: str) -> ResolutionState:
     )
     if any(marker in text for marker in runtime_markers) or names_missing_tool(text):
         return ResolutionState.RUNTIME_FAILURE
+    # Structured evidence before phrases (GB-013): an HTTP status says more
+    # than the words around it.
+    status = http_status(text)
+    if status == 429:
+        return ResolutionState.NETWORK_FAILURE
+    if status in (404, 410):
+        return ResolutionState.MEDIA_UNAVAILABLE
+    if status == 401:
+        return ResolutionState.AUTHENTICATION_REQUIRED
     if any(token in text for token in ("drm protected", "drm-protected", "contains drm", "widevine", "fairplay")):
         return ResolutionState.DRM_PROTECTED
     if any(
@@ -1181,7 +1192,7 @@ class SourceResolver:
             args += ["-show_streams", "-show_format", "-of", "json", target]
         else:
             executable = self._which("yt-dlp")
-            if not executable or self._which("deno") is None:
+            if not executable:
                 return {}, "metadata inspection runtime unavailable"
             args = [executable, *ytdlp_runtime_args(), "--no-playlist", "--dump-single-json", "--no-warnings", "--no-colors",
                     *self._ytdlp_context_args(target, result.headers, result.cookie_file), target]
@@ -1245,13 +1256,8 @@ class SourceResolver:
                 return self._failure_result(
                     original_url, checked, diagnostics, ResolutionState.RUNTIME_FAILURE
                 )
-            if profile.handler == "yt-dlp" and self._which("deno") is None:
-                diagnostics.append(ResolverDiagnostic(
-                    profile.handler,
-                    ResolutionState.SOURCE_FAILED,
-                    "Ghostblood's private Deno runtime is missing. Run update to repair the sandbox.",
-                ))
-                continue
+            # GB-010: Deno is optional. yt-dlp runs without it; when a site needs a
+            # JavaScript runtime the failure message says so (see capabilities).
 
             if profile.handler == "yt-dlp":
                 result = self._resolve_ytdlp(profile, executable, original_url, tuple(checked), tuple(diagnostics))
@@ -1365,6 +1371,7 @@ class SourceResolver:
             [
                 executable,
                 "--no-input",
+                "--config-ignore",  # GB-014: never read the user's own gallery-dl config
                 "-o",
                 "output.private=true",
                 "--resolve-json",
@@ -1398,6 +1405,7 @@ class SourceResolver:
                 [
                     executable,
                     "--no-input",
+                    "--config-ignore",  # GB-014: never read the user's own gallery-dl config
                     "-o",
                     "output.private=true",
                     "--simulate",
@@ -2016,7 +2024,7 @@ class SourceResolver:
             chosen_cookie = str(stored or "")
         if chosen_cookie:
             args.extend(["--cookies", chosen_cookie])
-        args.extend(browser_cookie_args())
+        args.extend(browser_cookie_args(url))
         for name, value in headers.items():
             if not str(name).strip() or value is None:
                 continue
@@ -2055,6 +2063,9 @@ class SourceResolver:
     ) -> ResolvedSource:
         details = [f"{item.method}: {item.detail}" for item in diagnostics if item.detail]
         message = _failure_message(state)
+        hint = javascript_runtime_hint("\n".join(details), deno_available=sandbox_which("deno") is not None)
+        if hint:
+            message = f"{hint}\n\n{message}"
         if details and state is not ResolutionState.CANCELLED:
             message = f"{message}\n\n" + "\n".join(details)
         return ResolvedSource(

@@ -102,6 +102,19 @@ def _safe_headers(headers: dict[str, str]) -> dict[str, str]:
     return clean
 
 
+def _page_cookies(header: str, url: str) -> list[dict[str, Any]]:
+    """A Cookie header as CDP cookies scoped to the page's own URL."""
+    parsed = urlparse(str(url or ""))
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return []
+    out = []
+    for part in str(header or "").split(";"):
+        name, sep, value = part.strip().partition("=")
+        if sep and name:
+            out.append({"name": name, "value": value, "url": f"{parsed.scheme}://{parsed.hostname}/"})
+    return out
+
+
 _PRIME_SCRIPT = r"""
 (() => {
   for (const node of document.querySelectorAll('video,audio')) {
@@ -231,6 +244,14 @@ def discover_dynamic_media(
         with HiddenBrowser() as browser:
             browser.call("Network.enable")
             extra = _safe_headers(headers)
+            # GB-016: extra headers go to every origin the page touches, so a
+            # Cookie header there would leak to third parties. Cookies are set
+            # in the browser's jar for the page's own site instead.
+            cookies = _page_cookies(extra.pop("Cookie", "") or extra.pop("cookie", ""), url)
+            for key in [k for k in extra if k.casefold() == "cookie"]:
+                extra.pop(key)
+            if cookies:
+                browser.call("Network.setCookies", {"cookies": cookies})
             if extra:
                 browser.call("Network.setExtraHTTPHeaders", {"headers": extra})
             browser.call("Page.navigate", {"url": url})
@@ -308,9 +329,11 @@ def _candidate_score(url: str, resource_type: str = "", source: str = "") -> int
     if extension in _MEDIA_EXTENSIONS:
         return 110
 
-    resource = resource_type.casefold()
+    # GB-011: the DevTools protocol reports "Media"; the old Qt WebEngine path
+    # reported "ResourceTypeMedia". Both mean the browser fetched it as media.
+    resource = resource_type.casefold().strip()
     source_name = source.casefold()
-    if "resourcetypemedia" in resource or source_name in {"dom-media", "dom-source"}:
+    if resource in {"media", "resourcetypemedia"} or source_name in {"dom-media", "dom-source"}:
         return 100
 
     hinted = any(token in lowered for token in _MEDIA_HINTS)

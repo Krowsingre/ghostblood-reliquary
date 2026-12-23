@@ -582,11 +582,13 @@ class GuiRuntimeTests(unittest.TestCase):
                     self.app.processEvents()
                     QTest.qWait(20)
             retry.assert_called_once_with([url])
-            self.assertEqual(browser_cookie_args(), ["--cookies-from-browser", "edge"])
+            self.assertEqual(browser_cookie_args(url), ["--cookies-from-browser", "edge"])
+            # GB-016: only for the site that asked, never for an unrelated item.
+            self.assertEqual(browser_cookie_args("https://other.test/v"), [])
             # Refused again: the choice is dropped and the user is told why.
             window._inspection_urls = [url]
             window._source_inspection_finished(url, self._auth_required(url))
-            self.assertEqual(browser_cookie_args(), [])
+            self.assertEqual(browser_cookie_args(url), [])
         finally:
             set_browser_cookie_source("")
             window.pages["home"].request_progress_acknowledgement  # keep the attribute referenced
@@ -630,7 +632,7 @@ class GuiRuntimeTests(unittest.TestCase):
                     self.app.processEvents()
                     QTest.qWait(20)
             retry.assert_called_once_with([url])
-            self.assertEqual(browser_cookie_args(), ["--cookies-from-browser", "chrome"])
+            self.assertEqual(browser_cookie_args(url), ["--cookies-from-browser", "chrome"])
         finally:
             set_browser_cookie_source("")
 

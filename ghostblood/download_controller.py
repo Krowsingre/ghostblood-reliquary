@@ -778,8 +778,8 @@ class DownloadWorkflowMixin:
             host = host[4:]
         if source_url in tried:
             # Signed in (or used the browser's sign-in) and still refused.
-            used_browser = browser_cookie_source()
-            set_browser_cookie_source("")
+            used_browser = browser_cookie_source(source_url)
+            set_browser_cookie_source("", [source_url])
             tried.discard(source_url)
             if used_browser:
                 name = used_browser.title()
@@ -882,7 +882,8 @@ class DownloadWorkflowMixin:
             home.sign_in.show_error("No supported browser was found on this computer.")  # type: ignore[attr-defined]
             return
         choice = browser if browser in browsers else browsers[0]
-        set_browser_cookie_source(choice)
+        # GB-016: only for the sites that asked for a sign-in, not every later item.
+        set_browser_cookie_source(choice, [self._signin_url, *self._signin_urls])
         self._signin_tried.add(self._signin_url)
         self._append_message_log(
             f"[{getattr(self, '_attempt_id', 'd0')}] Using the sign-in of {choice} for this run."
