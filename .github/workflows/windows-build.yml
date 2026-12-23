@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write   # to attach the zip to the private draft release
+  contents: read
 
 jobs:
   build:
@@ -86,29 +86,15 @@ jobs:
           & "dist\Ghostblood Reliquary\Ghostblood Reliquary.exe" --smoke-test | Out-Default
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Attach the app to the draft release
-        # Artifact storage on this account is full, so the zip goes on one
-        # draft release instead. Drafts are visible only to people with write
-        # access; each run replaces the file. Nothing is published.
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $zip = "Ghostblood-Reliquary-Windows-x64.zip"
-          Compress-Archive -Path "dist\Ghostblood Reliquary", "dist\Ghostblood Reliquary.release-manifest.json" -DestinationPath $zip -CompressionLevel Optimal -Force
-          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLower()
-          $tag = "windows-build-latest"
-          $notes = "Unsigned test build from commit ${{ github.sha }} (run ${{ github.run_id }}). Tests: ${{ steps.tests.outcome }}. SHA-256 of the zip: $hash. Unzip, then run 'Ghostblood Reliquary.exe' inside the folder."
-          # A draft has no git tag yet, so look it up in the release list.
-          $existing = gh api "repos/${{ github.repository }}/releases?per_page=100" --jq '.[] | select(.draft) | select(.tag_name == "windows-build-latest") | .id'
-          if (-not $existing) {
-            gh release create $tag --draft --target "${{ github.sha }}" --title "Windows build (latest, unsigned)" --notes $notes
-          } else {
-            gh release edit $tag --draft=true --notes $notes
-          }
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          gh release upload $tag $zip --clobber
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Write-Output "Attached $zip ($hash) to the draft release $tag."
+      - name: Upload the app
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ghostblood-Reliquary-Windows-x64
+          path: |
+            dist/Ghostblood Reliquary/
+            dist/Ghostblood Reliquary.release-manifest.json
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Fail the run if any test failed
         if: steps.tests.outcome == 'failure'
