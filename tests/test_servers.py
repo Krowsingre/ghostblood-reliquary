@@ -106,6 +106,28 @@ class _SftpFiles(paramiko.SFTPServerInterface):
             return paramiko.SFTPServer.convert_errno(exc.errno)
         return paramiko.SFTP_OK
 
+    # Rename refuses an existing target, like SSH_FXP_RENAME; posix_rename
+    # (posix-rename@openssh.com) replaces it in one step and can be switched off.
+    posix_rename_enabled = True
+
+    def rename(self, oldpath, newpath):
+        if os.path.exists(self._real(newpath)):
+            return paramiko.SFTP_FAILURE
+        try:
+            os.rename(self._real(oldpath), self._real(newpath))
+        except OSError as exc:
+            return paramiko.SFTPServer.convert_errno(exc.errno)
+        return paramiko.SFTP_OK
+
+    def posix_rename(self, oldpath, newpath):
+        if not type(self).posix_rename_enabled:
+            return paramiko.SFTP_OP_UNSUPPORTED
+        try:
+            os.replace(self._real(oldpath), self._real(newpath))
+        except OSError as exc:
+            return paramiko.SFTPServer.convert_errno(exc.errno)
+        return paramiko.SFTP_OK
+
     def mkdir(self, path, attr):
         try:
             os.mkdir(self._real(path))

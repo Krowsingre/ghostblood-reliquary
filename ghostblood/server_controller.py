@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import queue
 import threading
 from pathlib import Path
 from typing import Callable
@@ -18,6 +19,7 @@ from .servers.base import (
 )
 from .servers.sites import PasswordVault, SavedSite, SiteStore, connect
 from .servers.sync import Action, compare as compare_folders, run_sync
+from .servers.publish import is_leftover
 from .servers.tree import CONFLICT_RULES, RENAME, download_paths, upload_paths
 from .servers.trust import TrustStore
 
@@ -56,6 +58,13 @@ class ServerController(QObject):
         self._bg_thread: threading.Thread | None = None
         self._bg_running = False
         self._bg_callback.connect(lambda cb, ok, paths, sizes: cb(ok, paths, sizes) if cb else None)
+        # 2A: all work on the browsing connection runs one job at a time on one
+        # thread, so a listing can never interleave with a transfer on the same
+        # session. Each job belongs to a connection generation; a job queued for
+        # an older connection is dropped instead of running on the new one.
+        self._jobs: queue.Queue = queue.Queue()
+        self._generation = 0
+        self._worker: threading.Thread | None = None
 
     # -- saved sites -----------------------------------------------------
     def save_site(self, site: SavedSite, password: str | None = None) -> SavedSite:
@@ -132,7 +141,7 @@ class ServerController(QObject):
                             sizes[str(local)] = session.size(remote)
                         except RemoteError:
                             sizes[str(local)] = None
-                    if summary.failed or summary.skipped:
+                    if summary.failed or summary.skipped or summary.conflicts:
                         ok = False
                         message = summary.failed[0][1] if summary.failed else "Some files were skipped."
                     else:
@@ -202,6 +211,7 @@ class ServerController(QObject):
                 PasswordVault.store(site.id, password)
             with self._lock:
                 self._session, self._site = session, site
+                self._generation += 1
             self.path = session.home()
             self.connected.emit(site.name, self.path)
             self._list(self.path)
@@ -217,6 +227,7 @@ class ServerController(QObject):
     def disconnect_site(self) -> None:
         with self._lock:
             session, self._session, self._site = self._session, None, None
+            self._generation += 1
         if session is not None:
             self._cancel.set()
             threading.Thread(target=session.close, daemon=True).start()
@@ -233,16 +244,48 @@ class ServerController(QObject):
         try:
             entries = session.listdir(path)
         except RemoteError as exc:
-            self.status.emit(str(exc))
+            if self._session is session:
+                self.status.emit(str(exc))
             return
+        if self._session is not session:
+            return  # a result from an older connection
         self.path = path
         self.listing.emit(path, entries)
+        leftovers = [e.name for e in entries if is_leftover(e.name)]
+        if leftovers:
+            # 4.6 step 7: shown, never deleted automatically.
+            self.status.emit(
+                "Leftover files from an interrupted upload are in this folder: "
+                + ", ".join(leftovers[:5]) + (" and more" if len(leftovers) > 5 else "")
+                + ". Ghostblood never deletes them by itself; remove them once you have checked them."
+            )
 
     def refresh(self) -> None:
         self.go(self.path)
 
     def _background(self, fn: Callable[[], None]) -> None:
-        threading.Thread(target=fn, name="server-work", daemon=True).start()
+        with self._lock:
+            self._jobs.put((self._generation, fn))
+            if self._worker is None or not self._worker.is_alive():
+                self._worker = threading.Thread(target=self._run_jobs, name="server-work", daemon=True)
+                self._worker.start()
+
+    def _run_jobs(self) -> None:
+        while True:
+            try:
+                generation, fn = self._jobs.get(timeout=5.0)
+            except queue.Empty:
+                with self._lock:
+                    if self._jobs.empty():
+                        self._worker = None
+                        return
+                continue
+            if generation != self._generation:
+                continue  # queued for a connection that is gone
+            try:
+                fn()
+            except Exception as exc:  # noqa: BLE001 - one bad job must not stop the queue
+                self.status.emit(f"Server work failed: {exc}")
 
     # -- transfers -------------------------------------------------------
     def busy(self) -> bool:
@@ -315,8 +358,17 @@ class ServerController(QObject):
             try:
                 summary = run(session, self._cancel, report)
                 parts = [f"{len(summary.done)} done"]
+                if summary.already:
+                    parts.append(f"{len(summary.already)} already there (same size, nothing transferred)")
+                if summary.unverified:
+                    parts.append(f"{len(summary.unverified)} saved without a size check (the server gave no size)")
                 if summary.skipped:
                     parts.append(f"{len(summary.skipped)} skipped")
+                if summary.conflicts:
+                    ok = False
+                    parts.append(f"{len(summary.conflicts)} left alone: {summary.conflicts[0][1]}")
+                if summary.warnings:
+                    parts.append(summary.warnings[0])
                 if summary.failed:
                     ok = False
                     parts.append(f"{len(summary.failed)} failed: {summary.failed[0][1]}")

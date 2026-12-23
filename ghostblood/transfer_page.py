@@ -41,7 +41,9 @@ GREEN = "#7FD18B"
 AMBER = "#E0A35A"
 
 
-def _size_text(size: int) -> str:
+def _size_text(size: int | None) -> str:
+    if size is None:
+        return "--"
     value = float(size)
     for unit in ("B", "KB", "MB", "GB"):
         if value < 1024 or unit == "GB":
@@ -441,7 +443,7 @@ class TransferPanel(QWidget):
         row = Row(
             [name, "--" if is_dir else _size_text(size), _when_text(stamp)],
             Row.FOLDER if is_dir else Row.FILE,
-            {0: name.casefold(), 1: size, 2: stamp or 0.0},
+            {0: name.casefold(), 1: size if size is not None else -1, 2: stamp or 0.0},
         )
         row.setIcon(0, self._icon_folder if is_dir else self._icon_file)
         row.path = path

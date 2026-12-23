@@ -7,7 +7,8 @@ from pathlib import Path
 from typing import Callable
 
 from ..nearby.server import unique_path
-from .base import Cancelled, RemoteError, RemoteSession, join
+from .base import Cancelled, RemoteEntry, RemoteError, RemoteSession, UnknownOutcome, join
+from .publish import PublishConflict, operation_id, publish_replace, publish_unique, publish_upload, temp_name
 
 OVERWRITE, SKIP, RENAME, NEWER = "overwrite", "skip", "rename", "newer"
 CONFLICT_RULES = (OVERWRITE, SKIP, RENAME, NEWER)
@@ -21,6 +22,14 @@ class Summary:
     failed: list[tuple[str, str]] = field(default_factory=list)
     # Item-level evidence for uploads: (local file, remote path it was written to).
     sent: list[tuple[Path, str]] = field(default_factory=list)
+    # Partials that were already as big as the server file: kept, nothing transferred.
+    already: list[str] = field(default_factory=list)
+    # Left alone because something changed since it was planned (GB-005, GB-006).
+    conflicts: list[tuple[str, str]] = field(default_factory=list)
+    # Finished, but with something the person should know (a leftover backup, say).
+    warnings: list[str] = field(default_factory=list)
+    # Saved, but the server gave no size to check it against (sync downloads).
+    unverified: list[str] = field(default_factory=list)
 
 
 def _unique_remote(name: str, taken: set[str]) -> str:
@@ -40,7 +49,7 @@ def _unique_remote(name: str, taken: set[str]) -> str:
 def walk_remote(session: RemoteSession, path: str, is_dir: bool, base: Path) -> list[tuple[str, Path, int]]:
     """Every file below a remote path as (remote path, local target, size)."""
     if not is_dir:
-        return [(path, base / posixpath.basename(path), session.size(path) or 0)]
+        return [(path, base / posixpath.basename(path), session.size(path) or 0)]  # size only for progress
     out: list[tuple[str, Path, int]] = []
     root = base / posixpath.basename(path.rstrip("/"))
     stack = [(path, root)]
@@ -50,7 +59,7 @@ def walk_remote(session: RemoteSession, path: str, is_dir: bool, base: Path) -> 
             if entry.is_dir:
                 stack.append((join(current, entry.name), target / entry.name))
             else:
-                out.append((join(current, entry.name), target / entry.name, entry.size))
+                out.append((join(current, entry.name), target / entry.name, entry.size or 0))
     return out
 
 
@@ -71,6 +80,7 @@ def download_paths(session: RemoteSession, items: list[tuple[str, bool]], dest: 
         if cancel.is_set():
             raise Cancelled("Cancelled.")
         name = posixpath.basename(remote)
+        replace = False
         if target.exists():
             if conflict == SKIP:
                 summary.skipped.append(name)
@@ -82,8 +92,11 @@ def download_paths(session: RemoteSession, items: list[tuple[str, bool]], dest: 
                     summary.skipped.append(name)
                     finished += size
                     continue
+                replace = True
             elif conflict == RENAME:
                 target = unique_path(target)
+            else:
+                replace = True  # OVERWRITE: the person chose it
         base = finished
 
         def progress(done: int, _t: int, name=name, base=base) -> None:
@@ -94,13 +107,20 @@ def download_paths(session: RemoteSession, items: list[tuple[str, bool]], dest: 
             # Downloads go to a partial file first, so a stopped transfer can
             # resume and a failed one never leaves a broken file under the real name.
             partial = target.with_name(target.name + ".ghostblood-part")
-            session.download(remote, partial, progress, cancel, resume=True)
-            partial.replace(target)
+            status = session.download(remote, partial, progress, cancel, resume=True)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # Rename never replaces a file that appeared meanwhile; overwrite
+            # and newer replace only because the person asked for that.
+            (publish_replace if replace else publish_unique)(partial, target)
             summary.done.append(name)
+            if status == "already-complete":
+                summary.already.append(name)
         except Cancelled:
             raise
         except RemoteError as exc:
             summary.failed.append((name, str(exc)))
+        except OSError as exc:
+            summary.failed.append((name, f"Could not save {name}: {exc}"))
         finished += size
     return summary
 
@@ -149,9 +169,14 @@ def upload_paths(session: RemoteSession, paths: list[Path], dest: str, *, confli
             try:
                 listings[remote_dir] = {e.name: e for e in session.listdir(remote_dir)}
             except RemoteError:
-                listings[remote_dir] = {}
+                listings[remote_dir] = None  # unknown, never "nothing there" (RP-005)
         existing = listings[remote_dir]
+        if existing is None:
+            summary.failed.append((name, f"Could not see what is already in {remote_dir}, so {name} was not sent."))
+            finished += size
+            continue
         target_name = name
+        replace = False
         if name in existing:
             if conflict == SKIP:
                 summary.skipped.append(name)
@@ -163,6 +188,8 @@ def upload_paths(session: RemoteSession, paths: list[Path], dest: str, *, confli
                 continue
             if conflict == RENAME:
                 target_name = _unique_remote(name, set(existing))
+            else:
+                replace = True  # OVERWRITE, or NEWER with a newer local file
         base = finished
 
         def progress(done: int, _t: int, name=name, base=base) -> None:
@@ -170,15 +197,62 @@ def upload_paths(session: RemoteSession, paths: list[Path], dest: str, *, confli
                 report(name, base + done, total)
 
         try:
-            session.upload(local, join(remote_dir, target_name), progress, cancel)
+            target = join(remote_dir, target_name)
+            warning = upload_file(session, local, target, replace=replace, progress=progress, cancel=cancel)
+            existing[target_name] = RemoteEntry(target_name, False)
             summary.done.append(name)
-            summary.sent.append((local, join(remote_dir, target_name)))
+            summary.sent.append((local, target))
+            if warning:
+                summary.warnings.append(warning)
         except Cancelled:
             raise
+        except PublishConflict as exc:
+            summary.conflicts.append((name, str(exc)))
         except RemoteError as exc:
             summary.failed.append((name, str(exc)))
+        except OSError as exc:
+            summary.failed.append((name, f"Could not read {name}: {exc}"))
         finished += size
     return summary
+
+
+def _local_state(path: Path) -> tuple[int, int]:
+    info = path.stat()
+    return info.st_size, info.st_mtime_ns
+
+
+def upload_file(session: RemoteSession, local: Path, target: str, *, replace: bool,
+                progress=None, cancel: threading.Event | None = None, expected=None) -> str:
+    """GB-006: upload to an owned temp next to the target, then publish per 4.6.
+
+    The target is never written in place, so a failed or cancelled upload leaves
+    the existing file untouched. Returns a warning ("" when none).
+    """
+    folder, name = posixpath.split(target)
+    op = operation_id()
+    temp = join(folder, temp_name(name, op))
+    before = _local_state(Path(local))
+    try:
+        session.upload(Path(local), temp, progress, cancel)  # removes its temp on cancel
+    except Cancelled:
+        raise
+    except RemoteError:
+        try:
+            session.remove(temp)  # ours, and the real target was never touched
+        except RemoteError:
+            pass
+        raise
+    try:
+        changed = _local_state(Path(local)) != before
+    except OSError:
+        changed = True
+    if changed:
+        try:
+            session.remove(temp)
+        except RemoteError:
+            pass
+        raise PublishConflict(f"{name} changed on this computer during the upload, so it was not put in place.")
+    return publish_upload(session, temp, target, replace=replace, op=op, expected=expected)
 
 
 def _walk(root: Path):

@@ -202,7 +202,9 @@ class KeyFileDialog(QDialog):
         return self.path.text().strip()
 
 
-def _size_text(size: int) -> str:
+def _size_text(size: int | None) -> str:
+    if size is None:
+        return "size unknown"
     value = float(size)
     for unit in ("B", "KB", "MB", "GB"):
         if value < 1024 or unit == "GB":
@@ -211,7 +213,7 @@ def _size_text(size: int) -> str:
     return f"{size} B"
 
 
-def _date_text(when: float) -> str:
+def _date_text(when: float | None) -> str:
     from datetime import datetime
 
     return datetime.fromtimestamp(when).strftime("%Y-%m-%d %H:%M") if when else ""

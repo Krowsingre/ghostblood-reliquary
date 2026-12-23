@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import stat
 import threading
@@ -8,7 +9,11 @@ from pathlib import Path
 
 import paramiko
 
-from .base import AuthFailed, Cancelled, Progress, RemoteEntry, RemoteError, RemoteSession
+from .base import (
+    ABSENT, UNKNOWN_STAT, AuthFailed, Cancelled, Progress, RemoteEntry, RemoteError, RemoteSession,
+    RemoteStat, UnknownOutcome,
+)
+from .ftp import _check_size
 from .trust import TrustStore
 
 BLOCK = 32 * 1024
@@ -99,7 +104,11 @@ class SftpSession(RemoteSession):
         except (OSError, paramiko.SSHException) as exc:
             raise RemoteError(f"Could not list {path}: {exc}") from exc
         entries = [
-            RemoteEntry(a.filename, stat.S_ISDIR(a.st_mode or 0), int(a.st_size or 0), float(a.st_mtime or 0))
+            RemoteEntry(
+                a.filename, stat.S_ISDIR(a.st_mode or 0),
+                None if a.st_size is None else int(a.st_size),
+                None if a.st_mtime is None else float(a.st_mtime),
+            )
             for a in items
         ]
         return sorted(entries, key=lambda e: (not e.is_dir, e.name.casefold()))
@@ -110,6 +119,52 @@ class SftpSession(RemoteSession):
             return None if size is None else int(size)
         except (OSError, paramiko.SSHException):
             return None
+
+    def stat(self, path: str) -> RemoteStat:
+        try:
+            info = self._client().stat(path)
+        except FileNotFoundError:
+            return ABSENT
+        except OSError as exc:
+            return ABSENT if exc.errno == errno.ENOENT else UNKNOWN_STAT
+        except paramiko.SSHException:
+            return UNKNOWN_STAT
+        return RemoteStat(
+            True, stat.S_ISDIR(info.st_mode or 0),
+            None if info.st_size is None else int(info.st_size),
+            None if info.st_mtime is None else float(info.st_mtime),
+        )
+
+    def rename(self, source: str, target: str) -> None:
+        """SSH_FXP_RENAME, which refuses to replace an existing target."""
+        try:
+            self._client().rename(source, target)
+        except OSError as exc:
+            raise RemoteError(f"Could not rename {source.rsplit('/', 1)[-1]}: {exc}") from exc
+        except paramiko.SSHException as exc:
+            raise UnknownOutcome(f"The server did not answer the rename: {exc}") from exc
+
+    def remove(self, path: str) -> None:
+        try:
+            self._client().remove(path)
+        except OSError as exc:
+            raise RemoteError(f"Could not delete {path.rsplit('/', 1)[-1]}: {exc}") from exc
+        except paramiko.SSHException as exc:
+            raise UnknownOutcome(f"The server did not answer the delete: {exc}") from exc
+
+    def atomic_replace(self, source: str, target: str) -> bool:
+        """posix-rename@openssh.com where offered; False when not (nothing changed)."""
+        client = self._client()
+        try:
+            client.posix_rename(source, target)
+            return True
+        except OSError:
+            # Not offered, or refused: if the temp is still there, nothing happened.
+            if self.stat(source).exists:
+                return False
+            raise UnknownOutcome("The server did not confirm replacing the file.")
+        except paramiko.SSHException as exc:
+            raise UnknownOutcome(f"The server did not answer the replace: {exc}") from exc
 
     def mkdir(self, path: str) -> None:
         try:
@@ -126,12 +181,17 @@ class SftpSession(RemoteSession):
             return False
 
     def download(self, remote: str, local: Path, progress: Progress | None = None,
-                 cancel: threading.Event | None = None, resume: bool = True) -> None:
+                 cancel: threading.Event | None = None, resume: bool = True) -> str:
+        """Same contract as FtpSession.download (resume, A1 size check)."""
         local = Path(local)
         local.parent.mkdir(parents=True, exist_ok=True)
         known = self.size(remote)  # None: unknown, 0: a genuinely empty file
         total = known or 0
         existing = local.stat().st_size if resume and local.exists() else 0
+        if known is not None and existing == known and resume and local.exists():
+            if progress:
+                progress(total, total)
+            return "already-complete"
         if known is not None and existing > known:
             existing = 0  # bigger than the server file (an empty one included): start again
         done = existing
@@ -154,6 +214,8 @@ class SftpSession(RemoteSession):
                         progress(done, total)
         except (OSError, paramiko.SSHException) as exc:
             raise RemoteError(f"Could not download {remote}: {exc}") from exc
+        _check_size(local, known, remote)
+        return "downloaded"
 
     def upload(self, local: Path, remote: str, progress: Progress | None = None,
                cancel: threading.Event | None = None) -> None:
