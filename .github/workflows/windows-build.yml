@@ -16,6 +16,12 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
+      - name: Keep line endings as committed
+        # Windows git turns LF into CRLF on checkout by default. One test pins
+        # the Explorer bridge's SHA-256, which only matches the committed bytes.
+        # A ZIP downloaded from GitHub has the committed (LF) bytes too.
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@v4
 
       - name: Use a long-path temp folder
@@ -47,8 +53,9 @@ jobs:
           python tools\check_source.py
 
       - name: Run regression suite
-        env:
-          QT_QPA_PLATFORM: offscreen
+        # Runs on the real Windows desktop, not Qt's offscreen platform: the
+        # native Explorer tests need real windows (BUILD_AND_TEST_WINDOWS.bat
+        # also runs them without offscreen).
         # Same two runs as the .bat. Both always run so one failure does not
         # hide the rest; the step still fails if either does.
         run: |

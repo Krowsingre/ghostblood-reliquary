@@ -58,6 +58,27 @@ class HistoryLockTests(unittest.TestCase):
             self.assertEqual([p.name for p in Path(root).iterdir()], ["history.json"])
 
 
+class _AppDataDir(tempfile.TemporaryDirectory):
+    """A temporary app-data folder that first lets go of the crash log.
+
+    The app keeps logs/crash-log.txt open for its whole life (faulthandler
+    writes to it on a hard crash). Windows will not delete an open file, so
+    a test that starts the app's health checks closes it before cleanup.
+    """
+
+    def __exit__(self, *exc):
+        import faulthandler
+
+        from ghostblood import app_health
+
+        faulthandler.disable()
+        handle = getattr(app_health, "_open_crash_file", None)
+        if handle is not None:
+            handle.close()
+            app_health._open_crash_file = None
+        return super().__exit__(*exc)
+
+
 class AppHealthTests(unittest.TestCase):
     def test_second_instance_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as root:
@@ -82,7 +103,7 @@ class AppHealthTests(unittest.TestCase):
 
         from ghostblood.app import claim_instance_and_storage
 
-        with tempfile.TemporaryDirectory() as raw:
+        with _AppDataDir() as raw:
             root = Path(raw)
             paths = self._paths(root)
             first_app = mock.MagicMock()
@@ -102,7 +123,7 @@ class AppHealthTests(unittest.TestCase):
 
         from ghostblood.app import claim_instance_and_storage
 
-        with tempfile.TemporaryDirectory() as raw:
+        with _AppDataDir() as raw:
             paths = self._paths(Path(raw))
             stale = paths.site_sessions / "session-old.txt"
             stale.write_text("left by a crash")
@@ -117,7 +138,7 @@ class AppHealthTests(unittest.TestCase):
 
         from ghostblood.app import claim_instance_and_storage
 
-        with tempfile.TemporaryDirectory() as raw:
+        with _AppDataDir() as raw:
             paths = self._paths(Path(raw))
             held = acquire_single_instance(paths.app_data)
             app = mock.MagicMock(spec=["aboutToQuit"])
@@ -131,7 +152,7 @@ class AppHealthTests(unittest.TestCase):
 
         saved = (sys.excepthook, th.excepthook)
         try:
-            with tempfile.TemporaryDirectory() as root:
+            with _AppDataDir() as root:
                 root = Path(root)
                 logs = root / "logs"
                 path = install_crash_logging(logs)
