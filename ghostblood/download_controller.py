@@ -394,8 +394,9 @@ class DownloadWorkflowMixin:
         elif chosen == "external" and path.is_file():
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
         elif chosen == "send" and self._transfer_available():
-            paths = [Path(p) for p in getattr(self, "_completion_paths", [])] or [path]
-            self._choose_send_target(paths)
+            paths = [Path(p) for p in getattr(self, "_completion_paths", [])] or ([path] if path.is_file() else [])
+            if paths:  # a folder that stood in for a missing output is never offered for sending
+                self._choose_send_target(paths)
         elif chosen == "folder":
             folder = path if path.is_dir() else path.parent
             if folder.exists():

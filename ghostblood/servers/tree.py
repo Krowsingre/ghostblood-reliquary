@@ -19,6 +19,8 @@ class Summary:
     done: list[str] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
     failed: list[tuple[str, str]] = field(default_factory=list)
+    # Item-level evidence for uploads: (local file, remote path it was written to).
+    sent: list[tuple[Path, str]] = field(default_factory=list)
 
 
 def _unique_remote(name: str, taken: set[str]) -> str:
@@ -170,6 +172,7 @@ def upload_paths(session: RemoteSession, paths: list[Path], dest: str, *, confli
         try:
             session.upload(local, join(remote_dir, target_name), progress, cancel)
             summary.done.append(name)
+            summary.sent.append((local, join(remote_dir, target_name)))
         except Cancelled:
             raise
         except RemoteError as exc:

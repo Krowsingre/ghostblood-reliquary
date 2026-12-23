@@ -37,7 +37,7 @@ class ServerController(QObject):
     compared = Signal(list, str, str)  # [Difference], local folder, server folder
     background_progress = Signal(int, int)  # bytes done, bytes total of the running background send
     background_done = Signal(str, bool, str)  # site name, ok, message
-    _bg_callback = Signal(object, bool, list)
+    _bg_callback = Signal(object, bool, list, object)
 
     def __init__(self, folder: Path, parent=None) -> None:
         super().__init__(parent)
@@ -55,7 +55,7 @@ class ServerController(QObject):
         self._bg_jobs: list[tuple] = []
         self._bg_thread: threading.Thread | None = None
         self._bg_running = False
-        self._bg_callback.connect(lambda cb, ok, paths: cb(ok, paths) if cb else None)
+        self._bg_callback.connect(lambda cb, ok, paths, sizes: cb(ok, paths, sizes) if cb else None)
 
     # -- saved sites -----------------------------------------------------
     def save_site(self, site: SavedSite, password: str | None = None) -> SavedSite:
@@ -85,7 +85,14 @@ class ServerController(QObject):
         self._run_passwords[site_id] = password
 
     def upload_background(self, site: SavedSite, password: str, paths: list[Path], remote_dir: str,
-                          on_done: Callable[[bool, list[Path]], None] | None = None) -> None:
+                          on_done: Callable[[bool, list[Path], dict[str, int | None]], None] | None = None) -> None:
+        """Upload on a private connection.
+
+        on_done(ok, sent, remote_sizes) runs on the GUI thread. ``sent`` lists only the
+        local files whose upload finished without an error (item-level evidence), and
+        ``remote_sizes`` maps each of them (as str) to the size the server reports for
+        the copy it now holds, or None when the server could not say.
+        """
         with self._lock:
             self._bg_jobs.append((site, password, [Path(p) for p in paths], remote_dir, on_done))
             if not self._bg_running:
@@ -104,6 +111,8 @@ class ServerController(QObject):
                         return
                     site, password, paths, remote_dir, on_done = self._bg_jobs.pop(0)
                 ok, message = True, ""
+                sent: list[Path] = []
+                sizes: dict[str, int | None] = {}
                 if not self._shutting_down:
                     self._cancel_bg.clear()  # a stop only ever applies to the job that was running
                 try:
@@ -117,6 +126,12 @@ class ServerController(QObject):
                         session, paths, target, conflict=RENAME, cancel=self._cancel_bg,
                         report=lambda _name, done, total: self.background_progress.emit(done, total),
                     )
+                    for local, remote in summary.sent:
+                        sent.append(local)
+                        try:
+                            sizes[str(local)] = session.size(remote)
+                        except RemoteError:
+                            sizes[str(local)] = None
                     if summary.failed or summary.skipped:
                         ok = False
                         message = summary.failed[0][1] if summary.failed else "Some files were skipped."
@@ -134,8 +149,16 @@ class ServerController(QObject):
                 except RemoteError as exc:
                     session = None
                     ok, message = False, str(exc)
+                except Exception as exc:  # noqa: BLE001 - a local file error must still report back
+                    if session is not None:
+                        try:
+                            session.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+                    session = None
+                    ok, message = False, f"Sending failed: {exc}"
                 self.background_done.emit(site.name, ok, message)
-                self._bg_callback.emit(on_done, ok, paths if ok else [])
+                self._bg_callback.emit(on_done, ok, sent, sizes)
         finally:
             with self._lock:
                 if self._bg_thread is threading.current_thread():

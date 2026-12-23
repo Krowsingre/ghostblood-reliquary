@@ -361,10 +361,12 @@ class TransferController(QObject):
         except (OSError, TransferError) as exc:
             self.status_changed.emit(str(exc))
             self._next_in_outbox()
+            self._report_not_sent(on_done)
             return False
         if not files:
             self.status_changed.emit("There is nothing to send.")
             self._next_in_outbox()
+            self._report_not_sent(on_done)
             return False
         self._sending = True
         self._cancel.clear()
@@ -412,6 +414,15 @@ class TransferController(QObject):
 
         threading.Thread(target=work, name="nearby-send", daemon=True).start()
         return True
+
+    def _report_not_sent(self, on_done) -> None:
+        """A send that never started still reports back, so a waiting caller is not stuck."""
+        if on_done is None:
+            return
+        try:
+            on_done(False, [])
+        except Exception as exc:  # noqa: BLE001
+            self.status_changed.emit(f"Could not finish after sending: {exc}")
 
     def _after_send(self, label: str, ok: bool, message: str, sent: list, complete: bool, on_done) -> None:
         self._sending = False
