@@ -243,8 +243,13 @@ class TransferController(QObject):
         return peer
 
     # -- receiving -------------------------------------------------------
-    def _approve(self, sender: DeviceInfo, files: list[FileMeta]) -> bool:
-        if sender.fingerprint in self._grants or sender.fingerprint in self.trusted():
+    def _approve(self, sender: DeviceInfo, files: list[FileMeta], verified: str | None = None) -> bool:
+        # GB-009: a trusted or granted device skips the prompt only when the
+        # connection itself proved that identity. A fingerprint the sender merely
+        # claims is never enough, so unverified senders are always asked.
+        if verified and verified == sender.fingerprint and (
+            verified in self._grants or verified in self.trusted()
+        ):
             return True
         total = sum(item.size for item in files)
         names = ", ".join(item.file_name for item in files[:3])

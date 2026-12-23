@@ -19,7 +19,7 @@ from ghostblood.nearby.server import ReceiveServer
 class Rig:
     """A receiving server and a sender identity on loopback."""
 
-    def __init__(self, root: Path, approve=lambda sender, files: True, port: int = 0) -> None:
+    def __init__(self, root: Path, approve=lambda sender, files, **_: True, port: int = 0) -> None:
         self.root = root
         self.inbox = root / "inbox"
         self.receiver_id = load_or_create_identity(root / "receiver", "Receiver PC")
@@ -93,7 +93,7 @@ class NearbyTransferTests(unittest.TestCase):
         self.assertEqual([p.name for p in rig.inbox.glob(".ghostblood-incoming-*")], [])
 
     def test_the_receiver_can_decline(self) -> None:
-        rig = self.rig(approve=lambda sender, files: False)
+        rig = self.rig(approve=lambda sender, files, **_: False)
         with self.assertRaises(Declined):
             send_files(rig.peer, rig.me, collect_files([self.make("a.txt", b"x")]))
         self.assertFalse((rig.inbox / "a.txt").exists())
@@ -101,7 +101,7 @@ class NearbyTransferTests(unittest.TestCase):
     def test_the_receiver_sees_who_sends_what_before_anything_is_written(self) -> None:
         seen = []
 
-        def approve(sender, files):
+        def approve(sender, files, **_):
             seen.append((sender.alias, [f.file_name for f in files], list((self.root / "inbox").glob("*"))))
             return True
 
@@ -156,7 +156,7 @@ class NearbyTransferTests(unittest.TestCase):
 
     def test_cancelling_while_the_other_person_is_deciding_returns_at_once(self) -> None:
         gate = threading.Event()
-        rig = self.rig(approve=lambda sender, files: gate.wait(10) or True)
+        rig = self.rig(approve=lambda sender, files, **_: gate.wait(10) or True)
         cancel = threading.Event()
         threading.Timer(0.4, cancel.set).start()
         started = time.time()
@@ -196,7 +196,7 @@ class NearbyTransferTests(unittest.TestCase):
 
     def test_a_second_sender_is_told_the_device_is_busy(self) -> None:
         gate = threading.Event()
-        rig = self.rig(approve=lambda sender, files: gate.wait(10) or True)
+        rig = self.rig(approve=lambda sender, files, **_: gate.wait(10) or True)
         first_error = []
 
         def first() -> None:
@@ -264,7 +264,7 @@ class NearbyTransferTests(unittest.TestCase):
 
     def test_uploads_need_the_session_and_token_from_the_approval(self) -> None:
         import http.client, ssl
-        rig = self.rig(approve=lambda sender, files: True)
+        rig = self.rig(approve=lambda sender, files, **_: True)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE

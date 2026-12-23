@@ -365,14 +365,15 @@ class TransferPanel(QWidget):
         self.approval_box.setObjectName("TransferApproval")
         self.approval_label = QLabel("", self.approval_box)
         self.approval_label.setWordWrap(True)
+        self.approval_label.setTextFormat(Qt.TextFormat.PlainText)  # device names come from the network
         self.accept_button = GhostbloodStoneButton(GhostbloodStoneButton.PRIMARY, "Accept", self.approval_box)
         self.decline_button = GhostbloodStoneButton(GhostbloodStoneButton.SECONDARY, "Decline", self.approval_box)
         self.trust_combo = QComboBox(self.approval_box)
         self.trust_combo.setObjectName("TransferTrust")
-        for label, mode in (("Just this time", "once"),
-                            ("Everything from this device until I stop receiving", "session"),
-                            ("Always trust this device", "always")):
-            self.trust_combo.addItem(label, mode)
+        # GB-009: Ghostblood cannot prove which device is sending, so it asks every
+        # time; choices that would skip the question are not offered.
+        self.trust_combo.addItem("Just this time", "once")
+        self.trust_combo.hide()
         self.accept_button.clicked.connect(lambda _c=False: self._answer(True))
         self.decline_button.clicked.connect(lambda _c=False: self._answer(False))
         self.approval_box.hide()
@@ -381,6 +382,7 @@ class TransferPanel(QWidget):
         self.queue_title = QLabel("Transfer Queue (0)", self)
         self.status = QLabel("", self)
         self.status.setWordWrap(False)
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.clear_button = GhostbloodStoneButton(GhostbloodStoneButton.SECONDARY, "Clear Completed", self)
         self.clear_button.clicked.connect(lambda _c=False: self.clear_completed())
         self.queue_list = QTreeWidget(self)
