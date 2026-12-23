@@ -258,5 +258,30 @@ class HumanTypingAndWarningTests(unittest.TestCase):
         self.assertIn("locked", result.message)
 
 
+class CookieBrowserOrderTests(unittest.TestCase):
+    """GB-017: the default browser comes first; the card preselects that one."""
+
+    def _found(self, installed, default):
+        import sys
+        from unittest import mock
+
+        from ghostblood import site_login
+
+        programs = {program for program, name in site_login._DESKTOP_BROWSERS if name in installed}
+        with mock.patch.object(sys, "platform", "linux"), \
+                mock.patch("shutil.which", side_effect=lambda p: f"/usr/bin/{p}" if p in programs else None), \
+                mock.patch.object(site_login, "default_browser", return_value=default):
+            return site_login.installed_cookie_browsers()
+
+    def test_no_browsers(self):
+        self.assertEqual(self._found(set(), ""), [])
+
+    def test_default_browser_comes_first(self):
+        self.assertEqual(self._found({"chrome", "firefox"}, "firefox"), ["firefox", "chrome"])
+
+    def test_unknown_default_keeps_the_found_order(self):
+        self.assertEqual(self._found({"chrome", "firefox"}, "safari"), ["chrome", "firefox"])
+
+
 if __name__ == "__main__":
     unittest.main()

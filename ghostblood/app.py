@@ -5,7 +5,7 @@ import sys
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, QTimer
+from PySide6.QtCore import QSettings, QStandardPaths, QTimer
 from PySide6.QtWidgets import QApplication
 
 from .config import APP_NAME, ORGANIZATION_NAME, WINDOW
@@ -52,6 +52,29 @@ def _saved_scale(settings: QSettings) -> float:
     return max(WINDOW.min_scale, min(WINDOW.max_scale, value))
 
 
+def claim_instance_and_storage(app, paths, *, isolated: bool) -> bool:
+    """Take the single-instance lock before touching shared storage (GB-008).
+
+    A launch that loses the lock returns False having changed nothing: no crash
+    log rotation, no session purge, no quit-time cleanup of the other
+    instance's files. Isolated (smoke/screenshot) runs use their own AppData.
+    """
+    if not isolated:
+        instance_lock = acquire_single_instance(paths.app_data)
+        if instance_lock is None:
+            return False
+        app._ghostblood_instance_lock = instance_lock
+    install_crash_logging(paths.logs)
+    # Sign-ins are session-only: clear anything an earlier run or version left
+    # on disk, and remove the short-lived cookie files again when the app quits.
+    from .site_sessions import SiteSessionStore
+
+    session_store = SiteSessionStore(paths.site_sessions)
+    session_store.purge_stored_files()
+    app.aboutToQuit.connect(session_store.remove_run_files)
+    return True
+
+
 def run(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
@@ -66,6 +89,10 @@ def run(argv: list[str] | None = None) -> int:
     # launch uses the same saved interface scale as the main GUI. All runtime
     # preparation and main-window construction are then reflected by real
     # startup progress on the launch screen.
+    if args.smoke_test or args.screenshot:
+        # Smoke and screenshot runs get their own AppData (Qt's test locations),
+        # so they never share a lock, sessions or caches with a real instance.
+        QStandardPaths.setTestModeEnabled(True)
     try:
         paths = AppPaths.create()
     except Exception as exc:
@@ -81,24 +108,13 @@ def run(argv: list[str] | None = None) -> int:
         )
         return app.exec()
 
-    install_crash_logging(paths.logs)
-    # Sign-ins are session-only: clear anything an earlier run or version left
-    # on disk, and remove the short-lived cookie files again when the app quits.
-    from .site_sessions import SiteSessionStore
+    if not claim_instance_and_storage(app, paths, isolated=bool(args.smoke_test or args.screenshot)):
+        from PySide6.QtWidgets import QMessageBox
 
-    session_store = SiteSessionStore(paths.site_sessions)
-    session_store.purge_stored_files()
-    app.aboutToQuit.connect(session_store.remove_run_files)
-    if not (args.smoke_test or args.screenshot):
-        instance_lock = acquire_single_instance(paths.app_data)
-        if instance_lock is None:
-            from PySide6.QtWidgets import QMessageBox
-
-            QMessageBox.information(
-                None, APP_NAME, "Ghostblood is already running. Look for its window or taskbar icon."
-            )
-            return 0
-        app._ghostblood_instance_lock = instance_lock
+        QMessageBox.information(
+            None, APP_NAME, "Ghostblood is already running. Look for its window or taskbar icon."
+        )
+        return 0
 
     settings = QSettings(
         str(paths.settings / "ghostblood.ini"),
@@ -234,6 +250,9 @@ def run(argv: list[str] | None = None) -> int:
                 window.activateWindow()
                 window.focus_home_start()
             after_main_visible(window)
+            if not (args.smoke_test or args.screenshot):
+                # GB-022: the yt-dlp refresh runs after Home, in the background.
+                QTimer.singleShot(3000, window.start_background_tool_refresh)
             issues = state.pop("setup_issues", None)
             if issues is not None:
                 QTimer.singleShot(600, lambda: window.offer_setup_retry(issues))

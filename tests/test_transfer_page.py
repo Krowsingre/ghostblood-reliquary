@@ -214,7 +214,8 @@ class TransferPageTests(unittest.TestCase):
         self.assertTrue(receiver.set_receiving(True))
         return receiver
 
-    def test_nearby_grants_let_a_queue_through_after_one_accept(self) -> None:
+    def test_nearby_unverified_sender_is_asked_for_every_send(self) -> None:
+        """GB-009: a grant keyed on the sender's claimed fingerprint no longer skips the prompt."""
         receiver = self.make_receiver()
         asked: list[str] = []
 
@@ -235,7 +236,7 @@ class TransferPageTests(unittest.TestCase):
             self.assertTrue(sender.send(peer, [f], lambda ok, arrived: results.append((ok, arrived))))
         self.assertTrue(wait_for(lambda: len(results) == 3, 20000))
         self.assertTrue(all(ok for ok, _ in results))
-        self.assertEqual(len(asked), 1)  # one accept covered the whole queue
+        self.assertEqual(len(asked), 3)  # the identity is not proven, so each send is asked
         self.assertEqual(sorted(p.name for p in (self.root / "receiver-inbox").iterdir()),
                          ["clip0.txt", "clip1.txt", "clip2.txt"])
         # turning receiving off ends the grant

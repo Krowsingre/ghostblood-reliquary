@@ -155,17 +155,10 @@ class StartupRuntimeWorker(QThread):
                     ).ready_handlers
                 self.progress_changed.emit(94)
 
-            if self.install_initial_components and "yt-dlp" in ready_handlers:
-                # A first install came from the copy shipped with the app, so
-                # look for a newer yt-dlp once. Offline or failed: keep it.
-                try:
-                    refreshed = refresh_bundled_profile(self.paths.app_data)
-                    if refreshed is not None and refreshed.success:
-                        ready_handlers = assess_initial_setup(
-                            self.paths.app_data, profiles_file
-                        ).ready_handlers
-                except Exception:
-                    pass
+            # GB-022: the one-time check for a newer yt-dlp after a first install
+            # from the bundled copy no longer runs here, before Home. The main
+            # window runs it in the background once Home is showing and nothing
+            # is downloading (MainWindow.start_background_tool_refresh).
 
             self.stage_completed.emit(94)
             self.completed.emit(ready_handlers)

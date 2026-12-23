@@ -66,6 +66,7 @@ class LaunchBarSpeedTests(unittest.TestCase):
 class VersionProbeCacheTests(unittest.TestCase):
     def setUp(self) -> None:
         runtime_tools._VERSION_CACHE.clear()
+        runtime_tools._FAILED_PROBES.clear()
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.tool = Path(self.temporary.name) / "tool"
@@ -88,13 +89,43 @@ class VersionProbeCacheTests(unittest.TestCase):
             self.assertEqual(runtime_tools._probe_version(self.tool), "2.0")
         self.assertEqual(probe.call_count, 2)
 
-    def test_failed_probe_is_not_cached(self) -> None:
+    def test_failed_probe_is_cached_briefly_and_a_retry_bypasses_it(self) -> None:
+        # GB-023: a failure is not repeated at once; an explicit retry or the
+        # end of the short window probes again.
         with patch.object(
-            runtime_tools, "_probe_version_uncached", side_effect=["", "1.0"]
+            runtime_tools, "_probe_version_uncached", side_effect=["", "1.0", "2.0"]
         ) as probe:
+            self.assertEqual(runtime_tools._probe_version(self.tool), "")
+            self.assertEqual(runtime_tools._probe_version(self.tool), "")
+            self.assertEqual(probe.call_count, 1)
+            self.assertEqual(runtime_tools._probe_version(self.tool, fresh=True), "1.0")
+        self.assertEqual(probe.call_count, 2)
+
+    def test_failure_window_ends(self) -> None:
+        with patch.object(runtime_tools, "_probe_version_uncached", side_effect=["", "1.0"]) as probe, \
+                patch.object(runtime_tools, "_NEGATIVE_TTL_SECONDS", 0.0):
             self.assertEqual(runtime_tools._probe_version(self.tool), "")
             self.assertEqual(runtime_tools._probe_version(self.tool), "1.0")
         self.assertEqual(probe.call_count, 2)
+
+    def test_simultaneous_probes_run_once(self) -> None:
+        import threading
+        import time as _time
+
+        def slow(*_a):
+            _time.sleep(0.2)
+            return "3.0"
+
+        results: list[str] = []
+        with patch.object(runtime_tools, "_probe_version_uncached", side_effect=slow) as probe:
+            threads = [threading.Thread(target=lambda: results.append(runtime_tools._probe_version(self.tool)))
+                       for _ in range(5)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual(results, ["3.0"] * 5)
+        probe.assert_called_once()
 
 
 class PlaylistInspectionTests(unittest.TestCase):

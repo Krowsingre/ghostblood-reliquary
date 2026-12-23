@@ -1,0 +1,4 @@
+# Test-only packages. Not shipped with the app. Lower bounds, like requirements.txt.
+-r requirements.txt
+pyftpdlib>=1.5.9   # local FTP/FTPS server for tests/test_servers.py, test_sync.py, test_transfer_safety.py
+pyOpenSSL>=23      # lets pyftpdlib serve FTPS (otherwise the FTPS test is skipped)

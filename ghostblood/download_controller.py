@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import shutil
+import threading
 from dataclasses import replace
 from pathlib import Path
 from urllib.parse import urlparse
@@ -17,9 +18,10 @@ from .dialogs import CustomRedownloadDialog
 from .download_queue import QueueItem, QueueRun
 from .parallel_queue import MAX_PARALLEL, ParallelPlan, looks_throttled, partial_key, source_host
 from .download_location import DownloadLocationPlan, safe_output_component
+from .operation_registry import CACHE_CLEAR_SET, DOWNLOAD_SET, INSPECT_SET, CoordinationMixin
 from .downloader import (
     DownloadFailureKind, DownloadRequest, DownloadResult, DownloadWorker, ProgressUpdate, SourceInspector,
-    append_history_record, cancelled_history_record, clear_history_file,
+    append_history_record, append_history_records, cancelled_history_record, clear_history_file,
     export_history_file, failed_history_record, history_record, read_history,
     update_completed_history_output,
 )
@@ -179,7 +181,7 @@ def snatch_preview_resolution(variant: ResolvedSource, mode: str, title: str) ->
     )
 
 
-class DownloadWorkflowMixin:
+class DownloadWorkflowMixin(CoordinationMixin):
     """Download, queue, completion, history, and redownload coordination.
 
     The concrete Ghostblood window supplies shared application state and page
@@ -197,6 +199,8 @@ class DownloadWorkflowMixin:
                 return
             home.url_bar.setText(url)  # type: ignore[attr-defined]
             QTimer.singleShot(0, self.start_download)
+            return
+        if self._tools_update_blocks_start():
             return
         if self._operation_active():
             self._post_download_failure(
@@ -220,6 +224,8 @@ class DownloadWorkflowMixin:
         self._start_history_redownload(request)
 
     def custom_redownload(self, record: dict) -> None:
+        if self._tools_update_blocks_start():
+            return
         if self._operation_active():
             self._post_download_failure(
                 "A download is already active. Finish or cancel it before continuing."
@@ -390,8 +396,9 @@ class DownloadWorkflowMixin:
         elif chosen == "external" and path.is_file():
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
         elif chosen == "send" and self._transfer_available():
-            paths = [Path(p) for p in getattr(self, "_completion_paths", [])] or [path]
-            self._choose_send_target(paths)
+            paths = [Path(p) for p in getattr(self, "_completion_paths", [])] or ([path] if path.is_file() else [])
+            if paths:  # a folder that stood in for a missing output is never offered for sending
+                self._choose_send_target(paths)
         elif chosen == "folder":
             folder = path if path.is_dir() else path.parent
             if folder.exists():
@@ -488,6 +495,8 @@ class DownloadWorkflowMixin:
             self.begin_password_entry()
             return
 
+        if self._tools_update_blocks_start():
+            return
         if self._operation_active():
             self._post_download_failure(
                 "A download is already active. Finish or cancel it before continuing."
@@ -530,7 +539,28 @@ class DownloadWorkflowMixin:
             self.source_inspector is not None and self.source_inspector.isRunning()
         )
         preview_active = self.preview_worker is not None and self.preview_worker.isRunning()
-        return worker_active or inspector_active or preview_active
+        # A parallel queue is busy for its whole life: while items run, in the gaps
+        # between items, and while it is cancelling or finishing (GB-007).
+        parallel_active = getattr(self, "_parallel_plan", None) is not None or any(
+            worker is not None and worker.isRunning()
+            for worker in getattr(self, "_parallel_workers", {}).values()
+        )
+        return worker_active or inspector_active or preview_active or parallel_active
+
+    def _tools_update_blocks_start(self) -> bool:
+        """True (and says so) while Ghostblood checks or replaces its tools.
+
+        The update side already refuses to start during a download; this is the
+        other direction, so a download, inspection or Preview never starts while
+        a runtime executable may be replaced (GB-007, V7A-019).
+        """
+        active = getattr(self, "_profile_update_active", None)
+        if active is None or not active():
+            return False
+        self._post_download_failure(
+            "Ghostblood is checking or updating its tools. Try again when that finishes."
+        )
+        return True
 
     def _default_download_quality(self) -> str:
         default = str(self.settings.value("downloads/default_quality", "Highest"))
@@ -595,6 +625,11 @@ class DownloadWorkflowMixin:
             )
         )
         inspector.finished.connect(inspector.deleteLater)
+        if not self._own(f"inspect-{id(inspector)}", INSPECT_SET):
+            inspector.deleteLater()
+            self._post_download_failure("Another task is using what this one needs (Stricter Task Coordination is on). Try again when it finishes.")
+            return
+        inspector.finished.connect(lambda owner=f"inspect-{id(inspector)}": self._disown(owner))
         self.source_inspector = inspector
         inspector.start()
 
@@ -750,8 +785,8 @@ class DownloadWorkflowMixin:
             host = host[4:]
         if source_url in tried:
             # Signed in (or used the browser's sign-in) and still refused.
-            used_browser = browser_cookie_source()
-            set_browser_cookie_source("")
+            used_browser = browser_cookie_source(source_url)
+            set_browser_cookie_source("", [source_url])
             tried.discard(source_url)
             if used_browser:
                 name = used_browser.title()
@@ -854,7 +889,8 @@ class DownloadWorkflowMixin:
             home.sign_in.show_error("No supported browser was found on this computer.")  # type: ignore[attr-defined]
             return
         choice = browser if browser in browsers else browsers[0]
-        set_browser_cookie_source(choice)
+        # GB-016: only for the sites that asked for a sign-in, not every later item.
+        set_browser_cookie_source(choice, [self._signin_url, *self._signin_urls])
         self._signin_tried.add(self._signin_url)
         self._append_message_log(
             f"[{getattr(self, '_attempt_id', 'd0')}] Using the sign-in of {choice} for this run."
@@ -1514,6 +1550,9 @@ class DownloadWorkflowMixin:
         run = self.queue_run
         if run is None:
             return
+        if not self._own("parallel-queue", DOWNLOAD_SET):
+            self._post_download_failure("Another task is using what this one needs (Stricter Task Coordination is on). Try again when it finishes.")
+            return
         self._parallel_plan = ParallelPlan(run.items, self._parallel_limit())
         self._parallel_workers = {}
         self._parallel_requests = {}
@@ -1802,6 +1841,12 @@ class DownloadWorkflowMixin:
         worker.progress_changed.connect(self._download_progress_changed)
         worker.finished_result.connect(self._download_finished)
         worker.finished.connect(worker.deleteLater)
+        owner = f"download-{id(worker)}"
+        if not self._own(owner, DOWNLOAD_SET):
+            worker.deleteLater()
+            self._post_download_failure("Another task is using what this one needs (Stricter Task Coordination is on). Try again when it finishes.")
+            return
+        worker.finished.connect(lambda owner=owner: self._disown(owner))
         self.download_worker = worker
         worker.start()
 
@@ -2031,44 +2076,79 @@ class DownloadWorkflowMixin:
         else:
             QTimer.singleShot(0, self._start_next_queue_item)
 
+    def _clear_cache_confirmed(self) -> None:
+        usage = disposable_cache_usage(self.paths)
+        if usage.empty:
+            QMessageBox.information(
+                self,
+                "Temporary Files & Cache",
+                "There are no Ghostblood temporary files or cached data to clear.",
+            )
+            return
+        noun = "file" if usage.files == 1 else "files"
+        answer = QMessageBox.question(
+            self,
+            "Clear Temporary Files & Cache",
+            f"Remove {self._format_storage_size(usage.bytes)} across {usage.files} temporary {noun}?\n\n"
+            "Completed downloads, the packaged OST, settings, and download history will not be deleted.",
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        result = clear_disposable_cache(self.paths)
+        preferences = self.pages.get("preferences")
+        if preferences is not None:
+            preferences.refresh_cache_status()  # type: ignore[attr-defined]
+        if result.failed_paths:
+            QMessageBox.warning(
+                self,
+                "Temporary Data Partially Cleared",
+                f"Removed {self._format_storage_size(result.removed_bytes)}, but "
+                f"{len(result.failed_paths)} temporary location(s) could not be removed.",
+            )
+        else:
+            QMessageBox.information(
+                self,
+                "Temporary Data Cleared",
+                f"Removed {self._format_storage_size(result.removed_bytes)} of Ghostblood temporary files and cached data.",
+            )
+
     def _cancel_unstarted_queue_items(self) -> None:
         run = self.queue_run
         if run is None:
             return
         history_file = self.paths.history / "download-history.json"
         home = self.pages["home"]
+        keep_history = self._history_enabled()
+        records: list[dict] = []
+        # GB-025: items that never start are not planned; the queue is updated
+        # in full first, and the history is written once, off the GUI thread,
+        # so a failed write cannot leave the queue half-cancelled.
         for index, item in run.cancel_remaining():
             home.set_queue_item_status(index, "Cancelled")  # type: ignore[attr-defined]
-            destination = run.destination_for(item)
-            try:
-                request = self._download_request_from_item(
-                    item,
-                    mode=run.media_mode,
-                    quality=item.quality or run.quality,
-                    destination=destination,
-                    source_type=self._queue_item_source_type(item),
-                    queue_name=run.name,
-                    queue_index=index + 1,
-                    queue_total=run.total,
-                )
-            except PlanningError:
-                request = self._queue_request_without_plan(item, run, index, destination)
-            if self._history_enabled():
-                append_history_record(
-                    history_file,
-                    "cancelled",
-                    cancelled_history_record(
-                        request,
-                        DownloadResult(
-                            success=False,
-                            cancelled=True,
-                            profile_id=item.resolver_profile_id,
-                            profile_name=item.resolver_profile_name,
-                            title=item.title or "Cancelled download",
-                            error="Queue cancelled before this item started.",
-                        ),
+            if not keep_history:
+                continue
+            request = self._queue_request_without_plan(item, run, index, run.destination_for(item))
+            records.append(
+                cancelled_history_record(
+                    request,
+                    DownloadResult(
+                        success=False,
+                        cancelled=True,
+                        profile_id=item.resolver_profile_id,
+                        profile_name=item.resolver_profile_name,
+                        title=item.title or "Cancelled download",
+                        error="Queue cancelled before this item started.",
                     ),
-                )
+                ),
+            )
+        if records:
+            def write() -> None:
+                try:
+                    append_history_records(history_file, "cancelled", records)
+                except (OSError, ValueError):
+                    pass  # the queue state is already correct; only the history entry is missing
+
+            threading.Thread(target=write, name="history-cancelled", daemon=True).start()
 
     def _finish_queue(self) -> None:
         run = self.queue_run
@@ -2076,6 +2156,7 @@ class DownloadWorkflowMixin:
             return
         if self._parallel_plan is not None:
             self._parallel_plan = None
+            self._disown("parallel-queue")
             self._parallel_workers.clear()
             self._parallel_requests.clear()
             self._parallel_progress.clear()
@@ -2207,47 +2288,17 @@ class DownloadWorkflowMixin:
             self._install_single_tool(action.partition(":")[2])
             return
         if action == "clear_cache":
-            if self._operation_active():
+            if self._operation_active() or not self._own("clear-cache", CACHE_CLEAR_SET):
                 QMessageBox.information(
                     self,
                     "Temporary Files & Cache",
                     "Temporary data cannot be cleared while a download, inspection, or Preview operation is active.",
                 )
                 return
-            usage = disposable_cache_usage(self.paths)
-            if usage.empty:
-                QMessageBox.information(
-                    self,
-                    "Temporary Files & Cache",
-                    "There are no Ghostblood temporary files or cached data to clear.",
-                )
-                return
-            noun = "file" if usage.files == 1 else "files"
-            answer = QMessageBox.question(
-                self,
-                "Clear Temporary Files & Cache",
-                f"Remove {self._format_storage_size(usage.bytes)} across {usage.files} temporary {noun}?\n\n"
-                "Completed downloads, the packaged OST, settings, and download history will not be deleted.",
-            )
-            if answer != QMessageBox.StandardButton.Yes:
-                return
-            result = clear_disposable_cache(self.paths)
-            preferences = self.pages.get("preferences")
-            if preferences is not None:
-                preferences.refresh_cache_status()  # type: ignore[attr-defined]
-            if result.failed_paths:
-                QMessageBox.warning(
-                    self,
-                    "Temporary Data Partially Cleared",
-                    f"Removed {self._format_storage_size(result.removed_bytes)}, but "
-                    f"{len(result.failed_paths)} temporary location(s) could not be removed.",
-                )
-            else:
-                QMessageBox.information(
-                    self,
-                    "Temporary Data Cleared",
-                    f"Removed {self._format_storage_size(result.removed_bytes)} of Ghostblood temporary files and cached data.",
-                )
+            try:
+                self._clear_cache_confirmed()
+            finally:
+                self._disown("clear-cache")
             return
 
         history_file = self.paths.history / "download-history.json"

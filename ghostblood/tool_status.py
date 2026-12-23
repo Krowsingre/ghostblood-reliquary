@@ -20,7 +20,8 @@ def _version_of(name: str) -> str | None:
     found = sandbox_which(name)
     if not found:
         return None
-    return _probe_version(Path(found), _version_argument(name)) or "installed"
+    # The tool list is what the person opens to check: never answer from the failure cache.
+    return _probe_version(Path(found), _version_argument(name), fresh=True) or "installed"
 
 
 def collect_tool_status() -> list[dict]:

@@ -40,12 +40,40 @@ class ChangedIdentity(RemoteError):
         self.host, self.port, self.kind, self.fingerprint = host, port, kind, fingerprint
 
 
+class SizeMismatch(RemoteError):
+    """A finished download does not have the size the server reported (A1)."""
+
+
+class UnknownOutcome(RemoteError):
+    """A changing request (rename, delete) was sent but its result is unknown."""
+
+
 @dataclass(frozen=True)
 class RemoteEntry:
+    """A listed file or folder. ``size``/``modified`` are None when the server did not say."""
+
     name: str
     is_dir: bool
-    size: int = 0
-    modified: float = 0.0
+    size: int | None = None
+    modified: float | None = None
+
+
+@dataclass(frozen=True)
+class RemoteStat:
+    """What is at a remote path (4.1). ``exists`` is None when it could not be found out."""
+
+    exists: bool | None
+    is_dir: bool = False
+    size: int | None = None
+    modified: float | None = None
+
+    @property
+    def confirmed_absent(self) -> bool:
+        return self.exists is False
+
+
+UNKNOWN_STAT = RemoteStat(None)
+ABSENT = RemoteStat(False)
 
 
 class RemoteSession:
@@ -76,6 +104,29 @@ class RemoteSession:
 
     def set_mtime(self, path: str, when: float) -> bool:
         """Best effort: give a remote file the modified time of its local original."""
+        return False
+
+    def stat(self, path: str) -> RemoteStat:
+        """Look the path up in its parent's listing. A failed listing is unknown, not absent."""
+        parent, name = posixpath.split(path.rstrip("/"))
+        try:
+            entries = self.listdir(parent or "/")
+        except RemoteError:
+            return UNKNOWN_STAT
+        for entry in entries:
+            if entry.name == name:
+                return RemoteStat(True, entry.is_dir, entry.size, entry.modified)
+        return ABSENT
+
+    def rename(self, source: str, target: str) -> None:
+        """Rename; must not replace an existing target where the protocol allows refusing."""
+        raise NotImplementedError
+
+    def remove(self, path: str) -> None:
+        raise NotImplementedError
+
+    def atomic_replace(self, source: str, target: str) -> bool:
+        """Replace target with source in one step. False when the server cannot."""
         return False
 
     def exists(self, path: str) -> bool:

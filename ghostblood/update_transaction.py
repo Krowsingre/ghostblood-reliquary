@@ -8,6 +8,7 @@ import uuid
 import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from enum import Enum
 from pathlib import Path
 from typing import Iterable
 
@@ -42,13 +43,82 @@ def _relative_target(app_data: Path, target: Path) -> Path:
     return relative
 
 
+class RecoveryOutcome(str, Enum):
+    """What recovery of an interrupted runtime update found and did (RP-009).
+
+    Never test an outcome for truthiness: use ``runtime_usable`` and
+    ``allows_mutation``. A usable runtime is not permission to change it.
+    """
+
+    NO_RECOVERY_REQUIRED = "no-recovery-required"
+    COMMITTED_CLEANUP_COMPLETED = "committed-cleanup-completed"
+    COMMITTED_CLEANUP_PENDING = "committed-cleanup-pending"
+    ROLLBACK_COMPLETED = "rollback-completed"
+    RECOVERY_FAILED = "recovery-failed"
+    JOURNAL_INVALID = "journal-invalid"
+    MANUAL_INTERVENTION_REQUIRED = "manual-intervention-required"
+
+    def __bool__(self) -> bool:  # pragma: no cover - guard against old boolean callers
+        raise TypeError("RecoveryOutcome has no truth value; check runtime_usable or allows_mutation.")
+
+    @property
+    def runtime_usable(self) -> bool:
+        """The runtime files are in a known, consistent state and may be published."""
+        return self in {
+            RecoveryOutcome.NO_RECOVERY_REQUIRED,
+            RecoveryOutcome.COMMITTED_CLEANUP_COMPLETED,
+            RecoveryOutcome.COMMITTED_CLEANUP_PENDING,
+            RecoveryOutcome.ROLLBACK_COMPLETED,
+        }
+
+    @property
+    def allows_mutation(self) -> bool:
+        """A new runtime update may start (the journal location is free)."""
+        return self in {
+            RecoveryOutcome.NO_RECOVERY_REQUIRED,
+            RecoveryOutcome.COMMITTED_CLEANUP_COMPLETED,
+            RecoveryOutcome.ROLLBACK_COMPLETED,
+        }
+
+    @property
+    def restored(self) -> bool:
+        return self is RecoveryOutcome.ROLLBACK_COMPLETED
+
+
+def _fsync_file(path: Path) -> None:
+    try:
+        with open(path, "rb+") as handle:
+            os.fsync(handle.fileno())
+    except OSError:
+        pass  # best effort: some file systems refuse fsync
+
+
+def _fsync_dir(path: Path) -> None:
+    if os.name == "nt":
+        return  # Windows cannot open a directory for fsync; NTFS journals metadata
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 def _write_json_atomic(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     # A unique temp name keeps two writers (or a crashed earlier write) apart.
     temporary = path.with_name(f".{path.name}.{os.getpid()}-{uuid.uuid4().hex[:8]}.tmp")
     try:
-        temporary.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        with open(temporary, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(temporary, path)
+        _fsync_dir(path.parent)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -71,7 +141,9 @@ def _copy_file_atomic(source: Path, destination: Path) -> None:
     temporary = Path(raw_name)
     try:
         shutil.copy2(source, temporary)
+        _fsync_file(temporary)
         os.replace(temporary, destination)
+        _fsync_dir(destination.parent)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -122,29 +194,120 @@ def _restore_snapshot(app_data: Path, snapshot_root: Path) -> None:
                 target.unlink(missing_ok=True)
 
 
-def recover_interrupted_update(app_data: Path | str) -> bool:
-    """Restore the exact pre-update snapshot when activation was interrupted.
+def _read_json(path: Path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
 
-    The transaction directory is published only after every protected target has
-    been snapshotted and the manifest has been written. If it exists on startup,
-    an update reached the mutation boundary but never committed.
+
+def _read_manifest(active: Path) -> dict | None:
+    payload = _read_json(active / "manifest.json")
+    if not isinstance(payload, dict):
+        return None
+    try:
+        if int(payload.get("schema_version", 0)) != _SCHEMA_VERSION:
+            return None
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload.get("entries"), list):
+        return None
+    return payload
+
+
+def _marker_valid(marker_path: Path, manifest: dict | None) -> bool:
+    """A commit marker counts only if it parses, has our schema and our transaction id.
+
+    Journals written before transaction ids existed (no id in the manifest or
+    the marker) are accepted when both lack one, so an older install recovers.
+    """
+    marker = _read_json(marker_path)
+    if not isinstance(marker, dict):
+        return False
+    try:
+        if int(marker.get("schema_version", 0)) != _SCHEMA_VERSION:
+            return False
+    except (TypeError, ValueError):
+        return False
+    if manifest is None:
+        return False
+    expected = str(manifest.get("transaction_id") or "")
+    return str(marker.get("transaction_id") or "") == expected
+
+
+def _snapshots_present(app_data: Path, active: Path, manifest: dict) -> bool:
+    for entry in manifest.get("entries", []):
+        if not isinstance(entry, dict):
+            return False
+        if entry.get("existed") and not (active / "files" / Path(str(entry.get("path", "")))).is_file():
+            return False
+    return True
+
+
+def _targets_untouched(app_data: Path, active: Path, manifest: dict) -> bool:
+    """Every protected target still equals its snapshot (no mutation happened)."""
+    for entry in manifest.get("entries", []):
+        relative = Path(str(entry.get("path", "")))
+        target = app_data / relative
+        if entry.get("existed"):
+            snapshot = active / "files" / relative
+            try:
+                if not target.is_file() or _sha256(target) != _sha256(snapshot):
+                    return False
+            except OSError:
+                return False
+        elif target.exists():
+            return False
+    return True
+
+
+def _remove_journal(active: Path) -> bool:
+    shutil.rmtree(active, ignore_errors=True)
+    return not active.exists()
+
+
+def recover_interrupted_update(app_data: Path | str) -> RecoveryOutcome:
+    """Bring the runtime back to a known state after an interrupted update.
+
+    The journal folder is published only after every protected target has been
+    snapshotted and the manifest written. A valid commit marker means the new
+    files were verified: keep them and only clean up. Otherwise restore the
+    snapshot. Recovery material that cannot be trusted is never thrown away.
     """
     app_data = Path(app_data)
     active = active_update_root(app_data)
+    if not active.exists():
+        return RecoveryOutcome.NO_RECOVERY_REQUIRED
     if not active.is_dir():
-        return False
-    # A durable commit marker is written only after every activation and
-    # metadata check succeeds. If cleanup itself was interrupted after that
-    # marker, preserve the committed state and remove only the stale journal.
-    if (active / "committed.json").is_file():
-        shutil.rmtree(active, ignore_errors=True)
-        return False
+        return RecoveryOutcome.MANUAL_INTERVENTION_REQUIRED
+    manifest = _read_manifest(active)
+    marker = active / "committed.json"
+    if marker.exists():
+        if _marker_valid(marker, manifest):
+            if _remove_journal(active):
+                return RecoveryOutcome.COMMITTED_CLEANUP_COMPLETED
+            return RecoveryOutcome.COMMITTED_CLEANUP_PENDING
+        # A marker that cannot be trusted: the update may or may not have
+        # committed. Keep everything for a person to look at.
+        return RecoveryOutcome.MANUAL_INTERVENTION_REQUIRED
+    if manifest is None:
+        return RecoveryOutcome.JOURNAL_INVALID
+    if not _snapshots_present(app_data, active, manifest):
+        return RecoveryOutcome.MANUAL_INTERVENTION_REQUIRED
+    if _targets_untouched(app_data, active, manifest):
+        # Nothing changed yet: the journal is safe to drop.
+        return RecoveryOutcome.ROLLBACK_COMPLETED if _remove_journal(active) else RecoveryOutcome.RECOVERY_FAILED
     try:
         _restore_snapshot(app_data, active)
     except (OSError, RuntimeError, ValueError, json.JSONDecodeError):
-        return False
-    shutil.rmtree(active, ignore_errors=True)
-    return True
+        return RecoveryOutcome.RECOVERY_FAILED
+    if not _targets_untouched(app_data, active, manifest):
+        return RecoveryOutcome.RECOVERY_FAILED  # do not trust a restore just because it raised nothing
+    if not _remove_journal(active):
+        # The files are restored; a leftover journal would only restore the
+        # same files again, which is harmless, but it blocks new updates.
+        return RecoveryOutcome.RECOVERY_FAILED
+    return RecoveryOutcome.ROLLBACK_COMPLETED
 
 
 @dataclass
@@ -153,6 +316,7 @@ class UpdateTransaction:
     targets: tuple[Path | str, ...]
     label: str = "update"
     _active: bool = False
+    transaction_id: str = ""
 
     def __init__(
         self,
@@ -165,6 +329,7 @@ class UpdateTransaction:
         self.targets = tuple(targets)
         self.label = str(label or "update").strip() or "update"
         self._active = False
+        self.transaction_id = ""
 
     @property
     def active(self) -> bool:
@@ -174,8 +339,13 @@ class UpdateTransaction:
         recovery = recovery_root(self.app_data)
         recovery.mkdir(parents=True, exist_ok=True)
         if active_update_root(self.app_data).exists():
-            if not recover_interrupted_update(self.app_data):
-                raise RuntimeError("Ghostblood could not recover the previous interrupted update transaction.")
+            outcome = recover_interrupted_update(self.app_data)
+            if not outcome.allows_mutation or active_update_root(self.app_data).exists():
+                raise RuntimeError(
+                    "Ghostblood could not recover the previous interrupted update transaction "
+                    f"({outcome.value}); its recovery files were kept."
+                )
+        self.transaction_id = uuid.uuid4().hex
 
         pairs = _normalize_targets(self.app_data, self.targets)
         stage = Path(tempfile.mkdtemp(prefix=".active-update-", dir=str(recovery)))
@@ -189,18 +359,21 @@ class UpdateTransaction:
                     snapshot = stage / "files" / relative
                     snapshot.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(target, snapshot)
+                    _fsync_file(snapshot)
                 entries.append({"path": relative.as_posix(), "existed": existed})
 
             _write_json_atomic(
                 stage / "manifest.json",
                 {
                     "schema_version": _SCHEMA_VERSION,
+                    "transaction_id": self.transaction_id,
                     "label": self.label,
                     "prepared_at": datetime.now(timezone.utc).isoformat(),
                     "entries": entries,
                 },
             )
             os.replace(stage, active_update_root(self.app_data))
+            _fsync_dir(recovery)
             self._active = True
             return self
         except Exception:
@@ -215,11 +388,14 @@ class UpdateTransaction:
             active / "committed.json",
             {
                 "schema_version": _SCHEMA_VERSION,
+                "transaction_id": self.transaction_id,
                 "label": self.label,
                 "committed_at": datetime.now(timezone.utc).isoformat(),
             },
         )
         self._active = False
+        # If this cleanup fails, the next recovery sees a valid marker and keeps
+        # the committed files (COMMITTED_CLEANUP_PENDING), never rolling them back.
         shutil.rmtree(active, ignore_errors=True)
 
     def rollback(self) -> None:

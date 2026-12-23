@@ -1,22 +1,27 @@
 from __future__ import annotations
 
 import http.cookiejar
+import os
+import secrets
+import tempfile
 import json
 import subprocess
 import threading
 import urllib.request
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from PySide6.QtCore import QThread, Signal
 
+from .capabilities import feature_status
 from .downloader import _discover_dynamic_media, _format_selector, _gallery_resolved_media
 from .profiles import DownloadProfile, ProfileStore
 from .runtime_tools import sandbox_ready_which as sandbox_which, ytdlp_runtime_args
 from .site_sessions import SiteSessionStore, browser_cookie_args
-from .source_resolver import ResolutionState, ResolvedSource, SourceResolver
+from .source_resolver import ResolutionState, ResolvedSource, SourceResolver, write_header_cookie_file
 
 
 @dataclass(frozen=True)
@@ -71,6 +76,7 @@ class PreviewResolver(QThread):
         self.session_store = session_store
         self._cancel_requested = False
         self._process: subprocess.Popen[str] | None = None
+        self._cookie_files: list[str] = []
 
     def cancel(self) -> None:
         self._cancel_requested = True
@@ -88,6 +94,13 @@ class PreviewResolver(QThread):
             if not self._cancel_requested:
                 self.failed.emit(str(exc) or "Preview source could not be resolved.")
             return
+        finally:
+            for temp in self._cookie_files:
+                try:
+                    os.unlink(temp)
+                except OSError:
+                    pass
+            self._cookie_files.clear()
         if self._cancel_requested:
             return
         if result is None:
@@ -215,13 +228,27 @@ class PreviewResolver(QThread):
             duration_s=0.0 if is_live else self._probe_duration(url, headers),
         )
 
-    @staticmethod
-    def _context_args(headers: dict[str, str], cookie_file: str) -> list[str]:
+    def _context_args(self, headers: dict[str, str], cookie_file: str, url: str = "") -> list[str]:
+        # GB-016: cookies never go on the command line, where other programs can
+        # read them; a Cookie header is folded into a private file instead.
         args: list[str] = []
+        cookie_header = "; ".join(
+            str(v) for k, v in headers.items() if str(k).strip().casefold() == "cookie" and v
+        )
+        if cookie_header and url:
+            try:
+                handle, temp = tempfile.mkstemp(prefix="ghostblood-preview-", suffix=".cookies.txt")
+                os.close(handle)
+                self._cookie_files.append(temp)
+                cookie_file = write_header_cookie_file(Path(temp), url, cookie_header, cookie_file)
+            except OSError:
+                pass
         if cookie_file:
             args.extend(["--cookies", cookie_file])
-        args.extend(browser_cookie_args())
+        args.extend(browser_cookie_args(self.url or url))
         for name, value in headers.items():
+            if str(name).strip().casefold() == "cookie":
+                continue
             if str(name).strip() and value is not None:
                 args.extend(["--add-headers", f"{name}:{value}"])
         return args
@@ -235,10 +262,6 @@ class PreviewResolver(QThread):
         executable = sandbox_which("yt-dlp")
         if executable is None:
             return None
-        if sandbox_which("deno") is None:
-            raise RuntimeError(
-                "Ghostblood's private Deno runtime is missing. Run update to repair the sandbox."
-            )
         self.status_changed.emit("Preparing preview")
         args = [
             executable,
@@ -250,7 +273,7 @@ class PreviewResolver(QThread):
             "-f",
             _format_selector(self.mode, self.quality),
         ]
-        args.extend(self._context_args(source.headers, source.cookie_file))
+        args.extend(self._context_args(source.headers, source.cookie_file, target_url))
         args.append(target_url)
         code, output = self._run_capture(args)
         if self._cancel_requested:
@@ -380,6 +403,7 @@ class PreviewResolver(QThread):
             [
                 executable,
                 "--no-input",
+                "--config-ignore",  # GB-014: never read the user's own gallery-dl config
                 "--windows-filenames",
                 "-o",
                 "output.private=true",
@@ -418,6 +442,9 @@ class PreviewResolver(QThread):
         )
 
 
+MAX_PREVIEW_PROCESSES = 2
+
+
 class PreviewStreamProxy:
     """Local, no-file proxy that remuxes original sources for Qt playback."""
 
@@ -429,6 +456,8 @@ class PreviewStreamProxy:
         self._lock = threading.Lock()
         self._ffmpeg_tail: list[str] = []
         self._completed = False
+        # GB-026: only this playback session's player knows the path.
+        self._token = secrets.token_urlsafe(18)
 
     def stream_completed(self) -> bool:
         """True when the last stream FFmpeg produced reached its natural end and was fully sent."""
@@ -440,11 +469,12 @@ class PreviewStreamProxy:
         if self._server is None:
             return ""
         host, port = self._server.server_address[:2]
-        return f"http://{host}:{port}/preview.ts"
+        return f"http://{host}:{port}/{self._token}/preview.ts"
 
     def start(self) -> str:
-        if sandbox_which("ffmpeg") is None:
-            raise RuntimeError("Streaming Preview needs Ghostblood's FFmpeg. Install it from the tools setup.")
+        ready, reason = feature_status("preview", sandbox_which)
+        if not ready:
+            raise RuntimeError(reason)
         proxy = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -458,7 +488,7 @@ class PreviewStreamProxy:
                     return 0.0
 
             def do_HEAD(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
-                if self.path.split("?", 1)[0] != "/preview.ts":
+                if self.path.split("?", 1)[0] != f"/{proxy._token}/preview.ts":
                     self.send_error(404)
                     return
                 self.send_response(200)
@@ -469,7 +499,7 @@ class PreviewStreamProxy:
                 self.end_headers()
 
             def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
-                if self.path.split("?", 1)[0] != "/preview.ts":
+                if self.path.split("?", 1)[0] != f"/{proxy._token}/preview.ts":
                     self.send_error(404)
                     return
                 self.send_response(200)
@@ -480,8 +510,16 @@ class PreviewStreamProxy:
                 self.end_headers()
                 process = proxy._launch_ffmpeg(self._start_seconds())
                 with proxy._lock:
+                    # GB-026: seeking starts a new stream; older ones still
+                    # running are ended so the count stays bounded.
+                    older = [p for p in proxy._processes if p.poll() is None]
                     proxy._processes.add(process)
                     proxy._completed = False
+                for stale in older[: max(0, len(older) - (MAX_PREVIEW_PROCESSES - 1))]:
+                    try:
+                        stale.terminate()
+                    except OSError:
+                        pass
                 reached_end = False
                 try:
                     assert process.stdout is not None
@@ -626,12 +664,20 @@ class PreviewStreamProxy:
                     process.terminate()
                 except OSError:
                     pass
-        for process in processes:
-            try:
-                process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                process.kill()
         thread = self._thread
         self._thread = None
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=2)
+
+        def finish() -> None:
+            # GB-020: the bounded waits and the forced kill happen off the GUI thread.
+            for process in processes:
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    try:
+                        process.kill()
+                    except OSError:
+                        pass
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=2)
+
+        threading.Thread(target=finish, name="preview-stop", daemon=True).start()

@@ -4,6 +4,7 @@ import json
 import threading
 from pathlib import Path
 
+from ..atomic_write import set_aside_corrupt, write_text_atomic
 from .base import ChangedIdentity, UnknownIdentity
 
 
@@ -17,12 +18,18 @@ class TrustStore:
         self._path = Path(path)
         self._lock = threading.Lock()
 
-    def _load(self) -> dict:
+    def _load(self, *, for_write: bool = False) -> dict:
         try:
             data = json.loads(self._path.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-        except (OSError, ValueError):
+        except FileNotFoundError:
             return {}
+        except (OSError, ValueError):
+            data = None
+        if isinstance(data, dict):
+            return data
+        if for_write:
+            set_aside_corrupt(self._path)  # GB-027: keep the unreadable copy
+        return {}
 
     @staticmethod
     def _key(host: str, port: int, kind: str) -> str:
@@ -37,16 +44,15 @@ class TrustStore:
 
     def trust(self, host: str, port: int, kind: str, fingerprint: str) -> None:
         with self._lock:
-            data = self._load()
+            data = self._load(for_write=True)
             data[self._key(host, port, kind)] = fingerprint
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            self._path.write_text(json.dumps(data, indent=1), encoding="utf-8")
+            write_text_atomic(self._path, json.dumps(data, indent=1))
 
     def forget(self, host: str, port: int, kind: str) -> None:
         with self._lock:
-            data = self._load()
+            data = self._load(for_write=True)
             if data.pop(self._key(host, port, kind), None) is not None:
-                self._path.write_text(json.dumps(data, indent=1), encoding="utf-8")
+                write_text_atomic(self._path, json.dumps(data, indent=1))
 
     def clear(self) -> None:
         with self._lock:

@@ -1,3 +1,19 @@
+- Safety fixes from the December 2026 review:
+  - Send After Download removes your copy only when the other side confirmed that exact file. For a server send, the server's size must also match and the file must be unchanged. It never removes folders, and the log says exactly what was removed or kept.
+  - Server downloads check the server's size when it gives one. A mismatch is not saved; the partial is kept. An empty file on the server no longer keeps an old partial. FTP asks for sizes in binary mode.
+  - Server uploads go to a temporary name and are then renamed into place. Leftovers from an interrupted upload are listed when the folder opens and are never deleted by Ghostblood. A folder that cannot be listed is a failed item, not an empty one.
+  - Compare/Sync treats a missing size or date as unknown, re-checks both sides before copying, leaves a file alone if it changed since the comparison, and stops if part of the local folder cannot be read.
+  - Nearby asks before every incoming send. Ghostblood cannot prove which device is sending, so "until I stop receiving" and "always trust" are no longer offered. Receiving stops if the free space checked at Accept runs out. Device names show as plain text.
+  - Parallel downloads count as busy for the whole queue, and nothing starts while the tools update. A failed tool update keeps the working yt-dlp.
+  - Deno is optional: yt-dlp runs without it. When a site needs a JavaScript runtime, the message says to install Deno.
+  - Partials survive network, sign-in, expired-link and storage failures. Only a refused resume restarts from zero.
+  - Error messages show the tool's own error, not its last progress line, with tokens and cookies removed.
+  - gallery-dl ignores the computer's own gallery-dl config.
+  - "Use my browser's sign-in" applies only to the site that asked. Cookies stay off command lines and are not sent to other sites during page scans.
+  - Cancelling no longer freezes the window. Closing during a tools update asks first and stops the download at once.
+  - The one-time yt-dlp refresh after a first install runs after Home, not before it.
+  - Saved state files are written atomically, and unreadable ones are set aside rather than overwritten.
+- New in Preferences > General: "Stricter Task Coordination (Experimental)", off by default. When it is on, conflicting tasks (for example clearing the cache during a download) refuse to start. A change takes effect the next time nothing is running.
 - Transfer, reliability: Ghostblood now shows a client certificate when sending (LocalSend devices ask for one), reads and sends both `announce` and `announcement`, accepts uploads that arrive in chunks or whose size differs from what was announced, retries the final rename (antivirus can hold a new file briefly) then copies, lets you cancel while waiting for Accept, tells the other device when you do, and announces three times so a missed packet does not hide this computer. The subnet scan first knocks on the port, and adding a device by address tries https then http.
 - Preview: a "Demuxing failed" message at the very end of a fully streamed video is treated as the end, not a failure; if the stream really broke early, playback restarts from where it stopped.
 - Sign-in: the hidden browser types like a person (small random delays), recognises warning and locked-account pages and says so, shows a notice line explaining what is happening, and also finds Brave and Vivaldi. Firefox still only supplies cookies, not the typed form.

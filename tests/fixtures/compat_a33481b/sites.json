@@ -1,0 +1,20 @@
+[
+ {
+  "name": "Box",
+  "protocol": "sftp",
+  "host": "box.example.test",
+  "port": 22,
+  "user": "me",
+  "key_file": "",
+  "id": "site-1"
+ },
+ {
+  "name": "Old",
+  "protocol": "ftp",
+  "host": "ftp.example.test",
+  "port": 21,
+  "user": "anon",
+  "key_file": "",
+  "id": "site-2"
+ }
+]

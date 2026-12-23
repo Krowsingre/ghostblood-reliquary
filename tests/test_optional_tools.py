@@ -69,6 +69,62 @@ class AppHealthTests(unittest.TestCase):
             self.assertIsNotNone(again)
             again.unlock()
 
+    def _paths(self, root: Path):
+        from types import SimpleNamespace
+
+        paths = SimpleNamespace(app_data=root, logs=root / "logs", site_sessions=root / "site-sessions")
+        paths.site_sessions.mkdir(parents=True, exist_ok=True)
+        return paths
+
+    def test_a_second_instance_touches_nothing(self) -> None:
+        # GB-008: the lock is taken before any shared storage is cleaned.
+        from unittest import mock
+
+        from ghostblood.app import claim_instance_and_storage
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            paths = self._paths(root)
+            first_app = mock.MagicMock()
+            self.assertTrue(claim_instance_and_storage(first_app, paths, isolated=False))
+            live = paths.site_sessions / "session-live.txt"
+            live.write_text("first instance cookies")
+            second_app = mock.MagicMock()
+            with mock.patch("ghostblood.app.install_crash_logging") as crash_log:
+                self.assertFalse(claim_instance_and_storage(second_app, paths, isolated=False))
+            crash_log.assert_not_called()
+            second_app.aboutToQuit.connect.assert_not_called()
+            self.assertEqual(live.read_text(), "first instance cookies")
+            first_app._ghostblood_instance_lock.unlock()
+
+    def test_a_normal_start_purges_stale_session_files(self) -> None:
+        from unittest import mock
+
+        from ghostblood.app import claim_instance_and_storage
+
+        with tempfile.TemporaryDirectory() as raw:
+            paths = self._paths(Path(raw))
+            stale = paths.site_sessions / "session-old.txt"
+            stale.write_text("left by a crash")
+            app = mock.MagicMock()
+            self.assertTrue(claim_instance_and_storage(app, paths, isolated=False))
+            self.assertFalse(stale.exists())
+            app.aboutToQuit.connect.assert_called_once()
+            app._ghostblood_instance_lock.unlock()
+
+    def test_isolated_runs_do_not_take_the_lock(self) -> None:
+        from unittest import mock
+
+        from ghostblood.app import claim_instance_and_storage
+
+        with tempfile.TemporaryDirectory() as raw:
+            paths = self._paths(Path(raw))
+            held = acquire_single_instance(paths.app_data)
+            app = mock.MagicMock(spec=["aboutToQuit"])
+            self.assertTrue(claim_instance_and_storage(app, paths, isolated=True))
+            self.assertFalse(hasattr(app, "_ghostblood_instance_lock"))
+            held.unlock()
+
     def test_crash_log_and_bundle(self) -> None:
         import sys
         import threading as th

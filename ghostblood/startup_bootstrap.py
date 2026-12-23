@@ -13,6 +13,7 @@ from typing import Callable, Protocol
 from .profiles import SUPPORTED_HANDLERS
 from .runtime_tools import (
     configure_sandbox_runtime,
+    last_recovery_outcome,
     sandbox_program_ready,
     sandbox_storage_error,
 )
@@ -43,6 +44,7 @@ class StartupBootstrapResult:
     ready_handlers: tuple[str, ...]
     available_runtime_tools: tuple[str, ...]
     recovered_update: bool = False
+    recovery_outcome: str = "no-recovery-required"
     cleanup: StartupCleanupResult = StartupCleanupResult()
     diagnostic_file: Path | None = None
 
@@ -197,6 +199,7 @@ def _startup_diagnostic_payload(
     detail: str,
     recovered_update: bool,
     cleanup: StartupCleanupResult,
+    recovery_outcome: str = "no-recovery-required",
     ready_handlers: tuple[str, ...] = (),
     available_runtime_tools: tuple[str, ...] = (),
 ) -> dict:
@@ -207,6 +210,7 @@ def _startup_diagnostic_payload(
         "stage": stage,
         "detail": detail,
         "recovered_interrupted_update": bool(recovered_update),
+        "recovery_outcome": str(recovery_outcome),
         "removed_stale_paths": [str(path) for path in cleanup.removed_paths],
         "cleanup_failures": [str(path) for path in cleanup.failed_paths],
         "ready_handlers": list(ready_handlers),
@@ -238,6 +242,7 @@ def perform_startup_bootstrap(
     """
     cleanup = StartupCleanupResult()
     recovered_update = False
+    recovery_outcome = "no-recovery-required"
 
     def report(stage: str, value: int) -> None:
         if progress is not None:
@@ -250,11 +255,11 @@ def perform_startup_bootstrap(
         cleanup = cleanup_stale_startup_state(paths)
         report("cleanup", 14)
 
-        active_before = active_update_root(paths.app_data).is_dir()
         report("runtime", 18)
         try:
             configure_sandbox_runtime(paths.app_data)
         except Exception as exc:
+            recovery_outcome = last_recovery_outcome().value
             if active_update_root(paths.app_data).is_dir():
                 raise StartupBootstrapError(
                     "Update recovery failed",
@@ -264,13 +269,9 @@ def perform_startup_bootstrap(
                 "Runtime preparation failed",
                 str(exc) or exc.__class__.__name__,
             ) from exc
-        active_after = active_update_root(paths.app_data).is_dir()
-        recovered_update = active_before and not active_after
-        if active_after:
-            raise StartupBootstrapError(
-                "Update recovery failed",
-                "Ghostblood left the interrupted update journal untouched because it could not be restored safely.",
-            )
+        recovery = last_recovery_outcome()
+        recovered_update = recovery.restored
+        recovery_outcome = recovery.value
         report("runtime", 58)
 
         ready_handlers: list[str] = []
@@ -294,6 +295,7 @@ def perform_startup_bootstrap(
             stage="complete",
             detail="Ghostblood startup bootstrap completed.",
             recovered_update=recovered_update,
+            recovery_outcome=recovery_outcome,
             cleanup=cleanup,
             ready_handlers=tuple(sorted(ready_handlers)),
             available_runtime_tools=available_runtime_tools,
@@ -303,6 +305,7 @@ def perform_startup_bootstrap(
             ready_handlers=tuple(sorted(ready_handlers)),
             available_runtime_tools=available_runtime_tools,
             recovered_update=recovered_update,
+            recovery_outcome=recovery_outcome,
             cleanup=cleanup,
             diagnostic_file=diagnostic,
         )
@@ -312,6 +315,7 @@ def perform_startup_bootstrap(
             stage=exc.stage,
             detail=exc.detail,
             recovered_update=recovered_update,
+            recovery_outcome=recovery_outcome,
             cleanup=cleanup,
         )
         diagnostic = write_startup_diagnostic(paths, payload)

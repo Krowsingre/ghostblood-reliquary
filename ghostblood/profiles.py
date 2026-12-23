@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import functools
 import json
+import threading
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from .atomic_write import write_text_atomic
 from .runtime_tools import sandbox_program_ready
 
 
@@ -77,10 +80,28 @@ def default_profiles() -> list[DownloadProfile]:
     ]
 
 
+_STORE_LOCKS: dict[str, threading.RLock] = {}
+_STORE_LOCKS_GUARD = threading.Lock()
+
+
+def _serialized(method):
+    """GB-027: a whole read-modify-write runs alone, across every store of one file."""
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
 class ProfileStore:
     def __init__(self, path: Path) -> None:
         self.path = path
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        key = str(Path(path).resolve())
+        with _STORE_LOCKS_GUARD:
+            self._lock = _STORE_LOCKS.setdefault(key, threading.RLock())
         self._ensure_initialized()
 
     @staticmethod
@@ -103,6 +124,7 @@ class ProfileStore:
             used_handlers.add(profile.handler)
         return profiles
 
+    @_serialized
     def _ensure_initialized(self) -> None:
         try:
             current = json.loads(self.path.read_text(encoding="utf-8"))
@@ -138,13 +160,10 @@ class ProfileStore:
         return self._normalized_profiles(data.get("profiles", []))
 
     def _write_payload(self, payload: dict[str, Any]) -> None:
-        temporary = self.path.with_suffix(".tmp")
-        temporary.write_text(
-            json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
-        temporary.replace(self.path)
+        # GB-027: unique temporary name and fsync, not a fixed profiles.tmp.
+        write_text_atomic(self.path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
 
+    @_serialized
     def save(self, profiles: list[DownloadProfile]) -> None:
         normalized: list[DownloadProfile] = []
         used_handlers: set[str] = set()
@@ -172,6 +191,7 @@ class ProfileStore:
         }
         self._write_payload(payload)
 
+    @_serialized
     def ensure_handler(self, handler: str) -> DownloadProfile:
         normalized = str(handler or "").strip().lower()
         if normalized not in SUPPORTED_HANDLERS:
@@ -193,6 +213,7 @@ class ProfileStore:
     def has_profiles(self) -> bool:
         return bool(self.load())
 
+    @_serialized
     def replace(self, profile_id: str, replacement: DownloadProfile) -> None:
         profiles = self.load()
         for index, profile in enumerate(profiles):
@@ -206,10 +227,12 @@ class ProfileStore:
                 return
         raise KeyError(profile_id)
 
+    @_serialized
     def remove(self, profile_id: str) -> None:
         profiles = [profile for profile in self.load() if profile.id != profile_id]
         self.save(profiles)
 
+    @_serialized
     def append(self, profile: DownloadProfile) -> None:
         profiles = self.load()
         if any(existing.handler == profile.handler for existing in profiles):
@@ -217,6 +240,7 @@ class ProfileStore:
         profiles.append(profile)
         self.save(profiles)
 
+    @_serialized
     def move(self, profile_id: str, offset: int) -> int:
         profiles = self.load()
         index = next(
@@ -232,6 +256,7 @@ class ProfileStore:
             self.save(profiles)
         return target
 
+    @_serialized
     def reorder(self, profile_ids: list[str]) -> None:
         profiles = self.load()
         by_id = {profile.id: profile for profile in profiles}

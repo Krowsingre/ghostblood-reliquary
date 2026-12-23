@@ -1,0 +1,45 @@
+{
+  "completed": [
+    {
+      "url": "https://video.example.test/watch?v=1",
+      "mode": "video",
+      "profile": "",
+      "profile_id": "",
+      "quality": "Highest",
+      "destination": "C:/Users/me/Downloads",
+      "output_path": "C:/Users/me/Downloads/Clip.mp4",
+      "output_verified": false,
+      "output_contract": {
+        "mode": "video",
+        "quality": "Highest",
+        "quality_policy": "preference",
+        "container_policy": "source-dependent"
+      },
+      "requested_output": {
+        "media_type": "video",
+        "quality": "Highest",
+        "quality_policy": "preference",
+        "container_policy": "source-dependent"
+      },
+      "produced_output": {},
+      "live_stopped": false,
+      "source_type": "download",
+      "queue_name": "",
+      "queue_index": null,
+      "queue_total": null,
+      "profile_snapshot": {},
+      "is_live": false,
+      "resolver_method": "",
+      "temporary_source": false,
+      "has_audio": null,
+      "has_video": null,
+      "capability_evidence": [],
+      "item_key": "",
+      "execution_plan": {},
+      "title": "Clip",
+      "completed_at": "2026-12-23T15:59:15.748277+00:00"
+    }
+  ],
+  "cancelled": [],
+  "failed": []
+}

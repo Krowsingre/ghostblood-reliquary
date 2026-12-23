@@ -401,8 +401,17 @@ def run_login(
             if step.kind is StepKind.WARNING:
                 return LoginResult(Outcome.LOCKED, step.error_text, step.heading)
             if step.kind is StepKind.SIGNED_IN:
+                # GB-016: a page without inputs is not proof. Look again once the
+                # page has settled, and require the site to have set cookies.
+                login._sleep(1.5)
+                again = login.inspect()
+                if again.kind is not StepKind.SIGNED_IN:
+                    step = again
+                    continue
                 cookies = login.cookies()
-                return LoginResult(Outcome.SIGNED_IN, cookies=cookies, heading=step.heading)
+                if not cookies:
+                    return LoginResult(Outcome.UNSUPPORTED, heading=again.heading or again.url)
+                return LoginResult(Outcome.SIGNED_IN, cookies=cookies, heading=again.heading)
             if step.kind in (StepKind.BOTH, StepKind.PASSWORD):
                 password_tries += 1
                 if password_tries > 1:

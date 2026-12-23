@@ -41,7 +41,9 @@ GREEN = "#7FD18B"
 AMBER = "#E0A35A"
 
 
-def _size_text(size: int) -> str:
+def _size_text(size: int | None) -> str:
+    if size is None:
+        return "--"
     value = float(size)
     for unit in ("B", "KB", "MB", "GB"):
         if value < 1024 or unit == "GB":
@@ -363,14 +365,15 @@ class TransferPanel(QWidget):
         self.approval_box.setObjectName("TransferApproval")
         self.approval_label = QLabel("", self.approval_box)
         self.approval_label.setWordWrap(True)
+        self.approval_label.setTextFormat(Qt.TextFormat.PlainText)  # device names come from the network
         self.accept_button = GhostbloodStoneButton(GhostbloodStoneButton.PRIMARY, "Accept", self.approval_box)
         self.decline_button = GhostbloodStoneButton(GhostbloodStoneButton.SECONDARY, "Decline", self.approval_box)
         self.trust_combo = QComboBox(self.approval_box)
         self.trust_combo.setObjectName("TransferTrust")
-        for label, mode in (("Just this time", "once"),
-                            ("Everything from this device until I stop receiving", "session"),
-                            ("Always trust this device", "always")):
-            self.trust_combo.addItem(label, mode)
+        # GB-009: Ghostblood cannot prove which device is sending, so it asks every
+        # time; choices that would skip the question are not offered.
+        self.trust_combo.addItem("Just this time", "once")
+        self.trust_combo.hide()
         self.accept_button.clicked.connect(lambda _c=False: self._answer(True))
         self.decline_button.clicked.connect(lambda _c=False: self._answer(False))
         self.approval_box.hide()
@@ -379,6 +382,7 @@ class TransferPanel(QWidget):
         self.queue_title = QLabel("Transfer Queue (0)", self)
         self.status = QLabel("", self)
         self.status.setWordWrap(False)
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.clear_button = GhostbloodStoneButton(GhostbloodStoneButton.SECONDARY, "Clear Completed", self)
         self.clear_button.clicked.connect(lambda _c=False: self.clear_completed())
         self.queue_list = QTreeWidget(self)
@@ -441,7 +445,7 @@ class TransferPanel(QWidget):
         row = Row(
             [name, "--" if is_dir else _size_text(size), _when_text(stamp)],
             Row.FOLDER if is_dir else Row.FILE,
-            {0: name.casefold(), 1: size, 2: stamp or 0.0},
+            {0: name.casefold(), 1: size if size is not None else -1, 2: stamp or 0.0},
         )
         row.setIcon(0, self._icon_folder if is_dir else self._icon_file)
         row.path = path

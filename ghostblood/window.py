@@ -21,6 +21,8 @@ from PySide6.QtWidgets import (
     QApplication, QDialog, QGraphicsDropShadowEffect, QMenu, QMessageBox, QStackedWidget, QToolTip, QWidget
 )
 
+from . import tool_downloads
+from .operation_registry import PREVIEW_SET, TOOL_REPLACE_SET
 from .acceleration import ACCELERATION_LEVELS
 from .config import APP_NAME, APP_VERSION, WINDOW
 from .pages import ApplicationConfirmationExtender, HomePage
@@ -41,6 +43,7 @@ from .profile_updates import (
 )
 from .runtime_tools import configure_sandbox_runtime, sandbox_program_ready
 from .runtime_setup import (
+    BundledRefreshWorker,
     RuntimeHealthWorker,
     RuntimeInstallProgress,
     RuntimeInstallResult,
@@ -967,7 +970,72 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         self.settings.setValue("secrets/cooldown_until_utc", until.isoformat())
         self.settings.sync()
 
+    _UPDATE_QUIT_WAIT_SECONDS = 60.0
+
+    def _close_when_update_ends(self) -> None:
+        """Poll (bounded) until the update workers have finished, then close."""
+        if getattr(self, "_update_quit_timer", None) is not None:
+            return
+        deadline = time.monotonic() + self._UPDATE_QUIT_WAIT_SECONDS
+        timer = QTimer(self)
+        timer.setInterval(200)
+
+        def check() -> None:
+            if self._profile_update_active() and time.monotonic() < deadline:
+                return
+            timer.stop()
+            self._update_quit_timer = None
+            if self._profile_update_active():
+                # Still not finished: close anyway, with the exit watchdog armed.
+                self._workers_stuck_after_update = True
+                self._force_quit_requested = True
+            self.close()
+
+        timer.timeout.connect(check)
+        self._update_quit_timer = timer
+        timer.start()
+
+    def _tool_replacement_allowed(self) -> bool:
+        """With Stricter Task Coordination on, a tool is replaced only while no
+        other task holds the runtime. The updates themselves keep their own
+        guards (GB-007) in both modes."""
+        if not self._own("tool-replace-check", TOOL_REPLACE_SET):
+            return False
+        self._disown("tool-replace-check")
+        return True
+
+    def start_background_tool_refresh(self) -> bool:
+        """GB-022: after a first install from the bundled yt-dlp, look for a newer
+        one in the background once Home is showing. Never while something is
+        downloading; while it runs, new downloads wait (GB-007 guard), so a tool
+        is never replaced between a capability check and a worker starting.
+        Skipped now means it is tried again at the next start."""
+        from .runtime_tools import runtime_mutation_blocked
+
+        if getattr(self, "_background_refresh_worker", None) is not None:
+            return False
+        if self._operation_active() or self._profile_update_active():
+            return False
+        if runtime_mutation_blocked(self.paths.app_data):
+            return False
+        worker = BundledRefreshWorker(self.paths.app_data, self.paths.profiles / "profiles.json", self)
+        worker.finished_result.connect(self._background_refresh_finished)
+        self._background_refresh_worker = worker
+        worker.start()
+        return True
+
+    def _background_refresh_finished(self, ready: object) -> None:
+        worker = getattr(self, "_background_refresh_worker", None)
+        self._background_refresh_worker = None
+        if worker is not None:
+            worker.wait(2000)
+        if isinstance(ready, (set, tuple, list)):
+            self.sync_ready_handlers(set(ready))
+
     def _profile_update_active(self) -> bool:
+        background = getattr(self, "_background_refresh_worker", None)
+        if background is not None and background.isRunning():
+            return True
         return bool(
             (self._runtime_health_worker is not None and self._runtime_health_worker.isRunning())
             or (self._runtime_install_worker is not None and self._runtime_install_worker.isRunning())
@@ -1110,8 +1178,24 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
             lambda: self.app_confirmation.configure_notice(heading, message)
         )
 
+    def _runtime_recovery_blocks_update(self) -> bool:
+        """RP-009: no new runtime change while an earlier update is not fully recovered."""
+        from .runtime_tools import runtime_mutation_blocked
+
+        if not runtime_mutation_blocked(self.paths.app_data):
+            return False
+        self._show_profile_update_notice(
+            "Update unavailable",
+            "An earlier tool update did not finish cleanly and its recovery files are still "
+            "there. Restart Ghostblood; if this stays, the recovery folder in Ghostblood's "
+            "app data needs a look before tools can be updated.",
+        )
+        return True
+
     def _begin_profile_update_check(self) -> None:
-        if self._operation_active():
+        if self._runtime_recovery_blocks_update():
+            return
+        if self._operation_active() or not self._tool_replacement_allowed():
             self._show_profile_update_notice(
                 "Profile update unavailable",
                 "Finish the active media operation before checking profile updates.",
@@ -1188,7 +1272,9 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         worker.start()
 
     def _install_single_tool(self, key: str) -> None:
-        if self._operation_active() or self._profile_update_active():
+        if self._runtime_recovery_blocks_update():
+            return
+        if self._operation_active() or self._profile_update_active() or not self._tool_replacement_allowed():
             self._show_profile_update_notice(
                 "Install unavailable",
                 "Finish the active operation before installing a tool.",
@@ -1939,6 +2025,11 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
     ) -> None:
         if not 0 <= index < len(self._preview_items):
             return
+        if self._profile_update_active():
+            self.preview_page.set_loading(  # type: ignore[attr-defined]
+                False, "Ghostblood is checking or updating its tools. Try again when that finishes."
+            )
+            return
         self._cancel_preview_worker()
         self._stop_preview_stream()
         self._preview_index = index
@@ -1961,6 +2052,14 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         resolver.failed.connect(lambda msg, t=token: self._preview_failed(msg, t))
         resolver.finished.connect(lambda current=resolver: self._preview_resolver_finished(current))
         resolver.finished.connect(resolver.deleteLater)
+        owner = f"preview-{id(resolver)}"
+        if not self._own(owner, PREVIEW_SET):
+            resolver.deleteLater()
+            page.set_progress_text(  # type: ignore[attr-defined]
+                "Another task is using what Preview needs (Stricter Task Coordination is on)."
+            )
+            return
+        resolver.finished.connect(lambda owner=owner: self._disown(owner))
         self.preview_worker = resolver
         resolver.start()
 
@@ -2719,9 +2818,25 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
             time.sleep(0.2)  # a just-killed process can hold its files briefly
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        if self._profile_update_active():
+        if self._profile_update_active() and not getattr(self, "_workers_stuck_after_update", False):
+            # GB-021: ask instead of ignoring the close without a word. Once the
+            # person confirms, downloads stop at once; a step that is already
+            # installing finishes (it is never interrupted), then the app quits.
             self._force_quit_requested = False
             event.ignore()
+            if not self._quit_confirmed:
+                if not (self._confirmation_active or self._confirmation_transitioning):
+                    self.show_application_confirmation("close")
+                    self.app_confirmation.configure_confirmation(
+                        "Stop the tools update and quit?",
+                        "Ghostblood is downloading or installing its tools. Quitting stops the "
+                        "download; an install step that has already started finishes first.",
+                        confirm_text="Quit",
+                        cancel_text="Keep going",
+                    )
+                return
+            tool_downloads.request_cancel()
+            self._close_when_update_ends()
             return
         if not self._force_quit_requested and self._guard_quit_while_working("close"):
             event.ignore()

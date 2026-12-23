@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import json
-import shutil
+import os
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -35,6 +36,8 @@ class SendJob:
     done: int = 0
     total: int = 0
     marked: list[Path] = field(default_factory=list)
+    # What each file looked like when this attempt started: (size, mtime_ns, file id).
+    snapshot: dict[str, tuple[int, int, int]] = field(default_factory=dict)
 
     @property
     def name(self) -> str:
@@ -125,11 +128,13 @@ class SendAfterDownloadMixin:
             del self._recent_downloads[:-100]
         self.pages["home"].transfer_panel.set_recent(self._recent_downloads, getattr(self, "_sent_marks", {}))  # type: ignore[attr-defined]
         rule = self.after_download_rule()
-        if rule and self._transfer_available():
+        # Only a finished single file is ever sent (and so possibly removed): a
+        # folder that stood in for a missing output path never is.
+        if rule and self._transfer_available() and Path(output_path).is_file():
             self._send_outputs([Path(output_path)], rule, self.remove_after_send())
 
     def _remember_completion(self, paths: list[str]) -> None:
-        self._completion_paths = [p for p in paths if p]
+        self._completion_paths = [p for p in paths if p and Path(p).is_file()]
 
     # -- sending: one queue, shared with the download rows ----------------------
     def _outbox(self) -> list[SendJob]:
@@ -170,25 +175,59 @@ class SendAfterDownloadMixin:
         self._outbox_changed()
         self._start_job(job)
 
-    def _finish_job(self, job: SendJob, attempt: int, ok: bool, arrived: list[Path]) -> None:
+    def _finish_job(self, job: SendJob, attempt: int, ok: bool, arrived: list[Path],
+                    remote_sizes: dict[str, int | None] | None = None) -> None:
+        """One attempt reported back.
+
+        ``arrived`` is item-level evidence: only the files the other side confirmed.
+        A local copy is removed only when the whole job succeeded, the file is in
+        ``arrived``, it has not changed since the attempt started and, for a server,
+        the server reports the same size for its copy (see ``_remove_local``).
+        """
         jobs = self._outbox()
         if job not in jobs or job.state != "sending" or job.attempt != attempt:
             self._pump_outbox()  # a stopped attempt reports back late
             return
         jobs.remove(job)
-        done_paths = arrived or (job.paths if ok else [])
+        done_paths = [Path(p) for p in (arrived or [])]
+        note = ""
         if ok:
             for path in done_paths:
                 self._sent_marks[str(path)] = job.name
             self._panel().set_recent(self._recent_downloads, self._sent_marks)
             if job.remove:
-                self._remove_local(done_paths)
+                results = self._remove_local(
+                    done_paths, job.snapshot,
+                    (remote_sizes or {}) if job.target.get("kind") == "site" else None,
+                )
+                note = self._cleanup_note(results, len(job.paths))
         self._append_message_log(  # type: ignore[attr-defined]
-            f"Send after download to {job.name}: {'done' if ok else 'not completed'}"
-            + (" (local copy removed)." if ok and job.remove else ".")
+            f"Send after download to {job.name}: {'done' if ok else 'not completed'}" + (note or ".")
         )
         self._outbox_changed()
         self._pump_outbox()
+
+    @staticmethod
+    def _cleanup_note(results: list[tuple[Path, str]], expected: int) -> str:
+        removed = [p for p, status in results if status == "removed"]
+        kept = [(p, status) for p, status in results if status != "removed"]
+        missing = max(0, expected - len(results))
+        if not kept and not missing:
+            return " (local copy removed)." if len(removed) == 1 else f" ({len(removed)} local copies removed)."
+        reasons = {
+            "gone": "it was no longer there",
+            "changed": "it changed after sending",
+            "not a file": "it is not a single file",
+            "size differs": "the server reports a different size",
+            "size unknown": "the server could not report its size",
+            "not confirmed": "the other side did not confirm it",
+            "failed": "it could not be removed",
+        }
+        parts = [f"{p.name} ({reasons.get(status, status)})" for p, status in kept]
+        if missing:
+            parts.append(f"{missing} more not confirmed")
+        removed_text = f"{len(removed)} local cop{'y' if len(removed) == 1 else 'ies'} removed, " if removed else ""
+        return f". {removed_text}local copy kept for: " + "; ".join(parts) + "."
 
     def _fail_job(self, job: SendJob, message: str) -> None:
         jobs = self._outbox()
@@ -204,8 +243,10 @@ class SendAfterDownloadMixin:
         panel = self._panel()
         target, paths, attempt = job.target, job.paths, job.attempt
 
-        def done(ok: bool, arrived: list[Path]) -> None:
-            self._finish_job(job, attempt, ok, arrived)
+        job.snapshot = {str(p): snap for p in paths if (snap := self._file_snapshot(p)) is not None}
+
+        def done(ok: bool, arrived: list[Path], remote_sizes: dict[str, int | None] | None = None) -> None:
+            self._finish_job(job, attempt, ok, arrived, remote_sizes)
 
         if target["kind"] == "device":
             def found(peer) -> None:
@@ -303,15 +344,60 @@ class SendAfterDownloadMixin:
             self._send_row_action(job.key, "remove")
 
     @staticmethod
-    def _remove_local(paths: list[Path]) -> None:
+    def _file_snapshot(path: Path) -> tuple[int, int, int] | None:
+        """Size, modification time and file id of a regular file, or None."""
+        try:
+            info = os.stat(path, follow_symlinks=False)
+        except OSError:
+            return None
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        return (int(info.st_size), int(info.st_mtime_ns), int(getattr(info, "st_ino", 0) or 0))
+
+    @classmethod
+    def _remove_local(cls, paths: list[Path], snapshot: dict[str, tuple[int, int, int]],
+                      remote_sizes: dict[str, int | None] | None) -> list[tuple[Path, str]]:
+        """Remove sent files only; never a folder. Returns (path, outcome) per file.
+
+        Outcomes: removed, gone, not a file, changed, size differs, size unknown,
+        not confirmed, failed. ``remote_sizes`` is None for nearby sends, whose
+        receiver confirms each file itself; for a server every file needs a size.
+        """
+        results: list[tuple[Path, str]] = []
         for path in paths:
+            before = snapshot.get(str(path))
+            if before is None:
+                results.append((path, "not confirmed"))
+                continue
             try:
-                if path.is_dir():
-                    shutil.rmtree(path)
-                elif path.exists():
-                    path.unlink()
+                exists = os.path.lexists(path)
             except OSError:
-                pass
+                exists = False
+            if not exists:
+                results.append((path, "gone"))
+                continue
+            now = cls._file_snapshot(path)
+            if now is None:
+                results.append((path, "not a file"))
+                continue
+            if now != before:
+                results.append((path, "changed"))
+                continue
+            if remote_sizes is not None:
+                reported = remote_sizes.get(str(path))
+                if reported is None:
+                    results.append((path, "size unknown"))
+                    continue
+                if int(reported) != before[0]:
+                    results.append((path, "size differs"))
+                    continue
+            try:
+                path.unlink()
+            except OSError:
+                results.append((path, "failed"))
+                continue
+            results.append((path, "removed"))
+        return results
 
     # -- choosing a place ----------------------------------------------------
     def _places_for_sending(self) -> list[tuple[str, dict]]:

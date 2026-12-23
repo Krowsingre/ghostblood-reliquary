@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ftplib
 import hashlib
+import posixpath
 import re
 import ssl
 import threading
@@ -9,7 +10,9 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .base import AuthFailed, Cancelled, Progress, RemoteEntry, RemoteError, RemoteSession
+from .base import (
+    AuthFailed, Cancelled, Progress, RemoteEntry, RemoteError, RemoteSession, SizeMismatch, UnknownOutcome,
+)
 from .trust import TrustStore
 
 BLOCK = 64 * 1024
@@ -24,6 +27,18 @@ def _parse_modify(value: str) -> float:
         return datetime.strptime(value[:14], "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc).timestamp()
     except ValueError:
         return 0.0
+
+
+def _check_size(local: Path, known: int | None, remote: str) -> None:
+    """A1: a finished download must match the size the server reported."""
+    if known is None:
+        return
+    got = Path(local).stat().st_size
+    if got != known:
+        raise SizeMismatch(
+            f"Not saved: the server reported {known:,} bytes for {posixpath.basename(remote)} "
+            f"but {got:,} arrived."
+        )
 
 
 class FtpSession(RemoteSession):
@@ -104,8 +119,12 @@ class FtpSession(RemoteSession):
                 kind = facts.get("type", "")
                 if kind in {"cdir", "pdir"} or name in {".", ".."}:
                     continue
-                entries.append(RemoteEntry(name, kind == "dir", int(facts.get("size") or 0),
-                                           _parse_modify(facts.get("modify", ""))))
+                raw_size = facts.get("size")
+                entries.append(RemoteEntry(
+                    name, kind == "dir",
+                    int(raw_size) if raw_size not in (None, "") else None,
+                    _parse_modify(facts.get("modify", "")) or None,
+                ))
             return sorted(entries, key=lambda e: (not e.is_dir, e.name.casefold()))
         except ftplib.error_perm:
             pass  # no MLSD: fall back to the older listing
@@ -122,13 +141,23 @@ class FtpSession(RemoteSession):
         for line in lines:
             match = _UNIX_LIST.match(line.strip())
             if match and match["name"] not in {".", ".."}:
-                entries.append(RemoteEntry(match["name"].split(" -> ")[0], match["perm"] == "d", int(match["size"])))
+                # LIST has no reliable time; its size is the byte count on Unix servers.
+                entries.append(RemoteEntry(match["name"].split(" -> ")[0], match["perm"] == "d", int(match["size"]), None))
         return sorted(entries, key=lambda e: (not e.is_dir, e.name.casefold()))
 
     def size(self, path: str) -> int | None:
+        """The file's size in bytes, or None when the server cannot say.
+
+        SIZE depends on the transfer type, and every folder listing (LIST, MLSD)
+        leaves the connection in text mode (ftplib's retrlines sends TYPE A), so
+        binary mode is set again first: some servers refuse SIZE in text mode and
+        others report the size after line-ending conversion.
+        """
         try:
-            return self._conn().size(path)
-        except (OSError, ftplib.Error, EOFError):
+            ftp = self._conn()
+            ftp.voidcmd("TYPE I")
+            return ftp.size(path)
+        except (OSError, ftplib.Error, EOFError, ValueError):
             return None
 
     def mkdir(self, path: str) -> None:
@@ -141,6 +170,25 @@ class FtpSession(RemoteSession):
             self._drop()
             raise RemoteError(f"Could not create {path}: {exc}") from exc
 
+    def rename(self, source: str, target: str) -> None:
+        """RNFR/RNTO. A refusal is a RemoteError; a lost reply is UnknownOutcome."""
+        try:
+            self._conn().rename(source, target)
+        except ftplib.error_perm as exc:
+            raise RemoteError(f"Could not rename {posixpath.basename(source)}: {exc}") from exc
+        except (OSError, ftplib.Error, EOFError) as exc:
+            self._drop()
+            raise UnknownOutcome(f"The server did not answer the rename of {posixpath.basename(source)}: {exc}") from exc
+
+    def remove(self, path: str) -> None:
+        try:
+            self._conn().delete(path)
+        except ftplib.error_perm as exc:
+            raise RemoteError(f"Could not delete {posixpath.basename(path)}: {exc}") from exc
+        except (OSError, ftplib.Error, EOFError) as exc:
+            self._drop()
+            raise UnknownOutcome(f"The server did not answer the delete of {posixpath.basename(path)}: {exc}") from exc
+
     def set_mtime(self, path: str, when: float) -> bool:
         stamp = time.strftime("%Y%m%d%H%M%S", time.gmtime(when))
         try:
@@ -151,18 +199,27 @@ class FtpSession(RemoteSession):
 
     # -- transfer --------------------------------------------------------
     def download(self, remote: str, local: Path, progress: Progress | None = None,
-                 cancel: threading.Event | None = None, resume: bool = True) -> None:
+                 cancel: threading.Event | None = None, resume: bool = True) -> str:
+        """Fetch into ``local`` (a partial file). Returns "downloaded" or "already-complete".
+
+        Resume continues from the partial's size; a partial as big as the server
+        file counts as finished. When the server gave a size, the finished file
+        must have exactly that size (A1), otherwise SizeMismatch is raised and the
+        partial is kept.
+        """
         ftp = self._conn()
-        total = self.size(remote) or 0
+        known = self.size(remote)  # None: unknown, 0: a genuinely empty file
+        total = known or 0
         local = Path(local)
         local.parent.mkdir(parents=True, exist_ok=True)
-        existing = local.stat().st_size if resume and local.exists() else 0
-        if total and existing > total:
-            existing = 0
-        if total and existing == total:
+        has_partial = resume and local.exists()
+        existing = local.stat().st_size if has_partial else 0
+        if known is not None and has_partial and existing == known:
             if progress:
                 progress(total, total)
-            return
+            return "already-complete"
+        if known is not None and existing > known:
+            existing = 0  # bigger than the server file (an empty one included): start again
         for rest in ([existing, 0] if existing else [0]):
             done = rest
             try:
@@ -181,7 +238,8 @@ class FtpSession(RemoteSession):
                             progress(done, total)
 
                     ftp.retrbinary(f"RETR {remote}", write, BLOCK, rest=rest or None)
-                return
+                _check_size(local, known, remote)
+                return "downloaded"
             except Cancelled:
                 self._drop()
                 raise

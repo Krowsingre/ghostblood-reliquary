@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Callable
 from urllib.parse import parse_qs, urlparse
 
+from ..servers.publish import publish_unique
 from .identity import Identity
 from .protocol import API, PORT, DeviceInfo, FileMeta, dumps, safe_relative_name
 
@@ -33,6 +34,8 @@ class Session:
     saved: list[Path] = field(default_factory=list)
     cancelled: bool = False
     ended: bool = False
+    space_budget: int = 0  # free space when the files were accepted (GB-009 storage limit)
+    received_total: int = 0
     last_activity: float = field(default_factory=time.monotonic)
 
 
@@ -100,6 +103,10 @@ def _body_chunks(stream, length: int | None, chunked: bool):
             yield piece
 
 
+class OversizeError(Exception):
+    """The sender sent more than the free space that was checked when the files were accepted."""
+
+
 class ReceiveServer:
     """HTTPS endpoint that accepts files from nearby devices after the user approves."""
 
@@ -108,7 +115,7 @@ class ReceiveServer:
         identity: Identity,
         info: Callable[[], DeviceInfo],
         receive_dir: Callable[[], Path],
-        approve: Callable[[DeviceInfo, list[FileMeta]], bool],
+        approve: Callable[..., bool],
         *,
         on_progress: Callable[[Session, FileMeta, int], None] | None = None,
         on_session_end: Callable[[Session, str], None] | None = None,
@@ -226,6 +233,13 @@ def _make_handler(server: ReceiveServer):
         def _sender(self, data: object) -> DeviceInfo | None:
             return DeviceInfo.from_wire(data, self.client_address[0])
 
+        def _verified_fingerprint(self) -> str | None:
+            try:
+                der = self.request.getpeercert(binary_form=True)
+            except (AttributeError, ValueError, OSError):
+                return None
+            return hashlib.sha256(der).hexdigest() if der else None
+
         # -- routes ------------------------------------------------------
         def do_GET(self) -> None:  # noqa: N802
             if urlparse(self.path).path == f"{API}/info":
@@ -296,6 +310,7 @@ def _make_handler(server: ReceiveServer):
             session = Session(
                 id=uuid.uuid4().hex, sender=sender, files=files,
                 tokens={fid: uuid.uuid4().hex for fid in files}, folder=folder,
+                space_budget=free,
             )
             # Reserve the slot while the user decides, so a second sender waits.
             with server._lock:
@@ -304,7 +319,12 @@ def _make_handler(server: ReceiveServer):
                     return
                 server.session = session
             try:
-                accepted = bool(server._approve(sender, list(files.values())))
+                # GB-009: only an identity proven on this connection may skip the
+                # prompt. The receiver does not request client certificates (Python's
+                # TLS cannot accept unknown self-signed ones), so this is None and
+                # the person is always asked; the sender's claimed fingerprint is
+                # never enough on its own.
+                accepted = bool(server._approve(sender, list(files.values()), verified=self._verified_fingerprint()))
             except Exception:
                 accepted = False
             if not accepted or session.cancelled:
@@ -359,6 +379,11 @@ def _make_handler(server: ReceiveServer):
                     for chunk in _body_chunks(self.rfile, length, chunked):
                         if session.cancelled:
                             raise ConnectionAbortedError("cancelled")
+                        with server._lock:
+                            session.received_total += len(chunk)
+                            over = session.received_total > session.space_budget
+                        if over:
+                            raise OversizeError()  # more than the free space checked when it was accepted
                         handle.write(chunk)
                         digest.update(chunk)
                         received += len(chunk)
@@ -368,9 +393,17 @@ def _make_handler(server: ReceiveServer):
                     raise ConnectionError("The sender stopped.")
                 if meta.sha256 and digest.hexdigest() != meta.sha256:
                     raise ValueError("The file arrived damaged.")
-                target = unique_path(session.folder.joinpath(*parts))
-                target.parent.mkdir(parents=True, exist_ok=True)
-                put_in_place(temp, target)
+                wanted = session.folder.joinpath(*parts)
+                wanted.parent.mkdir(parents=True, exist_ok=True)
+                # Never replaces a file, also when two senders use the same name at once.
+                target = publish_unique(temp, wanted)
+            except OversizeError:
+                temp.unlink(missing_ok=True)
+                self.close_connection = True
+                self._send(507, dumps({"message": "Not enough free space."}))
+                if not session.cancelled:
+                    server._end(session, "failed")
+                return
             except ValueError:
                 temp.unlink(missing_ok=True)
                 self._send(422, dumps({"message": "Checksum mismatch."}))
