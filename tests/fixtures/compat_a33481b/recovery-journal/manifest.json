@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "label": "runtime-dependency-update",
+  "prepared_at": "2026-12-01T00:00:00+00:00",
+  "entries": [
+    {
+      "path": "runtime/tools/deno.exe",
+      "existed": true
+    }
+  ]
+}

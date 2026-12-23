@@ -12,6 +12,7 @@ from .dependency_contract import assess_dependency_version
 from .update_transaction import (
     active_update_root,
     last_known_good_copy,
+    RecoveryOutcome,
     recover_interrupted_update,
 )
 
@@ -374,6 +375,21 @@ def recover_interrupted_runtime(app_data: Path | str) -> tuple[Path, ...]:
     return tuple(recovered)
 
 
+_LAST_RECOVERY: RecoveryOutcome = RecoveryOutcome.NO_RECOVERY_REQUIRED
+
+
+def last_recovery_outcome() -> RecoveryOutcome:
+    """What the last runtime configuration found (RP-009)."""
+    return _LAST_RECOVERY
+
+
+def runtime_mutation_blocked(app_data: Path | str | None = None) -> bool:
+    """True while an interrupted update still needs recovery or cleanup."""
+    if not _LAST_RECOVERY.allows_mutation:
+        return True
+    return app_data is not None and active_update_root(app_data).exists()
+
+
 def configure_sandbox_runtime(app_data: Path | str) -> Path:
     """Initialize and publish Ghostblood's only media-runtime root.
 
@@ -383,14 +399,16 @@ def configure_sandbox_runtime(app_data: Path | str) -> Path:
     PATH. Safe interrupted-activation recovery is retained because it belongs to
     the current transactional runtime rather than migration compatibility.
     """
-    # Never publish a runtime while an interrupted update journal remains.
-    # recover_interrupted_update deliberately leaves an unreadable/corrupt
-    # journal intact, so its continued presence is the authoritative signal
-    # that rollback could not be completed safely.
-    recover_interrupted_update(app_data)
-    if active_update_root(app_data).is_dir():
+    # Never publish a runtime whose state recovery could not establish. A
+    # committed update whose journal cleanup is still pending is a known good
+    # state: it is published, but new runtime updates stay blocked (RP-009).
+    global _LAST_RECOVERY
+    outcome = recover_interrupted_update(app_data)
+    _LAST_RECOVERY = outcome
+    if not outcome.runtime_usable:
         raise RuntimeError(
-            "Ghostblood could not safely recover an interrupted update transaction."
+            "Ghostblood could not safely recover an interrupted update transaction "
+            f"({outcome.value}); the recovery files were kept."
         )
     root = sandbox_root(app_data)
     (root / "profiles").mkdir(parents=True, exist_ok=True)

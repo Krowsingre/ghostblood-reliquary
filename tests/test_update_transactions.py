@@ -10,6 +10,7 @@ from ghostblood.update_transaction import (
     active_update_root,
     last_known_good_copy,
     publish_last_known_good,
+    RecoveryOutcome,
     recover_interrupted_update,
     restore_last_known_good_file,
 )
@@ -49,7 +50,7 @@ class UpdateTransactionTests(unittest.TestCase):
             UpdateTransaction(app_data, (target,), label="interrupted").begin()
             target.write_bytes(b"half-activated")
 
-            self.assertTrue(recover_interrupted_update(app_data))
+            self.assertIs(recover_interrupted_update(app_data), RecoveryOutcome.ROLLBACK_COMPLETED)
             self.assertEqual(target.read_bytes(), b"known-good")
             self.assertFalse(active_update_root(app_data).exists())
 
@@ -66,7 +67,7 @@ class UpdateTransactionTests(unittest.TestCase):
 
             self.assertEqual(target.read_bytes(), b"new")
             self.assertFalse(active_update_root(app_data).exists())
-            self.assertFalse(recover_interrupted_update(app_data))
+            self.assertIs(recover_interrupted_update(app_data), RecoveryOutcome.NO_RECOVERY_REQUIRED)
 
 
     def test_committed_marker_prevents_false_startup_rollback_if_cleanup_stalls(self) -> None:
@@ -83,7 +84,7 @@ class UpdateTransactionTests(unittest.TestCase):
                 transaction.commit()
 
             self.assertTrue((active_update_root(app_data) / "committed.json").is_file())
-            self.assertFalse(recover_interrupted_update(app_data))
+            self.assertIs(recover_interrupted_update(app_data), RecoveryOutcome.COMMITTED_CLEANUP_COMPLETED)
             self.assertEqual(target.read_bytes(), b"new-good")
             self.assertFalse(active_update_root(app_data).exists())
 

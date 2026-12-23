@@ -290,10 +290,12 @@ class InterruptedUpdateRecoveryTests(unittest.TestCase):
             os.replace(executable, executable.with_name("yt-dlp.previous"))
             self.assertFalse(executable.exists())
 
-            self.assertTrue(update_transaction.recover_interrupted_update(app_data))
+            self.assertIs(update_transaction.recover_interrupted_update(app_data),
+                          update_transaction.RecoveryOutcome.ROLLBACK_COMPLETED)
             self.assertEqual(executable.read_bytes(), OLD_BYTES)
             # A second pass (another restart) changes nothing.
-            self.assertFalse(update_transaction.recover_interrupted_update(app_data))
+            self.assertIs(update_transaction.recover_interrupted_update(app_data),
+                          update_transaction.RecoveryOutcome.NO_RECOVERY_REQUIRED)
             self.assertEqual(executable.read_bytes(), OLD_BYTES)
 
 

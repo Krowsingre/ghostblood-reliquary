@@ -63,6 +63,8 @@ class ReleaseIntegrityTests(unittest.TestCase):
                 "test_download_queue.py",
                 "test_transfer_safety.py",
                 "test_runtime_update_rollback.py",
+                "test_runtime_recovery.py",
+                "test_compatibility_fixtures.py",
                 "test_optional_tools.py", "test_site_login.py", "test_parallel_downloads.py", "test_nearby_transfer.py", "test_transfer_page.py", "test_servers.py", "test_sync.py", "test_sigil_rail.py", "test_title_bar_focus.py", "test_transfer_missing_packages.py",
                 "test_download_setup_refinement.py",
                 "test_execution_plan.py",

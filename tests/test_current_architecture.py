@@ -273,7 +273,7 @@ class CurrentArchitectureTests(unittest.TestCase):
         self.assertIn("def perform_startup_bootstrap(", startup)
         self.assertIn("def cleanup_stale_startup_state(", startup)
         self.assertIn('logs) / "startup-last.json"', startup)
-        self.assertIn("active_update_root(app_data).is_dir()", runtime)
+        self.assertIn("outcome.runtime_usable", runtime)  # RP-009: explicit recovery outcomes
         self.assertIn("perform_startup_bootstrap(self.paths", launch)
         self.assertIn("worker = StartupRuntimeWorker(", app)
         self.assertIn("install_initial_components=not (args.smoke_test or args.screenshot)", app)

@@ -1110,7 +1110,23 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
             lambda: self.app_confirmation.configure_notice(heading, message)
         )
 
+    def _runtime_recovery_blocks_update(self) -> bool:
+        """RP-009: no new runtime change while an earlier update is not fully recovered."""
+        from .runtime_tools import runtime_mutation_blocked
+
+        if not runtime_mutation_blocked(self.paths.app_data):
+            return False
+        self._show_profile_update_notice(
+            "Update unavailable",
+            "An earlier tool update did not finish cleanly and its recovery files are still "
+            "there. Restart Ghostblood; if this stays, the recovery folder in Ghostblood's "
+            "app data needs a look before tools can be updated.",
+        )
+        return True
+
     def _begin_profile_update_check(self) -> None:
+        if self._runtime_recovery_blocks_update():
+            return
         if self._operation_active():
             self._show_profile_update_notice(
                 "Profile update unavailable",
@@ -1188,6 +1204,8 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         worker.start()
 
     def _install_single_tool(self, key: str) -> None:
+        if self._runtime_recovery_blocks_update():
+            return
         if self._operation_active() or self._profile_update_active():
             self._show_profile_update_notice(
                 "Install unavailable",
