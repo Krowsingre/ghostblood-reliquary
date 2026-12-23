@@ -428,7 +428,10 @@ def refresh_bundled_profile(app_data: Path, handler: str = "yt-dlp") -> ProfileI
         return None
     if not version_at_least(latest.version, installed):
         return None
-    return install_profile_release(app_data, latest, expected_size=max(0, int(latest.size_bytes)))
+    # Same transactional path as a Settings update: journal, Last Known Good
+    # copy and rollback, so a failed refresh leaves the working copy intact.
+    results = install_profile_set(app_data, (latest,))
+    return results[0] if results else None
 
 
 def _read_metadata(app_data: Path, handler: str) -> dict[str, Any]:
@@ -628,7 +631,11 @@ def install_profile_release(
             message=f"Ghostblood could not stage the profile update: {exc}",
         )
     staged = Path(staged_name)
+    # Only an activated update may touch ``final``. Everything before
+    # activation (download, checksum, size, version probe, backup) leaves the
+    # working executable exactly as it was.
     backup_created = False
+    activated = False
     try:
         if not normalize_digest(release.sha256):
             raise ChecksumUnavailable(
@@ -676,6 +683,7 @@ def install_profile_release(
             os.replace(final, previous)
             backup_created = True
         os.replace(staged, final)
+        activated = True
 
         active_version = probe_profile_executable(final, timeout=20.0)
         if not active_version:
@@ -691,12 +699,17 @@ def install_profile_release(
         )
     except Exception as exc:
         try:
-            if final.exists() and backup_created:
-                final.unlink(missing_ok=True)
-            if backup_created and previous.exists():
+            if activated:
+                # The staged file replaced ``final`` and then failed its
+                # activation check (or metadata could not be written).
+                if backup_created and previous.exists():
+                    os.replace(previous, final)
+                else:
+                    # First install: nothing older to restore.
+                    final.unlink(missing_ok=True)
+            elif backup_created and previous.exists() and not final.exists():
+                # The backup move happened but activation did not.
                 os.replace(previous, final)
-            elif not backup_created:
-                final.unlink(missing_ok=True)
         except OSError:
             pass
         return ProfileInstallResult(
@@ -730,6 +743,209 @@ class ProfileUpdateCheckWorker(QThread):
         self.completed.emit(snapshots)
 
 
+def _rolled_back_results(
+releases: tuple[ProfileRelease, ...],
+results: list[ProfileInstallResult],
+    *,
+    failure_message: str,
+) -> tuple[ProfileInstallResult, ...]:
+    by_handler = {item.handler: item for item in results}
+    rolled_back: list[ProfileInstallResult] = []
+    for release in releases:
+        current = by_handler.get(release.handler)
+        if current is not None and not current.success:
+            message = f"{current.message} No selected profile changes were kept."
+        elif current is not None:
+            message = (
+                f"{release.handler} was updated successfully, but the selected profile "
+                f"update set was rolled back because {failure_message}"
+            )
+        else:
+            message = (
+                f"{release.handler} was not installed because the selected profile "
+                f"update set was rolled back because {failure_message}"
+            )
+        rolled_back.append(
+            ProfileInstallResult(
+                handler=release.handler,
+                channel=release.channel,
+                version="",
+                success=False,
+                message=message,
+            )
+        )
+    return tuple(rolled_back)
+
+
+def install_profile_set(
+    app_data: Path,
+    releases: tuple[ProfileRelease, ...],
+    *,
+    progress_callback: Callable[["ProfileInstallProgress"], None] | None = None,
+) -> tuple[ProfileInstallResult, ...]:
+    """Install one or more profile releases under a single update transaction.
+
+    Every caller (the Settings update worker and the automatic bundled-profile
+    refresh) goes through here, so a failure anywhere rolls the executables,
+    metadata and registry back together and the Last Known Good copy is kept.
+    """
+    app_data = Path(app_data)
+    releases = tuple(releases)
+
+    def emit_progress(value) -> None:
+        if progress_callback is not None:
+            progress_callback(value)
+
+    sizes = [max(0, int(item.size_bytes)) for item in releases]
+    for index, release in enumerate(releases):
+        if sizes[index] <= 0:
+            sizes[index] = _remote_content_length(release.download_url)
+
+    registry = app_data / "profiles" / "profiles.json"
+    transaction_targets: list[Path] = [registry]
+    known_good_targets: list[Path] = []
+    preexisting_verified: set[str] = set()
+    for release in releases:
+        executable = profile_executable_path(app_data, release.handler)
+        metadata = profile_metadata_path(app_data, release.handler)
+        transaction_targets.extend((executable, metadata))
+        state = installed_profile_state(app_data, release.handler)
+        if executable.is_file() and state.compatible:
+            preexisting_verified.add(release.handler)
+            known_good_targets.append(executable)
+            if metadata.is_file():
+                known_good_targets.append(metadata)
+
+    if known_good_targets:
+        try:
+            publish_last_known_good(
+                app_data,
+                known_good_targets,
+                label="profiles-before-update",
+            )
+        except Exception as exc:
+            failures = tuple(
+                ProfileInstallResult(
+                    handler=release.handler,
+                    channel=release.channel,
+                    version="",
+                    success=False,
+                    message=f"Ghostblood could not preserve Last Known Good profile state: {exc}",
+                )
+                for release in releases
+            )
+            return failures
+
+    transaction = UpdateTransaction(
+        app_data,
+        transaction_targets,
+        label="profile-update-set",
+    )
+    try:
+        transaction.begin()
+    except Exception as exc:
+        failures = tuple(
+            ProfileInstallResult(
+                handler=release.handler,
+                channel=release.channel,
+                version="",
+                success=False,
+                message=f"Ghostblood could not prepare transactional profile rollback: {exc}",
+            )
+            for release in releases
+        )
+        return failures
+
+    results: list[ProfileInstallResult] = []
+    failure_message = ""
+    try:
+        for index, release in enumerate(releases):
+            def report(stage: str, downloaded: int, total: int, *, slot=index, item=release) -> None:
+                measured_total = max(0, int(total))
+                if measured_total > 0 and sizes[slot] <= 0:
+                    sizes[slot] = measured_total
+                all_known = bool(sizes) and all(size > 0 for size in sizes)
+                overall_total = sum(sizes) if all_known else 0
+                prior = sum(sizes[:slot]) if all(size > 0 for size in sizes[:slot]) else 0
+                overall_downloaded = prior + max(0, int(downloaded))
+                if overall_total > 0:
+                    overall_downloaded = min(overall_downloaded, overall_total)
+                emit_progress(
+                    ProfileInstallProgress(
+                        handler=item.handler,
+                        channel=item.channel,
+                        channel_label=item.channel_label,
+                        stage=str(stage),
+                        downloaded_bytes=max(0, int(downloaded)),
+                        total_bytes=max(0, int(measured_total or sizes[slot])),
+                        overall_downloaded_bytes=max(0, int(overall_downloaded)),
+                        overall_total_bytes=max(0, int(overall_total)),
+                    )
+                )
+
+            result = install_profile_release(
+                app_data,
+                release,
+                expected_size=sizes[index],
+                progress_callback=report,
+            )
+            results.append(result)
+            if not result.success:
+                failure_message = result.message or f"{release.handler} could not be installed."
+                break
+
+        if not failure_message:
+            try:
+                store = ProfileStore(registry)
+                for release in releases:
+                    store.ensure_handler(release.handler)
+            except Exception as exc:
+                failure_message = f"the profile registry could not be committed: {exc}"
+
+        if failure_message:
+            try:
+                transaction.rollback()
+            except Exception as exc:
+                failure_message = f"{failure_message}; rollback also failed: {exc}"
+            return _rolled_back_results(releases, results, failure_message=failure_message)
+
+        transaction.commit()
+
+        # New profiles have no older executable to preserve. Once verified,
+        # seed their current executable and metadata as the first LKG copy.
+        first_good: list[Path] = []
+        for release in releases:
+            if release.handler in preexisting_verified:
+                continue
+            executable = profile_executable_path(app_data, release.handler)
+            metadata = profile_metadata_path(app_data, release.handler)
+            state = installed_profile_state(app_data, release.handler)
+            if executable.is_file() and state.compatible:
+                first_good.append(executable)
+                if metadata.is_file():
+                    first_good.append(metadata)
+        if first_good:
+            try:
+                publish_last_known_good(
+                    app_data,
+                    first_good,
+                    label="profile-first-verified-install",
+                )
+            except OSError:
+                # No previous verified executable exists for a first
+                # install. Keep the committed profile active; its next
+                # update will capture it before any replacement occurs.
+                pass
+        return tuple(results)
+    except Exception as exc:
+        if transaction.active:
+            try:
+                transaction.rollback()
+            except Exception as rollback_exc:
+                exc = RuntimeError(f"{exc}; rollback also failed: {rollback_exc}")
+        return _rolled_back_results(releases, results, failure_message=str(exc))
+
+
 class ProfileUpdateInstallWorker(QThread):
     completed = Signal(object)
     progress = Signal(object)
@@ -739,192 +955,11 @@ class ProfileUpdateInstallWorker(QThread):
         self.app_data = Path(app_data)
         self.releases = tuple(releases)
 
-    def _rolled_back_results(
-        self,
-        results: list[ProfileInstallResult],
-        *,
-        failure_message: str,
-    ) -> tuple[ProfileInstallResult, ...]:
-        by_handler = {item.handler: item for item in results}
-        rolled_back: list[ProfileInstallResult] = []
-        for release in self.releases:
-            current = by_handler.get(release.handler)
-            if current is not None and not current.success:
-                message = f"{current.message} No selected profile changes were kept."
-            elif current is not None:
-                message = (
-                    f"{release.handler} was updated successfully, but the selected profile "
-                    f"update set was rolled back because {failure_message}"
-                )
-            else:
-                message = (
-                    f"{release.handler} was not installed because the selected profile "
-                    f"update set was rolled back because {failure_message}"
-                )
-            rolled_back.append(
-                ProfileInstallResult(
-                    handler=release.handler,
-                    channel=release.channel,
-                    version="",
-                    success=False,
-                    message=message,
-                )
-            )
-        return tuple(rolled_back)
-
     def run(self) -> None:
-        sizes = [max(0, int(item.size_bytes)) for item in self.releases]
-        for index, release in enumerate(self.releases):
-            if sizes[index] <= 0:
-                sizes[index] = _remote_content_length(release.download_url)
-
-        registry = self.app_data / "profiles" / "profiles.json"
-        transaction_targets: list[Path] = [registry]
-        known_good_targets: list[Path] = []
-        preexisting_verified: set[str] = set()
-        for release in self.releases:
-            executable = profile_executable_path(self.app_data, release.handler)
-            metadata = profile_metadata_path(self.app_data, release.handler)
-            transaction_targets.extend((executable, metadata))
-            state = installed_profile_state(self.app_data, release.handler)
-            if executable.is_file() and state.compatible:
-                preexisting_verified.add(release.handler)
-                known_good_targets.append(executable)
-                if metadata.is_file():
-                    known_good_targets.append(metadata)
-
-        if known_good_targets:
-            try:
-                publish_last_known_good(
-                    self.app_data,
-                    known_good_targets,
-                    label="profiles-before-update",
-                )
-            except Exception as exc:
-                failures = tuple(
-                    ProfileInstallResult(
-                        handler=release.handler,
-                        channel=release.channel,
-                        version="",
-                        success=False,
-                        message=f"Ghostblood could not preserve Last Known Good profile state: {exc}",
-                    )
-                    for release in self.releases
-                )
-                self.completed.emit(failures)
-                return
-
-        transaction = UpdateTransaction(
-            self.app_data,
-            transaction_targets,
-            label="profile-update-set",
-        )
         try:
-            transaction.begin()
-        except Exception as exc:
-            failures = tuple(
-                ProfileInstallResult(
-                    handler=release.handler,
-                    channel=release.channel,
-                    version="",
-                    success=False,
-                    message=f"Ghostblood could not prepare transactional profile rollback: {exc}",
-                )
-                for release in self.releases
+            results = install_profile_set(
+                self.app_data, self.releases, progress_callback=self.progress.emit
             )
-            self.completed.emit(failures)
-            return
-
-        results: list[ProfileInstallResult] = []
-        failure_message = ""
-        try:
-            for index, release in enumerate(self.releases):
-                def report(stage: str, downloaded: int, total: int, *, slot=index, item=release) -> None:
-                    measured_total = max(0, int(total))
-                    if measured_total > 0 and sizes[slot] <= 0:
-                        sizes[slot] = measured_total
-                    all_known = bool(sizes) and all(size > 0 for size in sizes)
-                    overall_total = sum(sizes) if all_known else 0
-                    prior = sum(sizes[:slot]) if all(size > 0 for size in sizes[:slot]) else 0
-                    overall_downloaded = prior + max(0, int(downloaded))
-                    if overall_total > 0:
-                        overall_downloaded = min(overall_downloaded, overall_total)
-                    self.progress.emit(
-                        ProfileInstallProgress(
-                            handler=item.handler,
-                            channel=item.channel,
-                            channel_label=item.channel_label,
-                            stage=str(stage),
-                            downloaded_bytes=max(0, int(downloaded)),
-                            total_bytes=max(0, int(measured_total or sizes[slot])),
-                            overall_downloaded_bytes=max(0, int(overall_downloaded)),
-                            overall_total_bytes=max(0, int(overall_total)),
-                        )
-                    )
-
-                result = install_profile_release(
-                    self.app_data,
-                    release,
-                    expected_size=sizes[index],
-                    progress_callback=report,
-                )
-                results.append(result)
-                if not result.success:
-                    failure_message = result.message or f"{release.handler} could not be installed."
-                    break
-
-            if not failure_message:
-                try:
-                    store = ProfileStore(registry)
-                    for release in self.releases:
-                        store.ensure_handler(release.handler)
-                except Exception as exc:
-                    failure_message = f"the profile registry could not be committed: {exc}"
-
-            if failure_message:
-                try:
-                    transaction.rollback()
-                except Exception as exc:
-                    failure_message = f"{failure_message}; rollback also failed: {exc}"
-                self.completed.emit(
-                    self._rolled_back_results(results, failure_message=failure_message)
-                )
-                return
-
-            transaction.commit()
-
-            # New profiles have no older executable to preserve. Once verified,
-            # seed their current executable and metadata as the first LKG copy.
-            first_good: list[Path] = []
-            for release in self.releases:
-                if release.handler in preexisting_verified:
-                    continue
-                executable = profile_executable_path(self.app_data, release.handler)
-                metadata = profile_metadata_path(self.app_data, release.handler)
-                state = installed_profile_state(self.app_data, release.handler)
-                if executable.is_file() and state.compatible:
-                    first_good.append(executable)
-                    if metadata.is_file():
-                        first_good.append(metadata)
-            if first_good:
-                try:
-                    publish_last_known_good(
-                        self.app_data,
-                        first_good,
-                        label="profile-first-verified-install",
-                    )
-                except OSError:
-                    # No previous verified executable exists for a first
-                    # install. Keep the committed profile active; its next
-                    # update will capture it before any replacement occurs.
-                    pass
-            self.completed.emit(tuple(results))
-        except Exception as exc:
-            if transaction.active:
-                try:
-                    transaction.rollback()
-                except Exception as rollback_exc:
-                    exc = RuntimeError(f"{exc}; rollback also failed: {rollback_exc}")
-            self.completed.emit(
-                self._rolled_back_results(results, failure_message=str(exc))
-            )
+        except Exception as exc:  # always deliver a terminal result
+            results = _rolled_back_results(self.releases, [], failure_message=str(exc))
+        self.completed.emit(results)
