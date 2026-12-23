@@ -98,8 +98,9 @@ jobs:
           $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLower()
           $tag = "windows-build-latest"
           $notes = "Unsigned test build from commit ${{ github.sha }} (run ${{ github.run_id }}). Tests: ${{ steps.tests.outcome }}. SHA-256 of the zip: $hash. Unzip, then run 'Ghostblood Reliquary.exe' inside the folder."
-          gh release view $tag 2>$null | Out-Null
-          if ($LASTEXITCODE -ne 0) {
+          # A draft has no git tag yet, so look it up in the release list.
+          $existing = gh api "repos/${{ github.repository }}/releases?per_page=100" --jq ".[] | select(.draft and .tag_name == \"$tag\") | .id"
+          if (-not $existing) {
             gh release create $tag --draft --target "${{ github.sha }}" --title "Windows build (latest, unsigned)" --notes $notes
           } else {
             gh release edit $tag --draft=true --notes $notes
