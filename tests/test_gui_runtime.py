@@ -1260,6 +1260,7 @@ class GuiRuntimeTests(unittest.TestCase):
             "Simultaneous Downloads",
             "Validate Downloads",
             "Start in Minimized Mode",
+            "Stricter Task Coordination (Experimental)",
             "Check for Updates",
         )
         self.assertEqual(
@@ -1272,6 +1273,8 @@ class GuiRuntimeTests(unittest.TestCase):
 
         self.assertFalse(preferences.check_updates_toggle.isChecked())
         self.assertFalse(preferences.check_updates_toggle.isEnabled())
+        # Plan 4.7: the stricter coordination switch is off by default.
+        self.assertFalse(preferences.strict_coordination_toggle.isChecked())
         self.assertFalse(self.settings.value("updates/auto_check", True, type=bool))
 
         self.assertTrue(preferences.folder_behavior.toggle.isHidden())

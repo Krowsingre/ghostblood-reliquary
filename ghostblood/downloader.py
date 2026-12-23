@@ -42,6 +42,7 @@ from .execution_plan import (
 )
 from .download_queue import QueueItem
 from .profiles import DownloadProfile, ProfileStore
+from .atomic_write import write_text_atomic
 from .capabilities import with_runtime_hint
 from .failure_evidence import primary_error, redact
 from .runtime_tools import (
@@ -2456,9 +2457,7 @@ def _append_history_records_unlocked(history_file: Path, section: str, records: 
     if section not in data:
         raise ValueError(f"Unknown history section: {section}")
     data[section].extend(records)
-    temporary = history_file.with_name(history_file.name + f".{uuid.uuid4().hex}.tmp")
-    temporary.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    temporary.replace(history_file)
+    write_text_atomic(history_file, json.dumps(data, indent=2, ensure_ascii=False) + "\n")  # GB-027
 
 
 def _update_completed_history_output_unlocked(

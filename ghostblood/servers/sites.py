@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import threading
 import uuid
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from ..atomic_write import set_aside_corrupt, write_text_atomic
 from .base import RemoteError, RemoteSession
 from .trust import TrustStore
 
@@ -29,11 +31,16 @@ class SiteStore:
 
     def __init__(self, path: Path) -> None:
         self._path = Path(path)
+        self._lock = threading.RLock()  # GB-027: the whole read-modify-write
 
-    def list(self) -> list[SavedSite]:
+    def list(self, *, for_write: bool = False) -> list[SavedSite]:
         try:
             raw = json.loads(self._path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return []
         except (OSError, ValueError):
+            if for_write:
+                set_aside_corrupt(self._path)
             return []
         sites = []
         for item in raw if isinstance(raw, list) else []:
@@ -54,18 +61,19 @@ class SiteStore:
             site.id = uuid.uuid4().hex
         if not site.port:
             site.port = PROTOCOLS[site.protocol]
-        sites = [s for s in self.list() if s.id != site.id] + [site]
-        self._write(sites)
+        with self._lock:
+            sites = [s for s in self.list(for_write=True) if s.id != site.id] + [site]
+            self._write(sites)
         return site
 
     def remove(self, site_id: str) -> None:
-        self._write([s for s in self.list() if s.id != site_id])
+        with self._lock:
+            self._write([s for s in self.list(for_write=True) if s.id != site_id])
         PasswordVault.forget(site_id)
 
     def _write(self, sites: list[SavedSite]) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
         data = [asdict(s) for s in sorted(sites, key=lambda s: s.name.casefold())]
-        self._path.write_text(json.dumps(data, indent=1), encoding="utf-8")
+        write_text_atomic(self._path, json.dumps(data, indent=1))
 
 
 class PasswordVault:

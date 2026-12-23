@@ -77,3 +77,23 @@ class NoDenoGateTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FeatureStatusTests(unittest.TestCase):
+    """GB-029: one place answers whether a feature can run."""
+
+    def test_answers(self) -> None:
+        from ghostblood.capabilities import feature_status
+
+        only_ytdlp = lambda name: name if name == "yt-dlp" else None  # noqa: E731
+        self.assertEqual(feature_status("download", only_ytdlp), (True, ""))
+        ok, why = feature_status("preview", only_ytdlp)
+        self.assertFalse(ok)
+        self.assertIn("FFmpeg", why)
+        ok, why = feature_status("javascript", only_ytdlp)
+        self.assertFalse(ok)
+        self.assertEqual(why, JS_RUNTIME_MESSAGE)
+        ok, _ = feature_status("audio-extraction", lambda n: n if n != "ffprobe" else None)
+        self.assertFalse(ok)
+        with self.assertRaises(KeyError):
+            feature_status("nonsense", only_ytdlp)

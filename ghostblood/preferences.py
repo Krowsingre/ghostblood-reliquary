@@ -879,6 +879,23 @@ class PreferencesPage(ScrollSidebarPage):
         )
         self.start_minimized_toggle.toggled.connect(self._start_minimized_toggled)
 
+        # Plan 4.7 / GB-028: opt-in, off by default. Takes effect the next time
+        # no task is running.
+        self.strict_coordination_row = MinimalPreferenceRow(
+            "Stricter Task Coordination (Experimental)",
+            "Stops conflicting tasks from overlapping; some actions may wait or refuse to start.",
+            self.general_container,
+        )
+        self.strict_coordination_toggle = self.strict_coordination_row.toggle
+        self.strict_coordination_row.setToolTip(
+            "Stops conflicting tasks from overlapping; some actions may wait or refuse to start. "
+            "A change takes effect the next time no task is running."
+        )
+        self.strict_coordination_toggle.setChecked(
+            self.settings.value("advanced/strict_coordination", False, type=bool)
+        )
+        self.strict_coordination_toggle.toggled.connect(self._strict_coordination_toggled)
+
         self.check_updates_row = MinimalPreferenceRow(
             "Check for Updates",
             "",
@@ -935,6 +952,7 @@ class PreferencesPage(ScrollSidebarPage):
             self.parallel_row,
             self.validate_downloads_row,
             self.start_minimized_row,
+            self.strict_coordination_row,
             self.check_updates_row,
         )
         self.interface_scale_panel = QWidget(self.general_container)
@@ -1370,6 +1388,9 @@ class PreferencesPage(ScrollSidebarPage):
     def _start_minimized_toggled(self, checked: bool) -> None:
         self._set_bool_setting("startup/start_minimized", checked)
 
+    def _strict_coordination_toggled(self, checked: bool) -> None:
+        self._set_bool_setting("advanced/strict_coordination", checked)
+
 
     def _sync_controls_from_settings(self) -> None:
         self._syncing_preferences = True
@@ -1386,6 +1407,9 @@ class PreferencesPage(ScrollSidebarPage):
             )
             self.start_minimized_toggle.setChecked(
                 self.settings.value("startup/start_minimized", False, type=bool)
+            )
+            self.strict_coordination_toggle.setChecked(
+                self.settings.value("advanced/strict_coordination", False, type=bool)
             )
             self.settings.setValue("updates/auto_check", False)
             self.check_updates_toggle.setChecked(False)

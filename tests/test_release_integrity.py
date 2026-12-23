@@ -61,7 +61,7 @@ class ReleaseIntegrityTests(unittest.TestCase):
                 "test_download_location_plan.py",
                 "test_download_pipeline_reliability.py",
                 "test_download_queue.py",
-                "test_transfer_safety.py", "test_server_publish.py", "test_nearby_approval.py", "test_optional_deno.py", "test_resume_disposition.py", "test_failure_evidence.py", "test_gallery_dl_isolation.py", "test_dynamic_media_types.py", "test_sign_in_scope.py", "test_server_sessions.py", "test_cancel_responsiveness.py", "test_queue_cancel.py", "test_preview_session.py", "test_tool_download_quit.py", "test_background_tool_refresh.py",
+                "test_transfer_safety.py", "test_server_publish.py", "test_nearby_approval.py", "test_optional_deno.py", "test_resume_disposition.py", "test_failure_evidence.py", "test_gallery_dl_isolation.py", "test_dynamic_media_types.py", "test_sign_in_scope.py", "test_server_sessions.py", "test_cancel_responsiveness.py", "test_queue_cancel.py", "test_preview_session.py", "test_tool_download_quit.py", "test_background_tool_refresh.py", "test_state_files.py", "test_operation_registry.py",
                 "test_runtime_update_rollback.py",
                 "test_runtime_recovery.py",
                 "test_compatibility_fixtures.py",

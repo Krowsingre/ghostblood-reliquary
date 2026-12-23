@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import tool_downloads
+from .operation_registry import PREVIEW_SET, TOOL_REPLACE_SET
 from .acceleration import ACCELERATION_LEVELS
 from .config import APP_NAME, APP_VERSION, WINDOW
 from .pages import ApplicationConfirmationExtender, HomePage
@@ -994,6 +995,15 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         self._update_quit_timer = timer
         timer.start()
 
+    def _tool_replacement_allowed(self) -> bool:
+        """With Stricter Task Coordination on, a tool is replaced only while no
+        other task holds the runtime. The updates themselves keep their own
+        guards (GB-007) in both modes."""
+        if not self._own("tool-replace-check", TOOL_REPLACE_SET):
+            return False
+        self._disown("tool-replace-check")
+        return True
+
     def start_background_tool_refresh(self) -> bool:
         """GB-022: after a first install from the bundled yt-dlp, look for a newer
         one in the background once Home is showing. Never while something is
@@ -1185,7 +1195,7 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
     def _begin_profile_update_check(self) -> None:
         if self._runtime_recovery_blocks_update():
             return
-        if self._operation_active():
+        if self._operation_active() or not self._tool_replacement_allowed():
             self._show_profile_update_notice(
                 "Profile update unavailable",
                 "Finish the active media operation before checking profile updates.",
@@ -1264,7 +1274,7 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
     def _install_single_tool(self, key: str) -> None:
         if self._runtime_recovery_blocks_update():
             return
-        if self._operation_active() or self._profile_update_active():
+        if self._operation_active() or self._profile_update_active() or not self._tool_replacement_allowed():
             self._show_profile_update_notice(
                 "Install unavailable",
                 "Finish the active operation before installing a tool.",
@@ -2042,6 +2052,14 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         resolver.failed.connect(lambda msg, t=token: self._preview_failed(msg, t))
         resolver.finished.connect(lambda current=resolver: self._preview_resolver_finished(current))
         resolver.finished.connect(resolver.deleteLater)
+        owner = f"preview-{id(resolver)}"
+        if not self._own(owner, PREVIEW_SET):
+            resolver.deleteLater()
+            page.set_progress_text(  # type: ignore[attr-defined]
+                "Another task is using what Preview needs (Stricter Task Coordination is on)."
+            )
+            return
+        resolver.finished.connect(lambda owner=owner: self._disown(owner))
         self.preview_worker = resolver
         resolver.start()
 

@@ -14,6 +14,7 @@ from typing import Any, Callable
 from PySide6.QtCore import QThread, Signal
 
 from . import tool_downloads
+from .atomic_write import write_text_atomic
 from .release_checksums import (
     ChecksumUnavailable,
     checksum_from_release_assets,
@@ -573,7 +574,6 @@ def _write_metadata(app_data: Path, release: ProfileRelease, program_version: st
     directory = profile_runtime_dir(app_data, release.handler)
     directory.mkdir(parents=True, exist_ok=True)
     path = profile_metadata_path(app_data, release.handler)
-    temporary = path.with_suffix(".tmp")
     payload = {
         "handler": release.handler,
         "channel": release.channel,
@@ -584,8 +584,7 @@ def _write_metadata(app_data: Path, release: ProfileRelease, program_version: st
         "minimum_compatible_version": dependency_contract(release.handler).minimum_version,
         "download_url": release.download_url,
     }
-    temporary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    temporary.replace(path)
+    write_text_atomic(path, json.dumps(payload, indent=2) + "\n")  # GB-027
 
 
 def install_profile_release(

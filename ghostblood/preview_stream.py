@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from PySide6.QtCore import QThread, Signal
 
+from .capabilities import feature_status
 from .downloader import _discover_dynamic_media, _format_selector, _gallery_resolved_media
 from .profiles import DownloadProfile, ProfileStore
 from .runtime_tools import sandbox_ready_which as sandbox_which, ytdlp_runtime_args
@@ -471,8 +472,9 @@ class PreviewStreamProxy:
         return f"http://{host}:{port}/{self._token}/preview.ts"
 
     def start(self) -> str:
-        if sandbox_which("ffmpeg") is None:
-            raise RuntimeError("Streaming Preview needs Ghostblood's FFmpeg. Install it from the tools setup.")
+        ready, reason = feature_status("preview", sandbox_which)
+        if not ready:
+            raise RuntimeError(reason)
         proxy = self
 
         class Handler(BaseHTTPRequestHandler):

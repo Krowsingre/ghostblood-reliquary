@@ -42,4 +42,30 @@ def with_runtime_hint(message: str, *, deno_available: bool) -> str:
     return f"{hint}\n\n{message}" if message else hint
 
 
-__all__ = ["JS_RUNTIME_MESSAGE", "javascript_runtime_hint", "needs_javascript_runtime", "with_runtime_hint"]
+# GB-029: one answer to "can feature F run, and if not, why".
+_FEATURE_NEEDS: dict[str, tuple[tuple[str, ...], str]] = {
+    "download": (("yt-dlp",), "Ghostblood's yt-dlp is missing. Open Maintenance > Tools to repair it."),
+    "inspect": (("yt-dlp",), "Ghostblood's yt-dlp is missing. Open Maintenance > Tools to repair it."),
+    "gallery": (("gallery-dl",), "gallery-dl is an optional tool: install it from Maintenance > Tools."),
+    "preview": (("ffmpeg",), "Streaming Preview needs FFmpeg, an optional tool: install it from Maintenance > Tools."),
+    "audio-extraction": (("ffmpeg", "ffprobe"),
+                         "Saving audio needs FFmpeg, an optional tool: install it from Maintenance > Tools."),
+    "merge": (("ffmpeg",), "Joining separate video and audio needs FFmpeg, an optional tool."),
+    "verify": (("ffprobe",), "Checking finished files needs FFprobe (part of FFmpeg), an optional tool."),
+    "javascript": (("deno",), JS_RUNTIME_MESSAGE),
+}
+
+
+def feature_status(feature: str, which=None) -> tuple[bool, str]:
+    """(True, "") when ``feature`` can run now, else (False, the reason to show)."""
+    if which is None:
+        from .runtime_tools import sandbox_ready_which as which
+    needs = _FEATURE_NEEDS.get(feature)
+    if needs is None:
+        raise KeyError(feature)
+    programs, reason = needs
+    missing = [p for p in programs if which(p) is None]
+    return (not missing, "" if not missing else reason)
+
+
+__all__ = ["JS_RUNTIME_MESSAGE", "feature_status", "javascript_runtime_hint", "needs_javascript_runtime", "with_runtime_hint"]
