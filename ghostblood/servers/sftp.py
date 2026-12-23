@@ -106,7 +106,8 @@ class SftpSession(RemoteSession):
 
     def size(self, path: str) -> int | None:
         try:
-            return int(self._client().stat(path).st_size or 0)
+            size = self._client().stat(path).st_size
+            return None if size is None else int(size)
         except (OSError, paramiko.SSHException):
             return None
 
@@ -128,10 +129,11 @@ class SftpSession(RemoteSession):
                  cancel: threading.Event | None = None, resume: bool = True) -> None:
         local = Path(local)
         local.parent.mkdir(parents=True, exist_ok=True)
-        total = self.size(remote) or 0
+        known = self.size(remote)  # None: unknown, 0: a genuinely empty file
+        total = known or 0
         existing = local.stat().st_size if resume and local.exists() else 0
-        if total and existing > total:
-            existing = 0
+        if known is not None and existing > known:
+            existing = 0  # bigger than the server file (an empty one included): start again
         done = existing
         try:
             with self._client().open(remote, "rb") as source, local.open("ab" if existing else "wb") as out:

@@ -126,9 +126,18 @@ class FtpSession(RemoteSession):
         return sorted(entries, key=lambda e: (not e.is_dir, e.name.casefold()))
 
     def size(self, path: str) -> int | None:
+        """The file's size in bytes, or None when the server cannot say.
+
+        SIZE depends on the transfer type, and every folder listing (LIST, MLSD)
+        leaves the connection in text mode (ftplib's retrlines sends TYPE A), so
+        binary mode is set again first: some servers refuse SIZE in text mode and
+        others report the size after line-ending conversion.
+        """
         try:
-            return self._conn().size(path)
-        except (OSError, ftplib.Error, EOFError):
+            ftp = self._conn()
+            ftp.voidcmd("TYPE I")
+            return ftp.size(path)
+        except (OSError, ftplib.Error, EOFError, ValueError):
             return None
 
     def mkdir(self, path: str) -> None:
@@ -153,16 +162,18 @@ class FtpSession(RemoteSession):
     def download(self, remote: str, local: Path, progress: Progress | None = None,
                  cancel: threading.Event | None = None, resume: bool = True) -> None:
         ftp = self._conn()
-        total = self.size(remote) or 0
+        known = self.size(remote)  # None: unknown, 0: a genuinely empty file
+        total = known or 0
         local = Path(local)
         local.parent.mkdir(parents=True, exist_ok=True)
-        existing = local.stat().st_size if resume and local.exists() else 0
-        if total and existing > total:
-            existing = 0
-        if total and existing == total:
+        has_partial = resume and local.exists()
+        existing = local.stat().st_size if has_partial else 0
+        if known is not None and has_partial and existing == known:
             if progress:
                 progress(total, total)
             return
+        if known is not None and existing > known:
+            existing = 0  # bigger than the server file (an empty one included): start again
         for rest in ([existing, 0] if existing else [0]):
             done = rest
             try:
