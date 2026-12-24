@@ -1,0 +1,73 @@
+name: Windows build and release
+
+# Builds the Windows folder app on every pull request and push to main.
+# On main it also publishes the version as a GitHub release with the zip and a
+# signed latest.json, which is where Update on Startup looks. Publishing stays
+# off until the repository variable PUBLISH_UPDATES is set to true and the
+# secret GHOSTBLOOD_UPDATE_SIGNING_KEY exists. A version that is already
+# released is skipped, so bump ghostblood/version.py to ship an update.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build requirements
+        run: python -m pip install -r requirements-build.txt
+
+      - name: Clean generated files
+        run: python tools/clean_generated.py
+
+      - name: Fetch the bundled yt-dlp
+        run: python tools/fetch_bundled_ytdlp.py
+
+      - name: Put the update key into the build
+        env:
+          GHOSTBLOOD_UPDATE_SIGNING_KEY: ${{ secrets.GHOSTBLOOD_UPDATE_SIGNING_KEY }}
+        run: python tools/release_update.py write-key
+
+      - name: Build with PyInstaller
+        run: python -m PyInstaller --noconfirm --clean ghostblood.spec
+
+      - name: Verify the release folder
+        run: python tools/verify_release.py "dist\Ghostblood Reliquary"
+
+      - name: Package the zip and latest.json
+        env:
+          GHOSTBLOOD_UPDATE_SIGNING_KEY: ${{ secrets.GHOSTBLOOD_UPDATE_SIGNING_KEY }}
+        run: python tools/release_update.py package "dist/Ghostblood Reliquary" release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ghostblood-windows
+          path: release/
+          if-no-files-found: error
+
+      - name: Publish the update
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PUBLISH_UPDATES == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HAS_KEY: ${{ secrets.GHOSTBLOOD_UPDATE_SIGNING_KEY != '' }}
+        run: |
+          if ($env:HAS_KEY -ne 'true') { Write-Host "No signing key: not publishing."; exit 0 }
+          $version = (Get-Content release/latest.json -Raw | ConvertFrom-Json).version
+          $tag = "v$version"
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) { Write-Host "$tag is already published."; exit 0 }
+          $zip = Get-ChildItem release/*.zip | Select-Object -First 1
+          gh release create $tag $zip.FullName release/latest.json --title "Ghostblood Reliquary $version" --notes "Ghostblood Reliquary $version" --latest
