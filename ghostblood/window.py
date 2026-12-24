@@ -130,6 +130,31 @@ class AppUpdateWorker(QThread):
         self.finished_result.emit(version)
 
 
+class ManualAppUpdateWorker(QThread):
+    """Check for Updates in Preferences: check now and stage a newer version."""
+
+    finished_result = Signal(str, str)
+
+    def __init__(self, app_data: Path, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._app_data = Path(app_data)
+        self._stop = False
+        self.error = ""
+
+    def stop(self) -> None:
+        self._stop = True
+
+    def run(self) -> None:
+        from . import app_update
+
+        try:
+            outcome, version = app_update.manual_check(self._app_data, lambda: self._stop)
+        except Exception as exc:  # network, disk or a bad release
+            self.error = str(exc) or exc.__class__.__name__
+            outcome, version = "failed", ""
+        self.finished_result.emit(outcome, version)
+
+
 class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
     def __init__(
         self,
@@ -233,10 +258,15 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         self._unlock_mask = self._restored_unlock_mask()
 
         self.setWindowTitle(f"{APP_NAME} {APP_VERSION}")
+        # Minimize and Maximize hints tell Windows the window may be minimized
+        # and maximized (Win+Up, the taskbar), though Ghostblood draws its own
+        # buttons; frameless means Windows draws none.
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.Window
             | Qt.WindowType.CustomizeWindowHint
+            | Qt.WindowType.WindowMinimizeButtonHint
+            | Qt.WindowType.WindowMaximizeButtonHint
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
@@ -342,6 +372,8 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         }
         report_startup(97)
         self.pages["preferences"].tool_status_requested.connect(self._refresh_tool_status)  # type: ignore[attr-defined]
+        self.pages["preferences"].app_update_check_requested.connect(self.check_for_app_update)  # type: ignore[attr-defined]
+        self.pages["preferences"].app_update_install_requested.connect(self.install_staged_app_update)  # type: ignore[attr-defined]
         self.pages["home"].configure_visual_assets(self.paths.packaged_data)  # type: ignore[attr-defined]
         self.pages["home"].mini_music_player.error_message.connect(self._show_music_error)  # type: ignore[attr-defined]
         self.pages["home"].password_submitted.connect(self._handle_password_submission)  # type: ignore[attr-defined]
@@ -1077,6 +1109,52 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
                 # alive outside the window so Qt never destroys a running thread.
                 worker.setParent(None)
                 _ORPHANED_UPDATE_WORKERS.append(worker)
+
+    def check_for_app_update(self) -> bool:
+        """Check for Updates in Preferences."""
+        if getattr(self, "_manual_update_worker", None) is not None:
+            return False
+        self.pages["preferences"].set_app_update_state("checking")  # type: ignore[attr-defined]
+        worker = ManualAppUpdateWorker(self.paths.app_data, self)
+        worker.finished_result.connect(self._manual_app_update_finished)
+        self._manual_update_worker = worker
+        worker.start()
+        return True
+
+    def _manual_app_update_finished(self, outcome: str, version: str) -> None:
+        worker = getattr(self, "_manual_update_worker", None)
+        self._manual_update_worker = None
+        if worker is not None:
+            worker.wait(2000)
+            if worker.error:
+                self._append_message_log(f"Update check failed: {worker.error}")
+        if outcome == "staged":
+            self._append_message_log(f"Ghostblood {version} is ready to install.")
+        self.pages["preferences"].set_app_update_state(outcome, version)  # type: ignore[attr-defined]
+
+    def install_staged_app_update(self) -> None:
+        """Restart to Update: swap in the staged version now and start it."""
+        from . import app_update
+
+        if self._work_in_progress():
+            # Ask first; if the person confirms, the restart installs it.
+            self.settings.setValue(app_update.INSTALL_NOW_KEY, True)
+            self.settings.sync()
+            self._guard_quit_while_working("restart")
+            return
+        self.settings.sync()
+        try:
+            version = app_update.apply_staged_update(self.paths.app_data)
+        except Exception as exc:
+            self._append_message_log(f"Update could not start: {exc}")
+            version = None
+        if not version:
+            self.pages["preferences"].set_app_update_state("failed")  # type: ignore[attr-defined]
+            return
+        # The helper waits for this process to exit, swaps the folders and
+        # opens the new version.
+        self._quit_confirmed = True
+        QApplication.quit()
 
     def _app_update_finished(self, version: str) -> None:
         worker = getattr(self, "_app_update_worker", None)
@@ -1885,14 +1963,25 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
     # -- edge resizing ---------------------------------------------------------
     _RESIZE_CORNER = 16
 
+    def fills_screen(self) -> bool:
+        """Maximized, or reported as full screen.
+
+        Windows reports a frameless window that covers the whole monitor as
+        full screen, which is what a maximized Ghostblood is when the taskbar
+        is set to hide. Both are treated as maximized."""
+        return bool(
+            self.windowState()
+            & (Qt.WindowState.WindowMaximized | Qt.WindowState.WindowFullScreen)
+        )
+
     def _window_border(self) -> int:
         """Transparent margin around the frame; it is the resize grip."""
-        if self.isMaximized():
+        if self.fills_screen():
             return 0
         return WINDOW.resize_border
 
     def _resize_allowed(self) -> bool:
-        if self.isMaximized() or self.isFullScreen() or self.isMinimized():
+        if self.fills_screen() or self.isMinimized():
             return False
         launch = getattr(self, "launch_screen", None)
         try:
@@ -2333,7 +2422,7 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         self.frame.clearMask()
         # A maximized window fills the screen edge to edge, so it has square
         # corners like every other maximized window.
-        self.body.set_corner_radius(0 if self.isMaximized() else 14 * scale)
+        self.body.set_corner_radius(0 if self.fills_screen() else 14 * scale)
         preferences = self.pages.get("preferences") if hasattr(self, "pages") else None
         surface = getattr(preferences, "preferences_surface", None)
         if surface is not None:
@@ -2418,10 +2507,10 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         super().keyPressEvent(event)
 
     def changeEvent(self, event) -> None:
-        # Maximize is allowed like in any normal app. Full screen is kept for
-        # the media player and Preview, which open their own full-screen view.
-        if self.windowState() & Qt.WindowState.WindowFullScreen:
-            QTimer.singleShot(0, self._restore_from_forbidden_window_state)
+        # Maximize is allowed like in any normal app. A full-screen state is
+        # never undone here: Windows reports a maximized frameless window as
+        # full screen when the taskbar hides, and undoing it is what made
+        # Maximize snap straight back.
         if event.type() == QEvent.Type.WindowStateChange and hasattr(self, "pages"):
             self._layout_for_size()
             self.title_bar.sync_window_state()
@@ -2430,12 +2519,6 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         if hasattr(self, "navigation_panel") and minimized and self.navigation_panel.isVisible():
             self.navigation_panel.close_panel()
         super().changeEvent(event)
-
-    def _restore_from_forbidden_window_state(self) -> None:
-        if self.windowState() & Qt.WindowState.WindowMinimized:
-            return
-        self.setWindowState(Qt.WindowState.WindowNoState)
-        self._update_size_limits()
 
     def _install_mouse_tracking(self, widget: QWidget) -> None:
         widget.setMouseTracking(True)

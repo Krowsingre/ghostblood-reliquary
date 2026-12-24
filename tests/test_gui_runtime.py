@@ -2468,6 +2468,56 @@ class GuiRuntimeTests(unittest.TestCase):
         if window.isMaximized():
             self.assertEqual(surface.bottom_corner_radius(), 0)
 
+    def test_full_screen_report_counts_as_maximized_and_is_not_undone(self) -> None:
+        # Windows reports a maximized frameless window as full screen when the
+        # taskbar hides. Undoing that state made Maximize snap straight back.
+        window = self.build_window()
+        window.setWindowState(Qt.WindowState.WindowFullScreen)
+        QTest.qWait(80)
+        self.assertTrue(window.windowState() & Qt.WindowState.WindowFullScreen)
+        self.assertTrue(window.fills_screen())
+        self.assertEqual(window._window_border(), 0)
+        self.assertEqual(window.title_bar.maximize_button.toolTip(), "Restore")
+        window.title_bar.maximize_button.click()
+        QTest.qWait(80)
+        self.assertFalse(window.fills_screen())
+
+    def test_preferences_check_for_updates_button(self) -> None:
+        window = self.build_window()
+        preferences = window.pages["preferences"]
+        button = preferences.check_updates_button
+        self.assertEqual(button.text(), "Check for Updates")
+        self.assertIs(button.parentWidget(), preferences.check_updates_row)
+        preferences.check_updates_toggle.setChecked(False)
+        self.assertFalse(button.isHidden())
+        preferences.check_updates_toggle.setChecked(True)
+        self.assertFalse(button.isHidden())
+
+        checks: list[bool] = []
+        installs: list[bool] = []
+        preferences.app_update_check_requested.connect(lambda: checks.append(True))
+        preferences.app_update_install_requested.connect(lambda: installs.append(True))
+        button.click()
+        self.assertEqual(checks, [True])
+        preferences.set_app_update_state("checking")
+        self.assertFalse(button.isEnabled())
+        preferences.set_app_update_state("staged", "1.2.13-alpha")
+        self.assertEqual(button.text(), "Restart to Update")
+        button.click()
+        self.assertEqual(installs, [True])
+        self.assertEqual(checks, [True])
+        preferences.set_app_update_state("current", "1.2.12-alpha")
+        self.assertEqual(button.text(), "Up to Date")
+
+    def test_check_for_updates_from_source_reports_not_available(self) -> None:
+        window = self.build_window()
+        preferences = window.pages["preferences"]
+        self.assertTrue(window.check_for_app_update())
+        deadline = time.monotonic() + 10
+        while window._manual_update_worker is not None and time.monotonic() < deadline:
+            QTest.qWait(30)
+        self.assertEqual(preferences.check_updates_button.text(), "Not Available")
+
     def test_title_bar_has_a_maximize_button_between_minimize_and_close(self) -> None:
         window = self.build_window()
         bar = window.title_bar

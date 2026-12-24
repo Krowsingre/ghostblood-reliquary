@@ -119,7 +119,13 @@ def run(argv: list[str] | None = None) -> int:
         from . import app_update
 
         try:
-            if settings.value(app_update.SETTING_KEY, True, type=bool):
+            # "Restart to Update" in Preferences asks for one install even
+            # when Update on Startup is off.
+            install_now = settings.value(app_update.INSTALL_NOW_KEY, False, type=bool)
+            if install_now:
+                settings.remove(app_update.INSTALL_NOW_KEY)
+                settings.sync()
+            if install_now or settings.value(app_update.SETTING_KEY, True, type=bool):
                 if app_update.apply_staged_update(paths.app_data):
                     return 0
             app_update.clean_after_update(paths.app_data)

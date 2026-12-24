@@ -437,9 +437,14 @@ class MinimalPreferenceRow(QWidget):
         self.icon.setPixmap(self._source_pixmap)
         self.icon.show()
 
-    def set_alternate_control(self, control: QWidget, *, always_visible: bool = False) -> None:
-        """Place a control where the switch would be; with always_visible the switch is dropped."""
+    def set_alternate_control(
+        self, control: QWidget, *, always_visible: bool = False, beside_switch: bool = False
+    ) -> None:
+        """Place a control where the switch would be; with always_visible the switch is dropped.
+
+        With beside_switch the control is always shown, left of the switch."""
         self._alternate_control = control
+        self._alternate_beside_switch = beside_switch
         control.setParent(self)
         if always_visible:
             self._toggle_hidden = True
@@ -453,7 +458,9 @@ class MinimalPreferenceRow(QWidget):
     def _sync_state_surface(self, _checked: bool | None = None) -> None:
         if self._alternate_control is not None:
             self._alternate_control.setVisible(
-                self._toggle_hidden or not self.toggle.isChecked()
+                self._toggle_hidden
+                or getattr(self, "_alternate_beside_switch", False)
+                or not self.toggle.isChecked()
             )
 
     def set_visual_scale(self, scale: float) -> None:
@@ -746,6 +753,8 @@ class PreferencesPage(ScrollSidebarPage):
 
     SECTION_IDS = ("general", "downloads", "maintenance", "info")
     tool_status_requested = Signal()
+    app_update_check_requested = Signal()
+    app_update_install_requested = Signal()
     CONTENT_WIDTH = 706
     SIDEBAR_WIDTH = 0
     BODY_HEIGHT = 384
@@ -933,6 +942,17 @@ class PreferencesPage(ScrollSidebarPage):
         self.check_updates_toggle.toggled.connect(
             lambda checked: self._set_bool_setting(UPDATE_ON_STARTUP_KEY, checked)
         )
+        # Check for Updates: checks now, downloads a newer version, then offers
+        # Restart to Update.
+        self.check_updates_button = QPushButton("Check for Updates", self.check_updates_row)
+        self.check_updates_button.setObjectName("PreferenceDefaultFolderControl")
+        self.check_updates_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.check_updates_button.clicked.connect(self._check_updates_clicked)
+        self.check_updates_row.set_alternate_control(self.check_updates_button, beside_switch=True)
+        self._app_update_state = "idle"
+        self._app_update_reset_timer = QTimer(self)
+        self._app_update_reset_timer.setSingleShot(True)
+        self._app_update_reset_timer.timeout.connect(lambda: self.set_app_update_state("idle"))
 
         self.preference_folder_picker = FolderPickerExtender(self)
         self.preference_folder_picker.folder_confirmed.connect(
@@ -1260,6 +1280,39 @@ class PreferencesPage(ScrollSidebarPage):
         if hasattr(self, "guide_topic"):
             self._rebuild_guide_topics()
         self.apply_scale(self.scale_factor)
+
+    _APP_UPDATE_LABELS = {
+        "idle": "Check for Updates",
+        "checking": "Checking...",
+        "current": "Up to Date",
+        "staged": "Restart to Update",
+        "unavailable": "Not Available",
+        "failed": "Check Failed",
+    }
+
+    def _check_updates_clicked(self) -> None:
+        if self._app_update_state == "staged":
+            self.app_update_install_requested.emit()
+        elif self._app_update_state != "checking":
+            self.app_update_check_requested.emit()
+
+    def set_app_update_state(self, state: str, version: str = "") -> None:
+        """Show the Check for Updates result on its button."""
+        state = state if state in self._APP_UPDATE_LABELS else "failed"
+        self._app_update_state = state
+        self._app_update_reset_timer.stop()
+        button = self.check_updates_button
+        button.setText(self._APP_UPDATE_LABELS[state])
+        button.setEnabled(state != "checking")
+        tips = {
+            "current": f"Ghostblood {version} is the newest version." if version else "",
+            "staged": f"Ghostblood {version} is downloaded. Restart to install it." if version else "",
+            "unavailable": "This copy of Ghostblood cannot update itself.",
+            "failed": "The check did not finish. The message log has the reason.",
+        }
+        button.setToolTip(tips.get(state, ""))
+        if state in {"current", "unavailable", "failed"}:
+            self._app_update_reset_timer.start(5000)
 
     def _set_bool_setting(self, key: str, checked: bool) -> None:
         if self._syncing_preferences:

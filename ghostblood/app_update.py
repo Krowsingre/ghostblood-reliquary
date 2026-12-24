@@ -436,6 +436,29 @@ def clean_after_update(app_data: Path) -> None:
         package.unlink(missing_ok=True)
 
 
+INSTALL_NOW_KEY = "updates/install_now"
+
+
+def manual_check(app_data: Path, cancelled: Callable[[], bool] = lambda: False) -> tuple[str, str]:
+    """Check for Updates in Preferences: returns (outcome, version).
+
+    outcome is "staged" (a newer version is downloaded, verified and ready),
+    "current" (this is the newest version) or "unavailable" (this copy cannot
+    update itself, for example when run from source). Network and disk errors
+    are raised for the caller to report.
+    """
+    install = install_dir()
+    if install is None or not can_self_update(install):
+        return "unavailable", ""
+    manifest = fetch_manifest()
+    if not is_newer(manifest.version):
+        return "current", manifest.version
+    existing = find_staged_update(app_data, install)
+    if existing is None or existing.version != manifest.version:
+        stage_update(app_data, install, manifest, cancelled=cancelled)
+    return "staged", manifest.version
+
+
 def check_and_stage(app_data: Path, cancelled: Callable[[], bool] = lambda: False) -> str:
     """Background step: returns the staged version, or "" when there is nothing to do."""
     install = install_dir()

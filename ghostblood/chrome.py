@@ -42,6 +42,13 @@ class TintedIconLabel(QWidget):
         painter.drawPixmap(x, y, tinted)
 
 
+def _fills_screen(window) -> bool:
+    """Maximized, or the full-screen state Windows reports for it."""
+    if hasattr(window, "fills_screen"):
+        return bool(window.fills_screen())
+    return bool(window.isMaximized() or window.isFullScreen())
+
+
 class TitleControlButton(QPushButton):
     MENU = "menu"
     MINIMIZE = "minimize"
@@ -128,7 +135,7 @@ class TitleControlButton(QPushButton):
             side = round(icon_width * 0.62)
             box_half = side // 2
             window = self.window()
-            if window is not None and window.isMaximized():
+            if window is not None and _fills_screen(window):
                 offset = max(3, round(side * 0.24))
                 front = QRect(
                     center_x - box_half - offset // 2,
@@ -855,14 +862,14 @@ class TitleBar(QWidget):
 
     def toggle_maximized(self) -> None:
         window = self.window_ref
-        if window.isMaximized():
+        if _fills_screen(window):
             window.showNormal()
         else:
             window.showMaximized()
 
     def sync_window_state(self) -> None:
         """Show Maximize or Restore to match the window."""
-        maximized = self.window_ref.isMaximized()
+        maximized = _fills_screen(self.window_ref)
         self.maximize_button.setToolTip("Restore" if maximized else "Maximize")
         self.maximize_button.update()
 
@@ -884,7 +891,7 @@ class TitleBar(QWidget):
         if self._drag_origin is not None and self._window_origin is not None and event.buttons() & Qt.MouseButton.LeftButton:
             global_pos = event.globalPosition().toPoint()
             window = self.window_ref
-            if window.isMaximized():
+            if _fills_screen(window):
                 # Dragging a maximized window restores it under the pointer,
                 # keeping the pointer at the same share of the title bar.
                 share = event.position().x() / max(1, self.width())
