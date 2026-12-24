@@ -101,6 +101,9 @@ _PASSWORD_SLOT_LABELS.update(
     }
 )
 
+_ORPHANED_UPDATE_WORKERS: list = []
+
+
 class AppUpdateWorker(QThread):
     """Runs the Update on Startup check and download off the interface thread."""
 
@@ -1067,7 +1070,11 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         worker = getattr(self, "_app_update_worker", None)
         if worker is not None and worker.isRunning():
             worker.stop()
-            worker.wait(5000)
+            if not worker.wait(5000):
+                # A stalled request can outlast the wait. Keep the thread object
+                # alive outside the window so Qt never destroys a running thread.
+                worker.setParent(None)
+                _ORPHANED_UPDATE_WORKERS.append(worker)
 
     def _app_update_finished(self, version: str) -> None:
         worker = getattr(self, "_app_update_worker", None)

@@ -207,7 +207,9 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def extract_package(package: Path, destination: Path) -> Path:
+def extract_package(
+    package: Path, destination: Path, cancelled: Callable[[], bool] = lambda: False
+) -> Path:
     """Unpack the zip into ``destination`` and return the folder holding the exe.
 
     Entries that would land outside ``destination`` are refused.
@@ -224,7 +226,10 @@ def extract_package(package: Path, destination: Path) -> Path:
             target = (destination / Path(*name.parts)).resolve()
             if target != root and root not in target.parents:
                 raise UpdateError(f"Unsafe path in the update package: {info.filename}")
-        archive.extractall(destination)
+        for info in archive.infolist():
+            if cancelled():
+                raise UpdateError("The update was stopped.")
+            archive.extract(info, destination)
     if (destination / EXECUTABLE_NAME).is_file():
         return destination
     children = [child for child in destination.iterdir() if child.is_dir()]
@@ -294,7 +299,9 @@ def stage_update(
     if cancelled():
         raise UpdateError("The update was stopped.")
     staging = staged_app_dir(install)
-    unpacked = extract_package(package, staging.with_name(staging.name + ".unpack"))
+    unpacked = extract_package(
+        package, staging.with_name(staging.name + ".unpack"), cancelled=cancelled
+    )
     if staging.exists():
         shutil.rmtree(staging)
     os.replace(unpacked, staging)

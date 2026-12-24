@@ -141,6 +141,8 @@ class AppUpdateTests(unittest.TestCase):
         missing.write_bytes(_zip({"readme.txt": b"x"}))
         with self.assertRaises(UpdateError):
             app_update.extract_package(missing, self.root / "out3")
+        with self.assertRaises(UpdateError):
+            app_update.extract_package(good, self.root / "out4", cancelled=lambda: True)
 
     def test_stage_then_find_a_verified_newer_update(self) -> None:
         install = self.root / "Ghostblood Reliquary"
