@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QSettings, QStandardPaths, QTimer
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
 from .config import APP_NAME, ORGANIZATION_NAME, WINDOW
@@ -17,6 +18,21 @@ from .window import GhostbloodWindow
 
 PAGE_CHOICES = ("home", "preferences", "guide", "downloads")
 
+
+
+def _set_app_icon(app: QApplication) -> None:
+    """Window and taskbar icon (the .exe and shortcuts embed the same file)."""
+    icon = resource_root() / "data" / "ghostblood.ico"
+    if icon.is_file():
+        app.setWindowIcon(QIcon(str(icon)))
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            # Groups the taskbar button under Ghostblood, not under python.exe.
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("GhostbloodReliquary.App")
+        except (AttributeError, OSError):
+            pass
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Ghostblood Reliquary application")
@@ -84,6 +100,7 @@ def run(argv: list[str] | None = None) -> int:
 
     app = QApplication(sys.argv[:1])
     app.setQuitOnLastWindowClosed(True)
+    _set_app_icon(app)
 
     # Lightweight storage discovery happens before the launch surface so the
     # launch uses the same saved interface scale as the main GUI. All runtime
