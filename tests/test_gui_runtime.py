@@ -1271,11 +1271,11 @@ class GuiRuntimeTests(unittest.TestCase):
             self.assertTrue(row.icon.isHidden())
             self.assertTrue(row.description.isHidden())
 
-        self.assertFalse(preferences.check_updates_toggle.isChecked())
-        self.assertFalse(preferences.check_updates_toggle.isEnabled())
+        # Updates for Ghostblood itself: on by default, and the switch works.
+        self.assertTrue(preferences.check_updates_toggle.isChecked())
+        self.assertTrue(preferences.check_updates_toggle.isEnabled())
         # Plan 4.7: the stricter coordination switch is off by default.
         self.assertFalse(preferences.strict_coordination_toggle.isChecked())
-        self.assertFalse(self.settings.value("updates/auto_check", True, type=bool))
 
         self.assertTrue(preferences.folder_behavior.toggle.isHidden())
         self.assertFalse(preferences.default_folder_button.isHidden())
@@ -1335,16 +1335,17 @@ class GuiRuntimeTests(unittest.TestCase):
         self.app.processEvents()
         self.assertFalse(toggle.isChecked())
 
-        disabled = preferences.check_updates_toggle
-        self.assertFalse(disabled.isEnabled())
-        self.assertFalse(disabled.isChecked())
+        updates = preferences.check_updates_toggle
+        self.assertTrue(updates.isEnabled())
+        self.assertTrue(updates.isChecked())
         QTest.mouseClick(
-            disabled,
+            updates,
             Qt.MouseButton.LeftButton,
-            pos=QPoint(disabled.width() // 2, disabled.height() // 2),
+            pos=QPoint(updates.width() // 2, updates.height() // 2),
         )
         self.app.processEvents()
-        self.assertFalse(disabled.isChecked())
+        self.assertFalse(updates.isChecked())  # turning it off never checks
+        self.assertFalse(self.settings.value("updates/auto_check", True, type=bool))
 
         preferences.show_section("downloads")
         self.app.processEvents()
@@ -1429,8 +1430,8 @@ class GuiRuntimeTests(unittest.TestCase):
         self.assertFalse(preferences.start_minimized_toggle.isChecked())
         self.assertTrue(preferences.acceleration_toggle.isChecked())
         self.assertEqual(preferences.default_quality_combo.currentText(), "Highest")
-        self.assertFalse(preferences.check_updates_toggle.isChecked())
-        self.assertFalse(preferences.check_updates_toggle.isEnabled())
+        self.assertTrue(preferences.check_updates_toggle.isChecked())
+        self.assertTrue(preferences.check_updates_toggle.isEnabled())
 
     def test_completed_download_validation_respects_preference(self) -> None:
         window = self.build_window()

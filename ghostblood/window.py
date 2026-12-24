@@ -68,6 +68,7 @@ try:
 except ImportError as _transfer_import_error:  # a package added for Transfer is not installed yet
     TransferController = ServerController = server_dialogs = None  # type: ignore[assignment,misc]
     TRANSFER_IMPORT_ERROR = str(_transfer_import_error)
+from .app_update_ui import AppUpdateMixin
 from .send_after_download import SendAfterDownloadMixin
 from .tool_status import ToolStatusWorker
 
@@ -100,7 +101,7 @@ _PASSWORD_SLOT_LABELS.update(
     }
 )
 
-class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
+class GhostbloodWindow(AppUpdateMixin, SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
     def __init__(
         self,
         paths: AppPaths,
@@ -131,8 +132,6 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
             self.settings.setValue("downloads/validate_completed", True)
         if not self.settings.contains("startup/start_minimized"):
             self.settings.setValue("startup/start_minimized", False)
-        # Update checking is intentionally unavailable until a release channel exists.
-        self.settings.setValue("updates/auto_check", False)
         saved_acceleration_level = str(
             self.settings.value("downloads/acceleration_level", "Balanced")
         )
@@ -295,6 +294,9 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         }
         report_startup(97)
         self.pages["preferences"].tool_status_requested.connect(self._refresh_tool_status)  # type: ignore[attr-defined]
+        self.pages["preferences"].app_update_check_requested.connect(  # type: ignore[attr-defined]
+            lambda: self.start_app_update_check(manual=True)
+        )
         self.pages["home"].configure_visual_assets(self.paths.packaged_data)  # type: ignore[attr-defined]
         self.pages["home"].mini_music_player.error_message.connect(self._show_music_error)  # type: ignore[attr-defined]
         self.pages["home"].password_submitted.connect(self._handle_password_submission)  # type: ignore[attr-defined]
@@ -2538,6 +2540,11 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         animation.start()
 
     def _application_confirmation_action_selected(self, choice: str) -> None:
+        if self._confirmation_action == "app-update":
+            self._app_update_action_selected(choice)
+            return
+        if self._confirmation_action == "app-update-progress":
+            return  # the download is running; it ends the panel itself
         if self._confirmation_action == "profile-update":
             self._profile_update_action_selected(choice)
             return
@@ -2862,6 +2869,7 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         self.pages["player"].shutdown()  # type: ignore[attr-defined]
         self.preview_page.shutdown()
         self._stop_workers_for_quit()
+        self._stop_app_update_workers()
         self._stop_preview_stream()
         self._remove_temporary_files()
         super().closeEvent(event)

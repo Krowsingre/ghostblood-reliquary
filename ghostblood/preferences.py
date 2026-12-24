@@ -719,6 +719,7 @@ class PreferencesPage(ScrollSidebarPage):
 
     SECTION_IDS = ("general", "downloads", "maintenance", "info")
     tool_status_requested = Signal()
+    app_update_check_requested = Signal()
     CONTENT_WIDTH = 706
     SIDEBAR_WIDTH = 0
     BODY_HEIGHT = 384
@@ -902,11 +903,16 @@ class PreferencesPage(ScrollSidebarPage):
             self.general_container,
         )
         self.check_updates_toggle = self.check_updates_row.toggle
-        self.settings.setValue("updates/auto_check", False)
-        self.settings.sync()
-        self.check_updates_toggle.setChecked(False)
-        self.check_updates_toggle.setEnabled(False)
-        self.check_updates_toggle.setToolTip("Update checks are not available yet.")
+        # Looks for a newer Ghostblood on this project's GitHub Releases when the
+        # app starts; turning it on also checks at once (app_update.py).
+        self.check_updates_toggle.setChecked(
+            self.settings.value("updates/auto_check", True, type=bool)
+        )
+        self.check_updates_toggle.setToolTip(
+            "Looks for a newer Ghostblood on GitHub when it starts and asks before updating. "
+            "Turning this on checks now."
+        )
+        self.check_updates_toggle.toggled.connect(self._auto_update_check_toggled)
 
         self.preference_folder_picker = FolderPickerExtender(self)
         self.preference_folder_picker.folder_confirmed.connect(
@@ -1391,6 +1397,13 @@ class PreferencesPage(ScrollSidebarPage):
     def _strict_coordination_toggled(self, checked: bool) -> None:
         self._set_bool_setting("advanced/strict_coordination", checked)
 
+    def _auto_update_check_toggled(self, checked: bool) -> None:
+        if self._syncing_preferences:
+            return
+        self._set_bool_setting("updates/auto_check", checked)
+        if checked:
+            self.app_update_check_requested.emit()
+
 
     def _sync_controls_from_settings(self) -> None:
         self._syncing_preferences = True
@@ -1411,9 +1424,9 @@ class PreferencesPage(ScrollSidebarPage):
             self.strict_coordination_toggle.setChecked(
                 self.settings.value("advanced/strict_coordination", False, type=bool)
             )
-            self.settings.setValue("updates/auto_check", False)
-            self.check_updates_toggle.setChecked(False)
-            self.check_updates_toggle.setEnabled(False)
+            self.check_updates_toggle.setChecked(
+                self.settings.value("updates/auto_check", True, type=bool)
+            )
             self.acceleration_toggle.setChecked(
                 self.settings.value("downloads/acceleration_enabled", True, type=bool)
             )
@@ -1470,7 +1483,7 @@ class PreferencesPage(ScrollSidebarPage):
             "downloads/acceleration_enabled": True,
             "downloads/parallel_count": 1,
             "startup/start_minimized": False,
-            "updates/auto_check": False,
+            "updates/auto_check": True,
             "window/scale": 1.0,
             "preview/enabled": True,
             "preview/continue_during_download": False,

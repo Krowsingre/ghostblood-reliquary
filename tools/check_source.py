@@ -38,6 +38,7 @@ ACTIVE_TEST_FILES = {
     "test_transfer_missing_packages.py",
     "test_transfer_page.py",
     "test_transfer_safety.py",
+    "test_app_self_update.py",
     "test_appearance_and_music.py",
     "test_audio_extraction.py",
     "test_current_architecture.py",

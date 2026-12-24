@@ -1,10 +1,14 @@
 # Builds the Windows app the same way build-windows-folder.bat does, on a
-# GitHub Windows machine, and offers the finished app folder as a download.
+# GitHub Windows machine, then the installer, and offers both as a download.
+# Pushing a version tag (v1.2.12-alpha, matching ghostblood/version.py) also
+# publishes a GitHub Release with the installer; the installed app updates
+# itself from the latest release. Nothing is published otherwise.
 name: Windows build
 
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -15,6 +19,8 @@ jobs:
   build:
     runs-on: windows-latest
     timeout-minutes: 60
+    permissions:
+      contents: write   # used only by the release step, on a version tag
     steps:
       - name: Keep line endings as committed
         # Windows git turns LF into CRLF on checkout by default. One test pins
@@ -86,6 +92,24 @@ jobs:
           & "dist\Ghostblood Reliquary\Ghostblood Reliquary.exe" --smoke-test | Out-Default
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Build the installer
+        id: installer
+        run: |
+          $version = python -c "from ghostblood.version import __version__; print(__version__)"
+          $iscc = Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --no-progress -y | Out-Default
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          & $iscc "/DAppVersion=$version" installer\ghostblood.iss | Out-Default
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $setup = "dist\Ghostblood-Reliquary-Setup-$version.exe"
+          if (-not (Test-Path $setup)) { Write-Output "Installer missing: $setup"; exit 1 }
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $setup).Hash.ToLower()
+          Set-Content -Encoding ascii -NoNewline -LiteralPath "$setup.sha256" -Value ("$hash  " + (Split-Path $setup -Leaf))
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "setup=$setup" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
       - name: Upload the app
         uses: actions/upload-artifact@v4
         with:
@@ -93,8 +117,27 @@ jobs:
           path: |
             dist/Ghostblood Reliquary/
             dist/Ghostblood Reliquary.release-manifest.json
+            dist/Ghostblood-Reliquary-Setup-*.exe
+            dist/Ghostblood-Reliquary-Setup-*.exe.sha256
           if-no-files-found: error
           retention-days: 30
+
+      - name: Publish the release (version tags only)
+        # Runs only when a tag like v1.2.12-alpha is pushed, and the tag must
+        # match ghostblood/version.py. The 4 native Explorer tests cannot run on
+        # GitHub's machines, so publishing does not wait for a green test step;
+        # the release notes say how the tests went.
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $version = "${{ steps.installer.outputs.version }}"
+          if ($tag -ne "v$version") { Write-Output "Tag $tag does not match version.py ($version)."; exit 1 }
+          $setup = "${{ steps.installer.outputs.setup }}"
+          $notes = "Windows installer for Ghostblood Reliquary $version (unsigned). Tests on GitHub's Windows machine: ${{ steps.tests.outcome }}. Installed copies offer this update in the app."
+          gh release create $tag $setup "$setup.sha256" --title "Ghostblood Reliquary $version" --notes $notes --verify-tag
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Fail the run if any test failed
         if: steps.tests.outcome == 'failure'

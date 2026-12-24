@@ -253,6 +253,8 @@ def run(argv: list[str] | None = None) -> int:
             if not (args.smoke_test or args.screenshot):
                 # GB-022: the yt-dlp refresh runs after Home, in the background.
                 QTimer.singleShot(3000, window.start_background_tool_refresh)
+                # Updates for Ghostblood itself (Preferences > Check for Updates).
+                QTimer.singleShot(6000, window.start_app_update_check)
             issues = state.pop("setup_issues", None)
             if issues is not None:
                 QTimer.singleShot(600, lambda: window.offer_setup_retry(issues))
