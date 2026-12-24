@@ -83,7 +83,7 @@ def write_key() -> int:
         print("update_key.py already holds a key.")
         return 0
     target.write_text(text.replace(marker, f'UPDATE_PUBLIC_KEY = "{public}"'), encoding="utf-8")
-    print("Wrote the update public key into the build.")
+    print(f"Wrote the update public key into the build: {public}")
     return 0
 
 
