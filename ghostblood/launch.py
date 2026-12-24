@@ -1020,7 +1020,7 @@ class LaunchFunctionBar(FunctionBarSurface):
         super().__init__(parent)
         self.data_root = Path(data_root)
         self.asset_root = self.data_root / "launch" / "v2"
-        self._scale = max(WINDOW.min_scale, min(WINDOW.max_scale, float(scale)))
+        self._scale = float(scale) if float(scale) > 0 else 1.0
         self._layout_locked = False
         self._shell_visible = True
         self._shell_opacity = 1.0
@@ -1276,7 +1276,7 @@ class LaunchScreen(QWidget):
         # storage-failure path still uses LaunchScreen as a standalone window.
         super().__init__(host_window)
         self.data_root = Path(data_root)
-        self._scale = max(WINDOW.min_scale, min(WINDOW.max_scale, float(scale)))
+        self._scale = float(scale) if float(scale) > 0 else 1.0
         self._transition: QSequentialAnimationGroup | None = None
         self._transitioning = False
         self._drag_offset: QPoint | None = None

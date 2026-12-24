@@ -1305,7 +1305,7 @@ class GuiRuntimeTests(unittest.TestCase):
         self.assertEqual(self.settings.value("downloads/default_quality"), "High")
 
         # Rows never overlap, and every row sits inside the General content.
-        rows = [preferences.interface_scale_panel, *preferences.general_rows]
+        rows = list(preferences.general_rows)
         geometries = sorted((row.geometry() for row in rows), key=lambda rect: rect.top())
         for upper, lower in zip(geometries, geometries[1:]):
             self.assertLessEqual(upper.bottom(), lower.top())
@@ -1328,7 +1328,6 @@ class GuiRuntimeTests(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(preferences.active_section, "general")
         self.assertFalse(preferences.acceleration_behavior.isHidden())
-        self.assertFalse(preferences.interface_scale_panel.isHidden())
 
         preferences.show_section("maintenance")
         self.app.processEvents()
@@ -2356,52 +2355,110 @@ class GuiRuntimeTests(unittest.TestCase):
         self.app.processEvents()
         self.assertTrue(home.progress_bar.isHidden())
 
-    def test_interface_scale_slider_is_hidden_in_approved_layout(self) -> None:
+    def test_interface_scale_is_gone_and_old_saved_value_is_dropped(self) -> None:
+        self.settings.setValue("window/scale", 1.5)
+        self.settings.sync()
         window = self.build_window()
-        window.show_page("preferences")
-        self.app.processEvents()
+        self.assertEqual(window.scale_factor, 1.0)
+        self.assertFalse(self.settings.contains("window/scale"))
         preferences = window.pages["preferences"]
-        self.assertTrue(preferences.interface_scale_slider.isHidden())
-        self.assertTrue(preferences.interface_scale_minus.isHidden())
-        self.assertTrue(preferences.interface_scale_plus.isHidden())
-        self.assertTrue(preferences.interface_scale_value.isHidden())
-        self.assertFalse(preferences.interface_scale_buttons[100].isHidden())
+        self.assertFalse(hasattr(preferences, "interface_scale_buttons"))
+        self.assertFalse(hasattr(window, "set_interface_scale"))
+        preferences._restore_defaults()
+        self.assertFalse(self.settings.contains("window/scale"))
 
-    def test_interface_scale_preset_uses_same_smooth_transition(self) -> None:
+    def test_window_resizes_from_its_edges_with_a_minimum_size(self) -> None:
         window = self.build_window()
-        window.max_fitting_scale = lambda: 1.75  # type: ignore[method-assign]
-        window.show_page("preferences")
+        self.assertEqual(window.minimumSize().toTuple(), (720, 450))
+        self.assertGreater(window.maximumWidth(), 4000)
+        window.resize(1000, 640)
         self.app.processEvents()
+        self.assertEqual(window.size().toTuple(), (1000, 640))
+        border = 7
+        self.assertEqual(window.resize_edges_at(QPoint(2, 300)), Qt.Edge.LeftEdge)
+        self.assertEqual(window.resize_edges_at(QPoint(997, 300)), Qt.Edge.RightEdge)
+        self.assertEqual(window.resize_edges_at(QPoint(500, 2)), Qt.Edge.TopEdge)
+        self.assertEqual(window.resize_edges_at(QPoint(500, 637)), Qt.Edge.BottomEdge)
+        self.assertEqual(
+            window.resize_edges_at(QPoint(1, 1)), Qt.Edge.LeftEdge | Qt.Edge.TopEdge
+        )
+        self.assertEqual(
+            window.resize_edges_at(QPoint(998, 638)), Qt.Edge.RightEdge | Qt.Edge.BottomEdge
+        )
+        self.assertEqual(window.resize_edges_at(QPoint(500, 300)), Qt.Edge(0))
+        # The interface fills the window; nothing is a stretched snapshot.
+        self.assertEqual(window.frame.geometry().getRect(), (border, border, 1000 - 2 * border, 640 - 2 * border))
+        self.assertEqual(window.page_stack.width(), 1000 - 2 * border)
+        self.assertEqual(window.title_bar.width(), 1000 - 2 * border)
+        window.resize(400, 300)
+        self.app.processEvents()
+        self.assertEqual(window.size().toTuple(), (720, 450))
+
+    def test_window_does_not_resize_from_edges_while_launch_is_showing(self) -> None:
+        window = self.build_window()
+        window.prepare_launch_overlay()
+        launch = LaunchScreen(self.paths.packaged_data, 1.0, host_window=window)
+        window.launch_screen = launch
+        launch.sync_to_host()
+        launch.show()
+        self.app.processEvents()
+        self.assertEqual(window.resize_edges_at(QPoint(2, 200)), Qt.Edge(0))
+        launch.hide()
+        self.assertEqual(window.resize_edges_at(QPoint(2, 200)), Qt.Edge.LeftEdge)
+
+    def test_maximized_window_has_no_resize_margin_and_square_corners(self) -> None:
+        window = self.build_window()
+        window.showMaximized()
+        self.app.processEvents()
+        if not window.isMaximized():
+            self.skipTest("platform does not maximize windows")
+        self.assertEqual(window.frame.geometry().topLeft(), QPoint(0, 0))
+        self.assertEqual(window.body.corner_radius(), 0)
+        self.assertEqual(window.resize_edges_at(QPoint(1, 1)), Qt.Edge(0))
+        window.showNormal()
+        self.app.processEvents()
+        self.assertEqual(window.body.corner_radius(), 14)
+        # Double-clicking the title bar maximizes and restores.
+        QTest.mouseDClick(window.title_bar, Qt.MouseButton.LeftButton, pos=QPoint(300, 20))
+        self.app.processEvents()
+        self.assertTrue(window.isMaximized())
+        QTest.mouseDClick(window.title_bar, Qt.MouseButton.LeftButton, pos=QPoint(300, 20))
+        self.app.processEvents()
+        self.assertFalse(window.isMaximized())
+
+    def test_settings_fill_a_wider_window(self) -> None:
+        window = self.build_window()
+        window.show_page("preferences")
         preferences = window.pages["preferences"]
         preferences.show_section("general")
         self.app.processEvents()
-        preferences.interface_scale_buttons[125].click()
+        base_row_width = preferences.background_motion_row.width()
+        window.resize(1100, 700)
         self.app.processEvents()
-        self.assertTrue(window._scale_animation_active)
-        QTest.qWait(390)
+        self.assertEqual(preferences.preferences_surface.width(), preferences.width())
+        self.assertGreater(preferences.background_motion_row.width(), base_row_width)
+        row = preferences.background_motion_row
+        self.assertLessEqual(row.toggle.geometry().right(), row.width())
+        self.assertGreater(row.toggle.x(), base_row_width)
+        preferences.show_section("info")
         self.app.processEvents()
-        self.assertFalse(window._scale_animation_active)
-        self.assertAlmostEqual(window.scale_factor, 1.25)
-        self.assertEqual(preferences.interface_scale_value.text(), "125%")
+        # Guide keeps its design size and sits in the middle.
+        guide = preferences.info_container.geometry()
+        self.assertEqual(guide.size().toTuple(), (706, 384))
+        self.assertAlmostEqual(guide.center().x(), preferences.width() / 2, delta=2)
 
-    def test_interface_scale_offers_only_sizes_that_fit_the_screen(self) -> None:
+    def test_home_function_bar_stays_centred_in_a_wider_window(self) -> None:
         window = self.build_window()
-        window.show_page("preferences")
+        home = window.pages["home"]
+        base = home.download_card.geometry()
+        self.assertEqual(base.x(), 91)
+        window.resize(1100, 700)
         self.app.processEvents()
-        preferences = window.pages["preferences"]
-        preferences.show_section("general")
-        window.max_fitting_scale = lambda: 1.30  # type: ignore[method-assign]
-        preferences.scale_limit_callback = window.max_fitting_scale
-        preferences.apply_scale(preferences.scale_factor)
-        self.assertEqual(preferences.offered_interface_scales(), [75, 100, 125])
-        window.max_fitting_scale = lambda: 1.75  # type: ignore[method-assign]
-        preferences.scale_limit_callback = window.max_fitting_scale
-        preferences.apply_scale(preferences.scale_factor)
-        self.assertEqual(preferences.offered_interface_scales(), [75, 100, 125, 150, 175])
-        # A saved or requested scale never goes past what fits.
-        window.max_fitting_scale = lambda: 1.10  # type: ignore[method-assign]
-        self.settings.setValue("window/scale", 1.75)
-        self.assertAlmostEqual(window._restored_scale(), 1.10)
+        card = home.download_card.geometry()
+        self.assertEqual(card.size(), base.size())
+        self.assertEqual(card.x(), 91 + (home.width() - 706) // 2)
+        self.assertAlmostEqual(card.center().y(), home.height() / 2, delta=3)
+        self.assertEqual(home.height() - home.bottom_version.y(), 37)
 
     def test_long_preference_titles_end_in_an_ellipsis_with_a_tooltip(self) -> None:
         window = self.build_window()
@@ -2418,11 +2475,10 @@ class GuiRuntimeTests(unittest.TestCase):
         self.assertEqual(row.title.text(), "Stricter Task Coordination (Experimental)")
         self.assertEqual(row.title.toolTip(), "")
 
-    def test_all_current_pages_scale_without_runtime_errors(self) -> None:
+    def test_all_current_pages_resize_without_runtime_errors(self) -> None:
         window = self.build_window(PREVIEW_UNLOCK_BIT | MUSIC_UNLOCK_BIT)
-        for scale in (0.75, 1.0, 1.75):
-            window.set_interface_scale(scale)
-            QTest.qWait(390)
+        for size in ((720, 450), (1100, 700), (1600, 1000), (720, 450)):
+            window.resize(*size)
             self.app.processEvents()
             for page_id in ("home", "preferences", "downloads", "guide"):
                 window.show_page(page_id)

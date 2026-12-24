@@ -12,11 +12,12 @@ from collections.abc import Callable
 from pathlib import Path
 
 from PySide6.QtCore import (
-    QEvent, QEasingCurve, QObject, QPoint, QPropertyAnimation, QRect, QSettings, Qt, QThread,
-    QTimer, QUrl, Signal
+    QEvent, QEasingCurve, QObject, QPoint, QPropertyAnimation, QRect, QRectF, QSettings, Qt,
+    QThread, QTimer, QUrl, Signal
 )
 from PySide6.QtGui import (
-    QColor, QCloseEvent, QCursor, QDesktopServices, QKeyEvent, QKeySequence, QShortcut
+    QColor, QCloseEvent, QCursor, QDesktopServices, QKeyEvent, QKeySequence, QMouseEvent,
+    QPainter, QPainterPath, QShortcut
 )
 from PySide6.QtWidgets import (
     QApplication, QDialog, QGraphicsDropShadowEffect, QMenu, QMessageBox, QStackedWidget, QToolTip, QWidget
@@ -29,7 +30,7 @@ from .config import APP_NAME, APP_VERSION, WINDOW
 from .pages import ApplicationConfirmationExtender, HomePage
 from .preferences import PreferencesPage
 from .video_player import MediaPlayerPage
-from .chrome import BodySurface, NavigationPanel, ScaleTransitionOverlay, TitleBar
+from .chrome import BodySurface, NavigationPanel, TitleBar
 from .paths import AppPaths
 from .diagnostics import MAX_LOG_BYTES, redact_text
 from .preview import PreviewPage
@@ -241,12 +242,13 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.setMouseTracking(True)
 
-        self.scale_factor = self._restored_scale()
-        self._scale_animation: QPropertyAnimation | None = None
-        self._scale_transition_overlay: ScaleTransitionOverlay | None = None
-        self._scale_animation_active = False
-        self._pending_interface_scale = self.scale_factor
-        self._pending_interface_geometry = QRect()
+        # Interface Scale is gone: the interface is always drawn at its native
+        # size and the window is resized like any other app. Windows display
+        # scaling still applies, because Qt handles high-DPI itself. The old
+        # saved value is dropped so it can never come back.
+        self.scale_factor = 1.0
+        self.settings.remove("window/scale")
+        self._pages_needing_layout: set[int] = set()
         self._confirmation_animation: QPropertyAnimation | None = None
         self._confirmation_active = False
         self._confirmation_transitioning = False
@@ -264,13 +266,17 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         self._profile_update_selections: dict[str, ProfileRelease] = {}
         self._profile_update_phase = ""
         self._page_base_height = WINDOW.base_height
-        width, height = self._size_for_scale(self.scale_factor)
-        self.setFixedSize(width, height)
+        self.setMinimumSize(*self._minimum_window_size())
+        self.resize(*self._minimum_window_size())
 
         self.frame = QWidget(self)
         self.frame.setObjectName("GhostbloodFrame")
         self.frame.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.frame.setMouseTracking(True)
+        # The resize cursor is set on the window itself, in its thin outer
+        # margin. The frame keeps the ordinary arrow so the whole interface
+        # does not inherit a resize cursor.
+        self.frame.setCursor(Qt.CursorShape.ArrowCursor)
         frame_shadow = QGraphicsDropShadowEffect(self.frame)
         frame_shadow.setBlurRadius(18)
         frame_shadow.setOffset(0, 3)
@@ -324,7 +330,6 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
                 self.paths.history / "download-history.json",
                 self.quick_redownload,
                 self.custom_redownload,
-                self.set_interface_scale,
                 self._cache_status,
                 self.set_background_motion,
                 self.show_home,
@@ -395,9 +400,6 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         self.message_log_file = self.paths.logs / "message-log.txt"
         self.message_log_file.touch(exist_ok=True)
         self.pages["home"].message_logged.connect(self._append_message_log)  # type: ignore[attr-defined]
-
-        preferences_page = self.pages["preferences"]
-        preferences_page.scale_limit_callback = self.max_fitting_scale  # type: ignore[attr-defined]
 
         self.preview_page = self.pages["preview"]
         self.preview_page.prepare_requested.connect(self.prepare_preview)  # type: ignore[attr-defined]
@@ -1820,6 +1822,8 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         if requested_page == "downloads":
             preferences.refresh_history()  # type: ignore[attr-defined]
         self.page_stack.setCurrentWidget(page)
+        if id(page) in self._pages_needing_layout:
+            self._layout_page(page)
         if page_id == "preview":
             self.preview_page.open_page()  # type: ignore[attr-defined]
         if hasattr(self, "navigation_panel"):
@@ -1856,41 +1860,139 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         QMessageBox.warning(self, "OST Player", message)
 
 
-    def _size_for_scale(self, scale: float) -> tuple[int, int]:
-        return (
-            round(WINDOW.base_width * scale),
-            round(self._page_base_height * scale),
-        )
+    def _minimum_window_size(self) -> tuple[int, int]:
+        """Smallest window size: the size every page was designed for."""
+        return (WINDOW.base_width, max(WINDOW.base_height, self._page_base_height))
 
     def _set_page_base_height(self, base_height: int) -> None:
-        """Resize contextual utility pages without changing interface scale."""
+        """Raise the minimum height for a taller utility page."""
         base_height = max(WINDOW.base_height, int(base_height))
         if base_height == self._page_base_height:
             return
-        center = self.geometry().center()
         self._page_base_height = base_height
-        width, height = self._size_for_scale(self.scale_factor)
-        target = QRect(center.x() - width // 2, center.y() - height // 2, width, height)
-        screen = self.screen() or QApplication.primaryScreen()
-        if screen is not None:
-            available = screen.availableGeometry()
-            target.moveLeft(max(available.left(), min(target.left(), available.right() - width + 1)))
-            target.moveTop(max(available.top(), min(target.top(), available.bottom() - height + 1)))
-        self.setFixedSize(width, height)
-        self.setGeometry(target)
-        self._apply_scale()
+        self._update_size_limits()
+        if self.height() < base_height:
+            self.resize(self.width(), base_height)
         self._keep_window_on_screen()
 
     def _update_size_limits(self) -> None:
-        self.setFixedSize(*self._size_for_scale(self.scale_factor))
-
+        self.setMinimumSize(*self._minimum_window_size())
+        self.setMaximumSize(16_777_215, 16_777_215)
 
     def main_gui_width(self) -> int:
-        border = round(WINDOW.resize_border * self.scale_factor)
-        return min(
-            self.frame.width(),
-            max(1, round(WINDOW.base_width * self.scale_factor) - border * 2),
-        )
+        return max(1, self.frame.width())
+
+    # -- edge resizing ---------------------------------------------------------
+    _RESIZE_CORNER = 16
+
+    def _window_border(self) -> int:
+        """Transparent margin around the frame; it is the resize grip."""
+        if self.isMaximized():
+            return 0
+        return WINDOW.resize_border
+
+    def _resize_allowed(self) -> bool:
+        if self.isMaximized() or self.isFullScreen() or self.isMinimized():
+            return False
+        launch = getattr(self, "launch_screen", None)
+        try:
+            if launch is not None and launch.isVisible():
+                return False
+        except RuntimeError:
+            pass
+        return True
+
+    def resize_edges_at(self, pos: QPoint) -> Qt.Edge:
+        """Which window edges a point in window coordinates grabs, if any."""
+        edges = Qt.Edge(0)
+        if not self._resize_allowed():
+            return edges
+        border = self._window_border()
+        if border <= 0:
+            return edges
+        x, y, w, h = pos.x(), pos.y(), self.width(), self.height()
+        if x < 0 or y < 0 or x >= w or y >= h:
+            return edges
+        inside = QRect(border, border, w - border * 2, h - border * 2)
+        if inside.contains(pos):
+            return edges
+        corner = self._RESIZE_CORNER
+        if x < corner:
+            edges |= Qt.Edge.LeftEdge
+        elif x >= w - corner:
+            edges |= Qt.Edge.RightEdge
+        if y < corner:
+            edges |= Qt.Edge.TopEdge
+        elif y >= h - corner:
+            edges |= Qt.Edge.BottomEdge
+        if edges == Qt.Edge(0):
+            # On a straight edge away from the corners.
+            if x < border:
+                edges = Qt.Edge.LeftEdge
+            elif x >= w - border:
+                edges = Qt.Edge.RightEdge
+            elif y < border:
+                edges = Qt.Edge.TopEdge
+            else:
+                edges = Qt.Edge.BottomEdge
+        return edges
+
+    @staticmethod
+    def _cursor_for_edges(edges: Qt.Edge) -> Qt.CursorShape | None:
+        left = bool(edges & Qt.Edge.LeftEdge)
+        right = bool(edges & Qt.Edge.RightEdge)
+        top = bool(edges & Qt.Edge.TopEdge)
+        bottom = bool(edges & Qt.Edge.BottomEdge)
+        if (left and top) or (right and bottom):
+            return Qt.CursorShape.SizeFDiagCursor
+        if (right and top) or (left and bottom):
+            return Qt.CursorShape.SizeBDiagCursor
+        if left or right:
+            return Qt.CursorShape.SizeHorCursor
+        if top or bottom:
+            return Qt.CursorShape.SizeVerCursor
+        return None
+
+    def _update_resize_cursor(self, pos: QPoint) -> None:
+        shape = self._cursor_for_edges(self.resize_edges_at(pos))
+        if shape is None:
+            self.unsetCursor()
+        else:
+            self.setCursor(shape)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            edges = self.resize_edges_at(event.position().toPoint())
+            if edges != Qt.Edge(0):
+                handle = self.windowHandle()
+                if handle is not None and handle.startSystemResize(edges):
+                    event.accept()
+                    return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if not event.buttons():
+            self._update_resize_cursor(event.position().toPoint())
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self.unsetCursor()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:
+        # The outer margin is almost fully transparent, but not completely:
+        # on Windows a pixel with zero alpha lets clicks fall through to
+        # whatever is behind the window, which would make the edge ungrabbable.
+        border = self._window_border()
+        if border > 0:
+            painter = QPainter(self)
+            outer = QPainterPath()
+            outer.addRect(QRectF(self.rect()))
+            inner = QPainterPath()
+            inner.addRect(QRectF(self.rect().adjusted(border, border, -border, -border)))
+            painter.fillPath(outer.subtracted(inner), QColor(0, 0, 0, 1))
+            painter.end()
+        super().paintEvent(event)
 
     def _preview_preferences(self) -> dict[str, bool]:
         # Fixed behaviour: playback ends when Preview closes and does not
@@ -2201,23 +2303,37 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         self.body.repaint()
 
     def _apply_scale(self) -> None:
+        """Full layout pass, including the application stylesheet."""
+        self._layout_for_size(all_pages=True)
+        app = QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(build_stylesheet(self.appearance_tokens, self.scale_factor))
+
+    def _layout_for_size(self, *, all_pages: bool = False) -> None:
+        """Lay the interface out for the window's current size.
+
+        This runs on every step of a live edge resize, so it only moves and
+        sizes widgets. It never rebuilds the stylesheet and never takes a
+        snapshot, so the interface stays sharp the whole time.
+        """
         scale = self.scale_factor
         rail = getattr(self, "sigil_rail", None)
         if rail is not None:
             rail.set_scale(scale)
-        border = round(WINDOW.resize_border * scale)
+        border = self._window_border()
         title_height = round(WINDOW.title_bar_height * scale)
-        inner_width = self.width() - border * 2
-        inner_height = self.height() - border * 2
-        main_inner_width = round(WINDOW.base_width * scale) - border * 2
-        main_inner_width = min(inner_width, max(1, main_inner_width))
+        inner_width = max(1, self.width() - border * 2)
+        inner_height = max(1, self.height() - border * 2)
+        main_inner_width = inner_width
 
         self.frame.setGeometry(border, border, inner_width, inner_height)
         # Do not apply a binary region mask to the frame. QRegion clips are
         # integer-only and visibly staircase the rounded corners. The body and
         # title bar now render their own antialiased rounded edges instead.
         self.frame.clearMask()
-        self.body.set_corner_radius(14 * scale)
+        # A maximized window fills the screen edge to edge, so it has square
+        # corners like every other maximized window.
+        self.body.set_corner_radius(0 if self.isMaximized() else 14 * scale)
         self.title_bar.apply_scale(scale)
         navigation_height = round(NavigationPanel.BASE_HEIGHT * scale)
         self.navigation_reveal.setGeometry(
@@ -2240,11 +2356,15 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         page_height = max(1, inner_height - body_y)
         self.page_stack.setGeometry(0, body_y, main_inner_width, page_height)
 
+        # Only the page on screen is laid out on each resize step. The others
+        # are laid out for the new size when they are next shown.
+        current = self.page_stack.currentWidget()
         for page in self.pages.values():
             page.setGeometry(0, 0, main_inner_width, page_height)
-            apply_scale = getattr(page, "apply_scale", None)
-            if callable(apply_scale):
-                apply_scale(scale)
+            if all_pages or page is current:
+                self._layout_page(page)
+            else:
+                self._pages_needing_layout.add(id(page))
 
         if hasattr(self, "app_confirmation"):
             if self._confirmation_active or self._confirmation_transitioning:
@@ -2264,21 +2384,23 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
             self.navigation_panel.raise_()
         self.title_bar.raise_()
 
-        app = QApplication.instance()
-        if app is not None:
-            app.setStyleSheet(build_stylesheet(self.appearance_tokens, scale))
+    def _layout_page(self, page: QWidget) -> None:
+        self._pages_needing_layout.discard(id(page))
+        apply_scale = getattr(page, "apply_scale", None)
+        if callable(apply_scale):
+            apply_scale(self.scale_factor)
 
     def resizeEvent(self, event) -> None:
-        if self._scale_animation_active:
-            overlay = self._scale_transition_overlay
-            if overlay is not None:
-                overlay.setGeometry(self.rect())
-                overlay.raise_()
-            super().resizeEvent(event)
-            return
         if hasattr(self, "navigation_panel") and self.navigation_panel.isVisible():
             self.navigation_panel.close_panel()
-        self._apply_scale()
+        if hasattr(self, "pages"):
+            self._layout_for_size()
+            launch = getattr(self, "launch_screen", None)
+            try:
+                if launch is not None and launch.isVisible():
+                    launch.sync_to_host()
+            except RuntimeError:
+                pass
         super().resizeEvent(event)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
@@ -2292,9 +2414,13 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         super().keyPressEvent(event)
 
     def changeEvent(self, event) -> None:
-        forbidden = Qt.WindowState.WindowFullScreen | Qt.WindowState.WindowMaximized
-        if self.windowState() & forbidden:
+        # Maximize is allowed like in any normal app. Full screen is kept for
+        # the media player and Preview, which open their own full-screen view.
+        if self.windowState() & Qt.WindowState.WindowFullScreen:
             QTimer.singleShot(0, self._restore_from_forbidden_window_state)
+        if event.type() == QEvent.Type.WindowStateChange and hasattr(self, "pages"):
+            self._layout_for_size()
+            self.update()
         minimized = bool(self.windowState() & Qt.WindowState.WindowMinimized)
         if hasattr(self, "navigation_panel") and minimized and self.navigation_panel.isVisible():
             self.navigation_panel.close_panel()
@@ -2310,129 +2436,6 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         widget.setMouseTracking(True)
         for child in widget.findChildren(QWidget):
             child.setMouseTracking(True)
-
-    def _restored_scale(self) -> float:
-        try:
-            value = float(self.settings.value("window/scale", 1.0))
-        except (TypeError, ValueError):
-            value = 1.0
-        return max(WINDOW.min_scale, min(self.max_fitting_scale(), value))
-
-    def max_fitting_scale(self) -> float:
-        """Largest interface scale at which the window fits the screen it is on.
-
-        Screen sizes from Qt are already in Windows-scaled (logical) pixels, so
-        this also accounts for the Windows display scale.
-        """
-        screen = None
-        try:
-            screen = self.screen()
-        except RuntimeError:
-            screen = None
-        screen = screen or QApplication.primaryScreen()
-        if screen is None:
-            return WINDOW.max_scale
-        available = screen.availableGeometry()
-        if available.width() <= 0 or available.height() <= 0:
-            return WINDOW.max_scale
-        fit = min(
-            available.width() / WINDOW.base_width,
-            available.height() / WINDOW.base_height,
-        )
-        return max(WINDOW.min_scale, min(WINDOW.max_scale, fit))
-
-    def set_interface_scale(self, scale: float) -> None:
-        """Animate one stable window snapshot, then apply the final scale once."""
-        scale = max(WINDOW.min_scale, min(self.max_fitting_scale(), float(scale)))
-        if not self._scale_animation_active and abs(scale - self.scale_factor) < 0.0001:
-            return
-        if self._scale_animation_active and abs(scale - self._pending_interface_scale) < 0.0001:
-            return
-        self._start_interface_scale_animation(scale)
-
-    def _target_geometry_for_scale(self, scale: float) -> QRect:
-        width, height = self._size_for_scale(scale)
-        center = self.geometry().center()
-        x = center.x() - width // 2
-        y = center.y() - height // 2
-        screen = self.screen() or QApplication.primaryScreen()
-        if screen is not None:
-            available = screen.availableGeometry()
-            if width >= available.width():
-                x = available.left()
-            else:
-                x = max(available.left(), min(x, available.right() - width + 1))
-            if height >= available.height():
-                y = available.top()
-            else:
-                y = max(available.top(), min(y, available.bottom() - height + 1))
-        return QRect(x, y, width, height)
-
-    def _start_interface_scale_animation(self, scale: float) -> None:
-        if hasattr(self, "navigation_panel") and self.navigation_panel.isVisible():
-            self.navigation_panel.close_panel()
-
-        if self._scale_animation is not None:
-            self._scale_animation.stop()
-            self._scale_animation.deleteLater()
-            self._scale_animation = None
-
-        if not self._scale_animation_active:
-            overlay = ScaleTransitionOverlay(self)
-            overlay.set_snapshot(self.grab())
-            overlay.setGeometry(self.rect())
-            overlay.show()
-            overlay.raise_()
-            self._scale_transition_overlay = overlay
-            self._scale_animation_active = True
-            # Release the fixed-size constraint only for the geometry animation.
-            self.setMinimumSize(1, 1)
-            self.setMaximumSize(16_777_215, 16_777_215)
-
-        self._pending_interface_scale = scale
-        self._pending_interface_geometry = self._target_geometry_for_scale(scale)
-        animation = QPropertyAnimation(self, b"geometry", self)
-        animation.setDuration(340)
-        animation.setStartValue(self.geometry())
-        animation.setEndValue(self._pending_interface_geometry)
-        animation.setEasingCurve(QEasingCurve.Type.OutCubic)
-        animation.finished.connect(
-            lambda current=animation: self._finish_interface_scale_animation(current)
-        )
-        self._scale_animation = animation
-        animation.start()
-
-    def _finish_interface_scale_animation(self, animation: QPropertyAnimation) -> None:
-        if animation is not self._scale_animation:
-            return
-        scale = self._pending_interface_scale
-        target = self._pending_interface_geometry
-        self.scale_factor = scale
-        self.settings.setValue("window/scale", scale)
-        self.setFixedSize(target.width(), target.height())
-        self.setGeometry(target)
-        # The expensive geometry and stylesheet pass happens exactly once,
-        # while the transition snapshot is still covering the live interface.
-        self._apply_scale()
-        self._keep_window_on_screen()
-        preferences = self.pages.get("preferences")
-        if preferences is not None:
-            preferences.sync_interface_scale(scale)  # type: ignore[attr-defined]
-        self.update()
-        QTimer.singleShot(16, lambda current=animation: self._complete_interface_scale_animation(current))
-
-    def _complete_interface_scale_animation(self, animation: QPropertyAnimation) -> None:
-        if animation is not self._scale_animation:
-            return
-        overlay = self._scale_transition_overlay
-        if overlay is not None:
-            overlay.hide()
-            overlay.deleteLater()
-        self._scale_transition_overlay = None
-        self._scale_animation_active = False
-        animation.deleteLater()
-        self._scale_animation = None
-        self.update()
 
     def _center_on_screen(self) -> None:
         screen = QApplication.primaryScreen()
@@ -2623,7 +2626,6 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
     def restart_application(self) -> None:
         if self._guard_quit_while_working("restart"):
             return
-        self.settings.setValue("window/scale", self.scale_factor)
         self.settings.sync()
 
         if getattr(sys, "frozen", False):
@@ -2919,7 +2921,6 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         app = QApplication.instance()
         if app is not None:
             app.removeEventFilter(self)
-        self.settings.setValue("window/scale", self.scale_factor)
         self.settings.sync()
         signin = getattr(self, "_signin_worker", None)
         if signin is not None:

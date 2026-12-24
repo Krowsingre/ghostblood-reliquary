@@ -13,8 +13,6 @@ ORGANIZATION_NAME = "Krowsingre"
 class WindowSpec:
     base_width: int = 720
     base_height: int = 450
-    min_scale: float = 0.75
-    max_scale: float = 1.75
     resize_border: int = 7
     corner_radius: int = 11
     title_bar_height: int = 52

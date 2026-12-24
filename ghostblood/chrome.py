@@ -14,39 +14,6 @@ from PySide6.QtWidgets import QLabel, QPushButton, QWidget
 from .config import APP_NAME, WINDOW
 from .unlocks import MUSIC_UNLOCK_BIT
 
-class ScaleTransitionOverlay(QWidget):
-    """Lightweight snapshot surface used during whole-window scale changes."""
-
-    def __init__(self, parent: QWidget) -> None:
-        super().__init__(parent)
-        self._snapshot = QPixmap()
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-
-    def set_snapshot(self, snapshot: QPixmap) -> None:
-        self._snapshot = snapshot
-        self.update()
-
-    def paintEvent(self, _event) -> None:
-        if self._snapshot.isNull():
-            return
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-        painter.drawPixmap(self.rect(), self._snapshot)
-
-    def mousePressEvent(self, event) -> None:
-        event.accept()
-
-    def mouseReleaseEvent(self, event) -> None:
-        event.accept()
-
-    def mouseDoubleClickEvent(self, event) -> None:
-        event.accept()
-
-    def wheelEvent(self, event) -> None:
-        event.accept()
-
-
 class TintedIconLabel(QWidget):
     def __init__(self, mask_path: Path, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -227,6 +194,8 @@ class BodySurface(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._background = QPixmap()
+        self._background_path = ""
+        self._scaled_cache = QPixmap()
         self._corner_radius = 14.0
         self._motion_enabled = True
         self._motion_elapsed = 0.0
@@ -241,8 +210,29 @@ class BodySurface(QWidget):
 
     def configure_background(self, background_path: Path | None = None) -> None:
         if background_path is not None:
-            self._background = QPixmap(str(background_path))
+            path = str(background_path)
+            if path != self._background_path:
+                self._background_path = path
+                self._background = QPixmap(path)
+                self._scaled_cache = QPixmap()
         self.update()
+
+    def _scaled_background(self) -> QPixmap:
+        """The background scaled to the current size, scaled once per size.
+
+        The background repaints many times a second (motion, and every step of
+        a live window resize), so the smooth rescale is cached.
+        """
+        target = self._background.size().scaled(
+            self.size(), Qt.AspectRatioMode.KeepAspectRatioByExpanding
+        )
+        if self._scaled_cache.isNull() or self._scaled_cache.size() != target:
+            self._scaled_cache = self._background.scaled(
+                target,
+                Qt.AspectRatioMode.IgnoreAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+        return self._scaled_cache
 
     def set_corner_radius(self, radius: float) -> None:
         self._corner_radius = max(0.0, float(radius))
@@ -413,11 +403,7 @@ class BodySurface(QWidget):
         painter.setClipPath(clip_path)
 
         if not self._background.isNull():
-            scaled = self._background.scaled(
-                self.size(),
-                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                Qt.TransformationMode.SmoothTransformation,
-            )
+            scaled = self._scaled_background()
             x = (self.width() - scaled.width()) // 2
             y = (self.height() - scaled.height()) // 2
             painter.drawPixmap(x, y, scaled)
@@ -865,8 +851,20 @@ class TitleBar(QWidget):
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         if self._drag_origin is not None and self._window_origin is not None and event.buttons() & Qt.MouseButton.LeftButton:
-            delta = event.globalPosition().toPoint() - self._drag_origin
-            self.window_ref.move(self._window_origin + delta)
+            global_pos = event.globalPosition().toPoint()
+            window = self.window_ref
+            if window.isMaximized():
+                # Dragging a maximized window restores it under the pointer,
+                # keeping the pointer at the same share of the title bar.
+                share = event.position().x() / max(1, self.width())
+                window.showNormal()
+                self._window_origin = QPoint(
+                    global_pos.x() - round(window.width() * share),
+                    global_pos.y() - round(event.position().y()) - WINDOW.resize_border,
+                )
+                self._drag_origin = global_pos
+            delta = global_pos - self._drag_origin
+            window.move(self._window_origin + delta)
             event.accept()
             return
         super().mouseMoveEvent(event)
@@ -875,3 +873,20 @@ class TitleBar(QWidget):
         self._drag_origin = None
         self._window_origin = None
         super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        # Double-clicking the title bar maximizes and restores, as in any
+        # Windows app.
+        if event.button() == Qt.MouseButton.LeftButton:
+            child = self.childAt(event.position().toPoint())
+            if child not in {self.menu_button, self.minimize_button, self.close_button}:
+                self._drag_origin = None
+                self._window_origin = None
+                window = self.window_ref
+                if window.isMaximized():
+                    window.showNormal()
+                else:
+                    window.showMaximized()
+                event.accept()
+                return
+        super().mouseDoubleClickEvent(event)
