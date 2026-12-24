@@ -38,7 +38,6 @@ exe = EXE(
     [],
     exclude_binaries=True,
     name="Ghostblood Reliquary",
-    icon=str(project_root / "data" / "ghostblood.ico"),
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

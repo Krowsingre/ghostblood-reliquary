@@ -298,21 +298,3 @@ class PackagingTests(unittest.TestCase):
         workflow = (ROOT / ".github" / "workflows" / "windows-build.yml").read_text(encoding="utf-8")
         self.assertIn("tags: ['v*']", workflow)
         self.assertIn("startsWith(github.ref, 'refs/tags/v')", workflow)
-
-    def test_the_app_has_its_icon_everywhere(self) -> None:
-        import struct
-
-        data = (ROOT / "data" / "ghostblood.ico").read_bytes()
-        _reserved, kind, count = struct.unpack_from("<HHH", data, 0)
-        self.assertEqual(kind, 1)  # an icon file
-        sizes = set()
-        for index in range(count):
-            width, height = struct.unpack_from("<BB", data, 6 + 16 * index)
-            sizes.add((width or 256, height or 256))
-        for size in ((16, 16), (32, 32), (48, 48), (256, 256)):
-            self.assertIn(size, sizes)
-        self.assertIn('icon=str(project_root / "data" / "ghostblood.ico")', (ROOT / "ghostblood.spec").read_text(encoding="utf-8"))
-        script = (ROOT / "installer" / "ghostblood.iss").read_text(encoding="utf-8")
-        self.assertIn("SetupIconFile=..\\data\\ghostblood.ico", script)
-        self.assertIn('data" / "ghostblood.ico"', (ROOT / "ghostblood" / "app.py").read_text(encoding="utf-8"))
-
