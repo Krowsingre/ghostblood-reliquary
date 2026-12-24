@@ -4,6 +4,7 @@
 - Interface Scale is removed. It worked by stretching a screenshot of the window and then redrawing, which is what made the window blur and then snap. Text and controls now stay at their normal size, and a bigger window gives more room. Windows display scaling still applies. The old saved scale is deleted on start.
 - Settings fills the window: General and Maintenance rows widen with the window (up to a readable width), the Downloads history table widens with its URL column, and the folder picker and Guide sit in the middle.
 - Home keeps its function bar centred, with the version line at the bottom. Preview and the media player fill the window.
+- Settings has rounded bottom corners again, matching the window. The parchment used to paint a plain rectangle over them.
 - Not yet converted to fill the window (they keep their design size and stay centred): the Home function bar and its cards, Transfer, and Guide.
 - The window opens at the default size each time; it does not yet remember its size and position.
 

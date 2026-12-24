@@ -130,6 +130,7 @@ class PreferencesBackdrop(QWidget):
         super().__init__(parent)
         self._background = QPixmap()
         self._scaled_cache = QPixmap()
+        self._bottom_corner_radius = 0.0
         self._right_sigil = QPixmap()
         self._left_sigil = QPixmap()
         self._heading_ornament = QPixmap()
@@ -172,6 +173,20 @@ class PreferencesBackdrop(QWidget):
     def set_active_section(self, section_id: str) -> None:
         self._active_section = str(section_id)
         self.update()
+
+    def set_bottom_corner_radius(self, radius: float) -> None:
+        """Round the bottom corners to match the window's own corners.
+
+        The parchment reaches the bottom of the window, so without this it
+        would paint square corners over the window's rounded ones.
+        """
+        radius = max(0.0, float(radius))
+        if radius != self._bottom_corner_radius:
+            self._bottom_corner_radius = radius
+            self.update()
+
+    def bottom_corner_radius(self) -> float:
+        return self._bottom_corner_radius
 
     def set_motion_enabled(self, enabled: bool) -> None:
         enabled = bool(enabled)
@@ -257,6 +272,17 @@ class PreferencesBackdrop(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        radius = self._bottom_corner_radius
+        if radius > 0:
+            # The same antialiased rounded rectangle the window body uses,
+            # extended above the top so only the bottom corners are rounded.
+            clip = QPainterPath()
+            clip.addRoundedRect(
+                QRectF(0, -2 * radius, self.width() - 1, self.height() - 1 + 2 * radius),
+                radius,
+                radius,
+            )
+            painter.setClipPath(clip)
 
         if not self._background.isNull():
             target_size = self._background.size().scaled(

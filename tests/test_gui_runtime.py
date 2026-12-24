@@ -2447,6 +2447,26 @@ class GuiRuntimeTests(unittest.TestCase):
         self.assertEqual(guide.size().toTuple(), (706, 384))
         self.assertAlmostEqual(guide.center().x(), preferences.width() / 2, delta=2)
 
+    def test_settings_keeps_the_windows_rounded_bottom_corners(self) -> None:
+        window = self.build_window()
+        window.show_page("preferences")
+        preferences = window.pages["preferences"]
+        self.app.processEvents()
+        surface = preferences.preferences_surface
+        self.assertEqual(surface.bottom_corner_radius(), window.body.corner_radius())
+        image = window.grab().toImage()
+        border = 7
+        bottom = window.height() - border - 2
+        # The very corner pixel is outside the rounded body, so the parchment
+        # must not cover it; a pixel just inside the curve is opaque.
+        for x in (border + 1, window.width() - border - 2):
+            self.assertLess(image.pixelColor(x, bottom).alpha(), 128)
+        self.assertEqual(image.pixelColor(window.width() // 2, bottom).alpha(), 255)
+        window.showMaximized()
+        self.app.processEvents()
+        if window.isMaximized():
+            self.assertEqual(surface.bottom_corner_radius(), 0)
+
     def test_home_function_bar_stays_centred_in_a_wider_window(self) -> None:
         window = self.build_window()
         home = window.pages["home"]

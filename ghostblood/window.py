@@ -2334,6 +2334,10 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         # A maximized window fills the screen edge to edge, so it has square
         # corners like every other maximized window.
         self.body.set_corner_radius(0 if self.isMaximized() else 14 * scale)
+        preferences = self.pages.get("preferences") if hasattr(self, "pages") else None
+        surface = getattr(preferences, "preferences_surface", None)
+        if surface is not None:
+            surface.set_bottom_corner_radius(self.body.corner_radius())
         self.title_bar.apply_scale(scale)
         navigation_height = round(NavigationPanel.BASE_HEIGHT * scale)
         self.navigation_reveal.setGeometry(
