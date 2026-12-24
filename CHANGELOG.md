@@ -1,3 +1,6 @@
+## v1.2.12 Alpha - Settings redesign, Update on Startup and safety fixes
+
+- First version published through the release workflow as a signed update (v1.2.12-alpha with latest.json). Copies from this build onward can update themselves.
 - Preferences > General, redesigned:
   - The side menu and Restore Defaults stay in place; only the settings scroll. Nothing overlaps or is cut off at the bottom, and Stricter Task Coordination has a row of its own.
   - No section headings or descriptions. Four groups are separated by a line: Interface Scale and Background Motion; download folder, Download Quality, acceleration and simultaneous downloads; Start in Minimized Mode and Update on Startup; Validate Downloads and Stricter Task Coordination.
