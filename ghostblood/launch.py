@@ -522,7 +522,9 @@ class LaunchActionButton(QWidget):
         self.setAutoFillBackground(False)
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.ArrowCursor)
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        # Like the Close icon, the button gets keyboard focus only from the
+        # launch screen's own Tab handling, never automatically.
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
         self._ellipsis_timer = QTimer(self)
         self._ellipsis_timer.setInterval(525)
@@ -1292,6 +1294,7 @@ class LaunchScreen(QWidget):
             )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAutoFillBackground(False)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         if self._shared_host_background:
             self.sync_to_host()
         else:
@@ -1361,8 +1364,9 @@ class LaunchScreen(QWidget):
         if index is None:
             target = stops[-1] if backward else stops[0]
         elif (backward and index == 0) or (not backward and index == len(stops) - 1):
-            if focus is not None:
-                focus.clearFocus()
+            # The "none" stop: no control is selected, and the launch screen
+            # itself keeps the keyboard so Enter still unseals.
+            self.setFocus(Qt.FocusReason.OtherFocusReason)
             return True
         else:
             target = stops[index + (-1 if backward else 1)]
@@ -1570,6 +1574,12 @@ class LaunchScreen(QWidget):
             if self._host_window.isVisible():
                 self._host_window.close()
         super().closeEvent(event)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        # The launch screen itself holds keyboard focus when it opens, so no
+        # control starts out selected and Enter unseals once ready.
+        self.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def keyPressEvent(self, event) -> None:
         if self.launch_button.is_ready and event.key() in {

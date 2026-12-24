@@ -10,21 +10,30 @@ from ghostblood.chrome import TitleControlButton
 
 
 class TitleBarFocusTests(unittest.TestCase):
-    def test_the_menu_button_is_not_focused_when_a_window_opens_but_tab_still_reaches_it(self) -> None:
+    def test_title_bar_controls_never_take_focus_by_themselves_but_tab_reaches_them(self) -> None:
         app = QApplication.instance() or QApplication([])
         host = QWidget()
-        button = TitleControlButton(TitleControlButton.MENU, host)
+        buttons = [
+            TitleControlButton(kind, host)
+            for kind in (
+                TitleControlButton.MENU,
+                TitleControlButton.MINIMIZE,
+                TitleControlButton.MAXIMIZE,
+                TitleControlButton.CLOSE,
+            )
+        ]
+        for button in buttons:
+            self.assertEqual(button.focusPolicy(), Qt.FocusPolicy.NoFocus)
         host.show()
         host.activateWindow()
-        app.processEvents()
-        # What Qt does by itself when a window opens: focus the first control, not through our code.
-        QWidget.setFocus(button, Qt.FocusReason.ActiveWindowFocusReason)
         for _ in range(3):
             app.processEvents()
-        self.assertFalse(button.hasFocus())
-        button.setFocus(Qt.FocusReason.TabFocusReason)
+        # Opening the window picks no control.
+        self.assertFalse(any(button.hasFocus() for button in buttons))
+        # Ghostblood's own Tab handling focuses a control explicitly.
+        buttons[0].setFocus(Qt.FocusReason.TabFocusReason)
         app.processEvents()
-        self.assertTrue(button.hasFocus() or not host.isActiveWindow())
+        self.assertTrue(buttons[0].hasFocus() or not host.isActiveWindow())
         host.close()
 
 

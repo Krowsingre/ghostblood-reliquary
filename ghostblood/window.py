@@ -2424,6 +2424,7 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
             QTimer.singleShot(0, self._restore_from_forbidden_window_state)
         if event.type() == QEvent.Type.WindowStateChange and hasattr(self, "pages"):
             self._layout_for_size()
+            self.title_bar.sync_window_state()
             self.update()
         minimized = bool(self.windowState() & Qt.WindowState.WindowMinimized)
         if hasattr(self, "navigation_panel") and minimized and self.navigation_panel.isVisible():

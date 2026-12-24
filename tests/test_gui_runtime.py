@@ -1888,7 +1888,8 @@ class GuiRuntimeTests(unittest.TestCase):
         launch.advance_tab()
         self.assertIs(QApplication.focusWidget(), launch.launch_bar.title_bar.close_button)
         launch.advance_tab()
-        self.assertIsNone(QApplication.focusWidget())
+        # "None": no control is selected; the launch screen keeps the keyboard.
+        self.assertIn(QApplication.focusWidget(), (None, launch))
         launch.advance_tab()
         self.assertIs(QApplication.focusWidget(), launch.launch_bar.title_bar.close_button)
         launch.close()
@@ -2466,6 +2467,46 @@ class GuiRuntimeTests(unittest.TestCase):
         self.app.processEvents()
         if window.isMaximized():
             self.assertEqual(surface.bottom_corner_radius(), 0)
+
+    def test_title_bar_has_a_maximize_button_between_minimize_and_close(self) -> None:
+        window = self.build_window()
+        bar = window.title_bar
+        self.assertLess(bar.minimize_button.x(), bar.maximize_button.x())
+        self.assertLess(bar.maximize_button.x(), bar.close_button.x())
+        self.assertLess(bar.divider.x(), bar.minimize_button.x())
+        self.assertLess(bar.menu_button.x(), bar.divider.x())
+        self.assertEqual(bar.maximize_button.size(), bar.close_button.size())
+        self.assertEqual(bar.maximize_button.objectName(), bar.close_button.objectName())
+        self.assertEqual(bar.maximize_button.toolTip(), "Maximize")
+        bar.maximize_button.click()
+        self.app.processEvents()
+        if not window.isMaximized():
+            self.skipTest("platform does not maximize windows")
+        self.assertEqual(bar.maximize_button.toolTip(), "Restore")
+        bar.maximize_button.click()
+        self.app.processEvents()
+        self.assertFalse(window.isMaximized())
+        self.assertEqual(bar.maximize_button.toolTip(), "Maximize")
+
+    def test_no_title_bar_control_looks_selected_when_a_window_opens(self) -> None:
+        window = self.build_window()
+        window.activateWindow()
+        QTest.qWait(50)
+        bar = window.title_bar
+        for button in (bar.menu_button, bar.minimize_button, bar.maximize_button, bar.close_button):
+            self.assertFalse(button.hasFocus())
+        window.prepare_launch_overlay()
+        launch = LaunchScreen(self.paths.packaged_data, 1.0, host_window=window)
+        window.launch_screen = launch
+        launch.sync_to_host()
+        launch.show()
+        launch.activateWindow()
+        QTest.qWait(50)
+        # The launch screen itself holds the keyboard; no control is selected.
+        self.assertFalse(launch.launch_bar.title_bar.close_button.hasFocus())
+        self.assertFalse(launch.launch_button.hasFocus())
+        focus = QApplication.focusWidget()
+        self.assertTrue(focus is None or focus is launch)
 
     def test_home_function_bar_stays_centred_in_a_wider_window(self) -> None:
         window = self.build_window()

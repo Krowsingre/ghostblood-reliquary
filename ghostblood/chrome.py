@@ -45,21 +45,24 @@ class TintedIconLabel(QWidget):
 class TitleControlButton(QPushButton):
     MENU = "menu"
     MINIMIZE = "minimize"
+    MAXIMIZE = "maximize"
     CLOSE = "close"
 
     def __init__(self, control_type: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.control_type = control_type
-        self._focus_requested = False
-        self._focus_serial = 0
         self.setText("")
         self.setObjectName("TitleControlButton")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFlat(True)
+        # Qt never gives a title bar control keyboard focus by itself: not
+        # when the window opens or is activated (it would pick the first
+        # focusable control, which was Close on the launch screen), and not
+        # on a mouse click. Ghostblood's own Tab handling still moves focus
+        # here explicitly with setFocus().
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         if control_type == self.MENU:
             self.setCheckable(True)
-            # Reachable by keyboard: Tab highlights it, Enter opens the menu.
-            self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
     def keyPressEvent(self, event) -> None:
         if self.control_type == self.MENU and event.key() in {
@@ -74,27 +77,7 @@ class TitleControlButton(QPushButton):
                 return
         super().keyPressEvent(event)
 
-    def setFocus(self, *args) -> None:  # noqa: N802
-        """Focus asked for by the program (the Tab key handling) is always honoured."""
-        self._focus_requested = True
-        self._focus_serial += 1
-        super().setFocus(*args)
-
-    def _clear_if_not_requested(self, serial: int) -> None:
-        if serial == self._focus_serial:
-            self.clearFocus()
-
     def focusInEvent(self, event) -> None:
-        requested, self._focus_requested = self._focus_requested, False
-        if self.control_type == self.MENU and not requested and event.reason() in {
-            Qt.FocusReason.ActiveWindowFocusReason,
-            Qt.FocusReason.OtherFocusReason,
-        }:
-            # When a window opens or is brought back, Qt hands focus to the first
-            # control it finds. Only the Tab key should land here.
-            serial = self._focus_serial
-            QTimer.singleShot(0, lambda: self._clear_if_not_requested(serial))
-            return
         super().focusInEvent(event)
         self.update()
 
@@ -139,6 +122,31 @@ class TitleControlButton(QPushButton):
                 painter.drawLine(center_x - half, y, center_x + half, y)
         elif self.control_type == self.MINIMIZE:
             painter.drawLine(center_x - half, center_y, center_x + half, center_y)
+        elif self.control_type == self.MAXIMIZE:
+            # A square, or two overlapping squares (Restore) while maximized,
+            # drawn with the same pen as the other controls.
+            side = round(icon_width * 0.62)
+            box_half = side // 2
+            window = self.window()
+            if window is not None and window.isMaximized():
+                offset = max(3, round(side * 0.24))
+                front = QRect(
+                    center_x - box_half - offset // 2,
+                    center_y - box_half + offset // 2,
+                    side - offset,
+                    side - offset,
+                )
+                painter.drawRect(front)
+                back_left = front.left() + offset
+                back_top = front.top() - offset
+                back_right = front.right() + offset
+                back_bottom = front.bottom() - offset
+                painter.drawLine(back_left, front.top(), back_left, back_top)
+                painter.drawLine(back_left, back_top, back_right, back_top)
+                painter.drawLine(back_right, back_top, back_right, back_bottom)
+                painter.drawLine(back_right, back_bottom, front.right(), back_bottom)
+            else:
+                painter.drawRect(QRect(center_x - box_half, center_y - box_half, side, side))
         else:
             cross_half = round(icon_width * 0.36)
             painter.drawLine(
@@ -805,6 +813,10 @@ class TitleBar(QWidget):
         self.minimize_button.setToolTip("Minimize")
         self.minimize_button.clicked.connect(window.showMinimized)
 
+        self.maximize_button = TitleControlButton(TitleControlButton.MAXIMIZE, self)
+        self.maximize_button.setToolTip("Maximize")
+        self.maximize_button.clicked.connect(self.toggle_maximized)
+
         self.close_button = TitleControlButton(TitleControlButton.CLOSE, self)
         self.close_button.setToolTip("Close")
         self.close_button.clicked.connect(window.close)
@@ -821,26 +833,45 @@ class TitleBar(QWidget):
         )
         self.title.setGeometry(round(62 * scale), 0, round(360 * scale), height)
 
+        # Windows order, right to left: Close, Maximize, Minimize.
         self.close_button.setGeometry(
             self.width() - round(50 * scale), 0, button_width, height
         )
-        self.minimize_button.setGeometry(
+        self.maximize_button.setGeometry(
             self.width() - round(98 * scale), 0, button_width, height
         )
+        self.minimize_button.setGeometry(
+            self.width() - round(146 * scale), 0, button_width, height
+        )
         self.divider.setGeometry(
-            self.width() - round(112 * scale),
+            self.width() - round(160 * scale),
             round(9 * scale),
             max(1, round(scale)),
             round(36 * scale),
         )
         self.menu_button.setGeometry(
-            self.width() - round(174 * scale), 0, button_width, height
+            self.width() - round(222 * scale), 0, button_width, height
         )
+
+    def toggle_maximized(self) -> None:
+        window = self.window_ref
+        if window.isMaximized():
+            window.showNormal()
+        else:
+            window.showMaximized()
+
+    def sync_window_state(self) -> None:
+        """Show Maximize or Restore to match the window."""
+        maximized = self.window_ref.isMaximized()
+        self.maximize_button.setToolTip("Restore" if maximized else "Maximize")
+        self.maximize_button.update()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             child = self.childAt(event.position().toPoint())
-            if child in {self.menu_button, self.minimize_button, self.close_button}:
+            if child in {
+                self.menu_button, self.minimize_button, self.maximize_button, self.close_button
+            }:
                 super().mousePressEvent(event)
                 return
             self._drag_origin = event.globalPosition().toPoint()
@@ -879,14 +910,12 @@ class TitleBar(QWidget):
         # Windows app.
         if event.button() == Qt.MouseButton.LeftButton:
             child = self.childAt(event.position().toPoint())
-            if child not in {self.menu_button, self.minimize_button, self.close_button}:
+            if child not in {
+                self.menu_button, self.minimize_button, self.maximize_button, self.close_button
+            }:
                 self._drag_origin = None
                 self._window_origin = None
-                window = self.window_ref
-                if window.isMaximized():
-                    window.showNormal()
-                else:
-                    window.showMaximized()
+                self.toggle_maximized()
                 event.accept()
                 return
         super().mouseDoubleClickEvent(event)
