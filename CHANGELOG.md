@@ -5,6 +5,7 @@
 - Settings fills the window: General and Maintenance rows widen with the window (up to a readable width), the Downloads history table widens with its URL column, and the folder picker and Guide sit in the middle.
 - Home keeps its function bar centred, with the version line at the bottom. Preview and the media player fill the window.
 - Settings has rounded bottom corners again, matching the window. The parchment used to paint a plain rectangle over them.
+- Windows installer: each build now also makes `Ghostblood-Reliquary-Setup-<version>.exe` (installs for your user only, no administrator prompt, Start menu entry, optional desktop icon, uninstaller in Installed apps). The build installs it, runs it and uninstalls it as a test. The app has its own icon. Self-update still uses the zip, so copies of 1.2.12 keep updating.
 - Not yet converted to fill the window (they keep their design size and stay centred): the Home function bar and its cards, Transfer, and Guide.
 - The window opens at the default size each time; it does not yet remember its size and position.
 
