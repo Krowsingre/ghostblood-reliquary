@@ -121,6 +121,20 @@ def run(argv: list[str] | None = None) -> int:
         QSettings.Format.IniFormat,
     )
 
+    # Update on Startup: a newer version staged by an earlier run is swapped
+    # in before any window opens. The helper waits for this process to exit.
+    if not (args.smoke_test or args.screenshot):
+        from . import app_update
+
+        try:
+            if settings.value(app_update.SETTING_KEY, True, type=bool):
+                if app_update.apply_staged_update(paths.app_data):
+                    return 0
+            app_update.clean_after_update(paths.app_data)
+        except Exception:
+            # A failed update never stops Ghostblood from starting.
+            pass
+
     # Build Home once, before launch is shown. Launch is a transparent child
     # overlay inside this same native window, so GhostbloodWindow.body remains
     # the one and only visible background and Windows sees one application window
@@ -253,6 +267,10 @@ def run(argv: list[str] | None = None) -> int:
             if not (args.smoke_test or args.screenshot):
                 # GB-022: the yt-dlp refresh runs after Home, in the background.
                 QTimer.singleShot(3000, window.start_background_tool_refresh)
+                # Update on Startup looks for a newer Ghostblood a little later,
+                # so it never slows the first screen.
+                QTimer.singleShot(8000, window.start_background_app_update)
+                app.aboutToQuit.connect(window.stop_background_app_update)
             issues = state.pop("setup_issues", None)
             if issues is not None:
                 QTimer.singleShot(600, lambda: window.offer_setup_retry(issues))

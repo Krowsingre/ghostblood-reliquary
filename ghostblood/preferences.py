@@ -11,7 +11,7 @@ from PySide6.QtCore import (
     QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRect, QRectF, QSize, QTimer, QUrl, Qt, Signal
 )
 from PySide6.QtGui import (
-    QBrush, QColor, QDesktopServices, QFont, QIcon, QLinearGradient, QPainter,
+    QBrush, QColor, QDesktopServices, QFont, QFontMetrics, QIcon, QLinearGradient, QPainter,
     QPainterPath, QPen, QPixmap, QRadialGradient
 )
 from PySide6.QtWidgets import (
@@ -28,6 +28,12 @@ from .pages import (
     GuideReleaseTimeline, GuideStepRow, GuideTopicDelegate, OrnateGhostbloodPanel,
     ToggleSwitch, scaled_rect,
 )
+
+UPDATE_ON_STARTUP_KEY = "updates/auto_check"
+ASK_EVERY_TIME = "Ask every time"
+DOWNLOAD_QUALITY_CHOICES = (ASK_EVERY_TIME, "Highest", "High", "Medium", "Low", "Lowest")
+SCROLL_LEFT = 165
+
 
 class ScrollSidebarPage(QWidget):
     CONTENT_WIDTH = 570
@@ -300,25 +306,12 @@ class PreferencesBackdrop(QWidget):
 
         logical_height = self.height() / sx if sx > 0 else self.REFERENCE_HEIGHT
         sidebar_end_y = max(330.0, logical_height - 8.0)
-        footer_ornament_y = max(350.0, logical_height - 34.0)
 
         painter.setPen(QPen(QColor("#D8D2CC"), max(1.0, sx)))
         painter.drawLine(
             QPointF(155 * sx, 8 * sy),
             QPointF(155 * sx, sidebar_end_y * sy),
         )
-
-        if self._active_section == "general":
-            for y in (83, 153, 185, 217, 249, 307, 339):
-                painter.drawLine(
-                    QPointF(180 * sx, y * sy),
-                    QPointF(682 * sx, y * sy),
-                )
-        elif self._active_section == "maintenance":
-            painter.drawLine(
-                QPointF(180 * sx, 132 * sy),
-                QPointF(682 * sx, 132 * sy),
-            )
 
         marker_index = {
             "general": 0,
@@ -332,13 +325,6 @@ class PreferencesBackdrop(QWidget):
                 self._active_marker,
                 QRectF(self._active_marker.rect()),
             )
-
-        if (
-            self._active_section in {"general", "downloads", "maintenance"}
-            and not self._footer_ornament.isNull()
-        ):
-            target = QRectF(310 * sx, footer_ornament_y * sy, 86 * sx, 14 * sy)
-            painter.drawPixmap(target, self._footer_ornament, QRectF(self._footer_ornament.rect()))
 
         painter.end()
         super().paintEvent(event)
@@ -456,17 +442,19 @@ class MinimalPreferenceRow(QWidget):
         text_x = icon_width + (8 if has_icon else 0)
         toggle_width = 54
         alternate_width = 132
+        reserved = 0 if self._toggle_hidden else toggle_width + 10
+        if self._alternate_control is not None and not self._alternate_control.isHidden():
+            reserved += alternate_width + 10
+        text_width = max(40, logical_width - text_x - max(64, reserved))
         self.icon.setGeometry(scaled_rect(scale, 0, 3, icon_width, max(26, logical_height - 6)))
         if self.description.isVisible() and self.description.text().strip():
-            self.title.setGeometry(
-                scaled_rect(scale, text_x, 0, max(40, logical_width - text_x - 64), 21)
-            )
+            self.title.setGeometry(scaled_rect(scale, text_x, 0, text_width, 21))
             self.description.setGeometry(
-                scaled_rect(scale, text_x, 21, max(40, logical_width - text_x - 64), max(20, logical_height - 21))
+                scaled_rect(scale, text_x, 21, text_width, max(20, logical_height - 21))
             )
         else:
             self.title.setGeometry(
-                scaled_rect(scale, text_x, max(0, (logical_height - 22) // 2), max(40, logical_width - text_x - 64), 22)
+                scaled_rect(scale, text_x, max(0, (logical_height - 22) // 2), text_width, 22)
             )
             self.description.hide()
         self.toggle.setGeometry(
@@ -746,6 +734,8 @@ class PreferencesPage(ScrollSidebarPage):
         self.quick_redownload_callback = quick_redownload_callback or (lambda _record: None)
         self.custom_redownload_callback = custom_redownload_callback or (lambda _record: None)
         self.scale_callback = scale_callback or (lambda _scale: None)
+        # The window answers with the largest scale that still fits the screen.
+        self.scale_limit_callback: Callable[[], float] = lambda: 1.75
         self.cache_status_callback = cache_status_callback or (lambda: (0, 0))
         self.motion_callback = motion_callback or (lambda _enabled: None)
         self._syncing_scale_controls = False
@@ -761,7 +751,9 @@ class PreferencesPage(ScrollSidebarPage):
         self._settings_snapshot: dict[str, object] | None = None
         self.close_callback = close_callback or (lambda: None)
 
-        self.preferences_surface = PreferencesBackdrop(self.content)
+        # The parchment, side menu and Restore Defaults stay fixed on the page;
+        # only the section content inside the scroll area moves.
+        self.preferences_surface = PreferencesBackdrop(self)
         self.preferences_surface.setObjectName("PreferencesSurface")
 
         self.sidebar_title = QLabel("", self.preferences_surface)
@@ -786,12 +778,12 @@ class PreferencesPage(ScrollSidebarPage):
         self.restore_defaults_button.clicked.connect(self._restore_defaults)
 
         # GENERAL
-        self.general_container = QWidget(self.preferences_surface)
+        self.general_container = QWidget(self.content)
         self.general_container.setObjectName("PreferencesSectionSurface")
 
-        self.display_heading = PreferenceSubsectionHeading("Display", self.general_container)
-        self.download_options_heading = PreferenceSubsectionHeading("Downloads", self.general_container)
-        self.system_heading = PreferenceSubsectionHeading("System", self.general_container)
+        # General has no section headings: groups are separated by a line.
+        self.general_group_lines: list[QFrame] = []
+        self.general_row_lines: list[QFrame] = []
 
         self.background_motion_row = MinimalPreferenceRow(
             "Background Motion",
@@ -813,31 +805,30 @@ class PreferencesPage(ScrollSidebarPage):
             "",
             self.general_container,
         )
-        self.folder_behavior.toggle.hide()
         self.default_folder_button = QPushButton("Choose Folder", self.folder_behavior)
         self.default_folder_button.setObjectName("PreferenceDefaultFolderControl")
         self.default_folder_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.default_folder_button.clicked.connect(self._show_preference_folder_picker)
-        self.folder_behavior.set_alternate_control(self.default_folder_button)
+        self.folder_behavior.set_alternate_control(self.default_folder_button, always_visible=True)
 
         self.quality_behavior = MinimalPreferenceRow(
-            "Confirm Download Quality",
+            "Download Quality",
             "",
             self.general_container,
         )
         self.default_quality_combo = QComboBox(self.quality_behavior)
         self.default_quality_combo.setObjectName("PreferenceDefaultQualityControl")
-        self.default_quality_combo.addItems(["Lowest", "Low", "Medium", "High", "Highest"])
+        self.default_quality_combo.addItems(list(DOWNLOAD_QUALITY_CHOICES))
         self.default_quality_delegate = GuideTopicDelegate(self.default_quality_combo)
         self.default_quality_combo.setItemDelegate(self.default_quality_delegate)
         self.default_quality_combo.view().setMouseTracking(True)
-        saved_default_quality = str(self.settings.value("downloads/default_quality", "Highest"))
-        quality_index = self.default_quality_combo.findText(saved_default_quality)
-        self.default_quality_combo.setCurrentIndex(quality_index if quality_index >= 0 else 4)
+        self._set_quality_combo_from_settings()
         self.default_quality_combo.currentTextChanged.connect(
-            self._default_quality_changed
+            self._download_quality_changed
         )
-        self.quality_behavior.set_alternate_control(self.default_quality_combo)
+        self.quality_behavior.set_alternate_control(
+            self.default_quality_combo, always_visible=True
+        )
 
         self.parallel_row = MinimalPreferenceRow(
             "Simultaneous Downloads",
@@ -883,7 +874,7 @@ class PreferencesPage(ScrollSidebarPage):
         # no task is running.
         self.strict_coordination_row = MinimalPreferenceRow(
             "Stricter Task Coordination (Experimental)",
-            "Stops conflicting tasks from overlapping; some actions may wait or refuse to start.",
+            "",
             self.general_container,
         )
         self.strict_coordination_toggle = self.strict_coordination_row.toggle
@@ -897,16 +888,17 @@ class PreferencesPage(ScrollSidebarPage):
         self.strict_coordination_toggle.toggled.connect(self._strict_coordination_toggled)
 
         self.check_updates_row = MinimalPreferenceRow(
-            "Check for Updates",
+            "Update on Startup",
             "",
             self.general_container,
         )
         self.check_updates_toggle = self.check_updates_row.toggle
-        self.settings.setValue("updates/auto_check", False)
-        self.settings.sync()
-        self.check_updates_toggle.setChecked(False)
-        self.check_updates_toggle.setEnabled(False)
-        self.check_updates_toggle.setToolTip("Update checks are not available yet.")
+        self.check_updates_toggle.setChecked(
+            self.settings.value(UPDATE_ON_STARTUP_KEY, True, type=bool)
+        )
+        self.check_updates_toggle.toggled.connect(
+            lambda checked: self._set_bool_setting(UPDATE_ON_STARTUP_KEY, checked)
+        )
 
         self.preference_folder_picker = FolderPickerExtender(self)
         self.preference_folder_picker.folder_confirmed.connect(
@@ -919,17 +911,12 @@ class PreferencesPage(ScrollSidebarPage):
         self._preference_folder_picker_animation: QPropertyAnimation | None = None
         self._sync_default_folder_button()
 
-        self.confirm_quality = self.quality_behavior.toggle
         self.default_folder_button.show()
-        self.quality_behavior.set_checked(
-            self.settings.value("downloads/ask_quality", True, type=bool)
-        )
-        self.confirm_quality.toggled.connect(self._confirm_quality_toggled)
 
 
         # Behavior controls are merged into General. The compatibility
         # container remains hidden so older integrations do not crash.
-        self.behavior_container = QWidget(self.preferences_surface)
+        self.behavior_container = QWidget(self.content)
         self.behavior_container.setObjectName("PreferencesSectionSurface")
         self.behavior_container.hide()
 
@@ -950,10 +937,10 @@ class PreferencesPage(ScrollSidebarPage):
             self.quality_behavior,
             self.acceleration_behavior,
             self.parallel_row,
-            self.validate_downloads_row,
             self.start_minimized_row,
-            self.strict_coordination_row,
             self.check_updates_row,
+            self.validate_downloads_row,
+            self.strict_coordination_row,
         )
         self.interface_scale_panel = QWidget(self.general_container)
         self.interface_scale_panel.setObjectName("PreferencesScalePanel")
@@ -998,94 +985,8 @@ class PreferencesPage(ScrollSidebarPage):
             saved_scale = 1.0
         self._sync_interface_scale_controls(max(75, min(175, round(saved_scale * 100))))
 
-        self.preview_behavior_panel = QWidget(self.general_container)
-        self.preview_behavior_panel.setObjectName("PreferencesPreviewGroup")
-        self.preview_heading = QLabel("Preview Behavior", self.preview_behavior_panel)
-        self.preview_heading.setObjectName("PreferencesSubsectionTitle")
-
-        self.allow_preview_row = MinimalPreferenceRow(
-            "Allow Preview",
-            "Allow preview before download.",
-            self.preview_behavior_panel,
-            compact=True,
-        )
-        self.allow_preview_toggle = self.allow_preview_row.toggle
-        self.allow_preview_toggle.setChecked(
-            self.settings.value("preview/enabled", True, type=bool)
-        )
-        self.allow_preview_toggle.toggled.connect(
-            lambda checked: self._set_bool_setting("preview/enabled", checked)
-        )
-
-        self.continue_preview_row = MinimalPreferenceRow(
-            "Continue During Download",
-            "Keep preview playback active while downloading.",
-            self.preview_behavior_panel,
-            compact=True,
-        )
-        self.continue_preview_toggle = self.continue_preview_row.toggle
-        self.continue_preview_toggle.setChecked(
-            self.settings.value("preview/continue_during_download", False, type=bool)
-        )
-        self.continue_preview_toggle.toggled.connect(
-            lambda checked: self._set_bool_setting("preview/continue_during_download", checked)
-        )
-
-        self.preview_quality_row = MinimalPreferenceRow(
-            "Use Download Quality",
-            "Use the selected download quality for preview.",
-            self.preview_behavior_panel,
-            compact=True,
-        )
-        self.preview_quality_toggle = self.preview_quality_row.toggle
-        self.preview_quality_toggle.setChecked(
-            self.settings.value("preview/use_download_quality", True, type=bool)
-        )
-        self.preview_quality_toggle.toggled.connect(
-            lambda checked: self._set_bool_setting("preview/use_download_quality", checked)
-        )
-
-        self.preview_playback_panel = QWidget(self.general_container)
-        self.preview_playback_panel.setObjectName("PreferencesPreviewGroup")
-        self.preview_playback_heading = QLabel("Playback Behavior", self.preview_playback_panel)
-        self.preview_playback_heading.setObjectName("PreferencesSubsectionTitle")
-
-        self.stop_preview_row = MinimalPreferenceRow(
-            "Stop When Closed",
-            "Stop playback when Preview closes.",
-            self.preview_playback_panel,
-            compact=True,
-        )
-        self.stop_preview_toggle = self.stop_preview_row.toggle
-        stop_on_close = self.settings.value(
-            "preview/stop_on_close",
-            self.settings.value("preview/stop_on_retract", True, type=bool),
-            type=bool,
-        )
-        self.stop_preview_toggle.setChecked(bool(stop_on_close))
-        self.stop_preview_toggle.toggled.connect(
-            lambda checked: self._set_bool_setting("preview/stop_on_close", checked)
-        )
-
-        self.resume_preview_row = MinimalPreferenceRow(
-            "Resume When Reopened",
-            "Resume playback when Preview reopens.",
-            self.preview_playback_panel,
-            compact=True,
-        )
-        self.resume_preview_toggle = self.resume_preview_row.toggle
-        resume_on_open = self.settings.value(
-            "preview/resume_on_open",
-            self.settings.value("preview/resume_on_reopen", False, type=bool),
-            type=bool,
-        )
-        self.resume_preview_toggle.setChecked(bool(resume_on_open))
-        self.resume_preview_toggle.toggled.connect(
-            lambda checked: self._set_bool_setting("preview/resume_on_open", checked)
-        )
-
         # MAINTENANCE
-        self.maintenance_container = QWidget(self.preferences_surface)
+        self.maintenance_container = QWidget(self.content)
         self.maintenance_container.setObjectName("PreferencesSectionSurface")
         self.history_maintenance = MinimalActionRow(
             "Clear Download History",
@@ -1133,7 +1034,7 @@ class PreferencesPage(ScrollSidebarPage):
 
 
         # DOWNLOAD HISTORY DESTINATION
-        self.history_container = QWidget(self.preferences_surface)
+        self.history_container = QWidget(self.content)
         self.history_container.setObjectName("PreferencesSectionSurface")
         self.history_heading = PreferenceSubsectionHeading(
             "Download History", self.history_container
@@ -1365,13 +1266,6 @@ class PreferencesPage(ScrollSidebarPage):
     def set_unlock_mask(self, mask: int) -> None:
         """Hide behavior controls for still-secret features."""
         self._unlock_mask = int(mask)
-        preview_visible = True
-        self.preview_behavior_panel.setVisible(
-            preview_visible and self.active_section == "general"
-        )
-        self.preview_playback_panel.setVisible(
-            preview_visible and self.active_section == "general"
-        )
         if hasattr(self, "guide_topic"):
             self._rebuild_guide_topics()
         self.apply_scale(self.scale_factor)
@@ -1399,9 +1293,6 @@ class PreferencesPage(ScrollSidebarPage):
                 self.settings.value("appearance/background_motion", True, type=bool)
             )
             self.default_folder_button.show()
-            self.confirm_quality.setChecked(
-                self.settings.value("downloads/ask_quality", True, type=bool)
-            )
             self.validate_downloads_toggle.setChecked(
                 self.settings.value("downloads/validate_completed", True, type=bool)
             )
@@ -1411,31 +1302,14 @@ class PreferencesPage(ScrollSidebarPage):
             self.strict_coordination_toggle.setChecked(
                 self.settings.value("advanced/strict_coordination", False, type=bool)
             )
-            self.settings.setValue("updates/auto_check", False)
-            self.check_updates_toggle.setChecked(False)
-            self.check_updates_toggle.setEnabled(False)
+            self.check_updates_toggle.setChecked(
+                self.settings.value(UPDATE_ON_STARTUP_KEY, True, type=bool)
+            )
             self.acceleration_toggle.setChecked(
                 self.settings.value("downloads/acceleration_enabled", True, type=bool)
             )
             self._set_parallel_combo_from_settings()
-            quality = str(self.settings.value("downloads/default_quality", "Highest"))
-            index = self.default_quality_combo.findText(quality)
-            self.default_quality_combo.setCurrentIndex(index if index >= 0 else 4)
-            self.allow_preview_toggle.setChecked(
-                self.settings.value("preview/enabled", True, type=bool)
-            )
-            self.continue_preview_toggle.setChecked(
-                self.settings.value("preview/continue_during_download", False, type=bool)
-            )
-            self.preview_quality_toggle.setChecked(
-                self.settings.value("preview/use_download_quality", True, type=bool)
-            )
-            self.stop_preview_toggle.setChecked(
-                self.settings.value("preview/stop_on_close", True, type=bool)
-            )
-            self.resume_preview_toggle.setChecked(
-                self.settings.value("preview/resume_on_open", False, type=bool)
-            )
+            self._set_quality_combo_from_settings()
             try:
                 saved_scale = float(self.settings.value("window/scale", 1.0))
             except (TypeError, ValueError):
@@ -1444,7 +1318,6 @@ class PreferencesPage(ScrollSidebarPage):
                 max(75, min(175, round(saved_scale * 100)))
             )
             self.folder_behavior._sync_state_surface()
-            self.quality_behavior._sync_state_surface()
             self._sync_default_folder_button()
         finally:
             self._syncing_preferences = False
@@ -1470,13 +1343,9 @@ class PreferencesPage(ScrollSidebarPage):
             "downloads/acceleration_enabled": True,
             "downloads/parallel_count": 1,
             "startup/start_minimized": False,
-            "updates/auto_check": False,
+            UPDATE_ON_STARTUP_KEY: True,
+            "advanced/strict_coordination": False,
             "window/scale": 1.0,
-            "preview/enabled": True,
-            "preview/continue_during_download": False,
-            "preview/use_download_quality": True,
-            "preview/stop_on_close": True,
-            "preview/resume_on_open": False,
         }
         for key, value in defaults.items():
             self.settings.setValue(key, value)
@@ -1522,7 +1391,7 @@ class PreferencesPage(ScrollSidebarPage):
             row = self.tool_rows.get(str(info.get("key")))
             if row is None:
                 continue
-            row.title.setText(f"{info['label']}  \u00b7  {info['importance']}")
+            self.set_row_title(row.title, f"{info['label']}  \u00b7  {info['importance']}")
             if info.get("installed"):
                 version = f" {info['version']}" if info.get("version") else ""
                 state = f"Installed{version}."
@@ -1538,6 +1407,7 @@ class PreferencesPage(ScrollSidebarPage):
             else:
                 row.button.setText("Install")
                 row.button.setEnabled(True)
+        self._elide_row_titles()
 
     def _tool_button_clicked(self, key: str) -> None:
         self.history_action("update_tools" if key == "yt-dlp" else f"install_tool:{key}")
@@ -1555,13 +1425,6 @@ class PreferencesPage(ScrollSidebarPage):
         self.preferences_surface.set_motion_enabled(enabled)
         self.preferences_surface.repaint()
         self.motion_callback(enabled)
-
-    def _confirm_quality_toggled(self, checked: bool) -> None:
-        if self._syncing_preferences:
-            return
-        self.settings.setValue("downloads/ask_quality", bool(checked))
-        self.settings.sync()
-        self.quality_behavior._sync_state_surface()
 
     def _set_parallel_combo_from_settings(self) -> None:
         try:
@@ -1582,10 +1445,27 @@ class PreferencesPage(ScrollSidebarPage):
         self.settings.setValue("downloads/parallel_count", count)
         self.settings.sync()
 
-    def _default_quality_changed(self, value: str) -> None:
+    def _set_quality_combo_from_settings(self) -> None:
+        ask = self.settings.value("downloads/ask_quality", True, type=bool)
+        level = str(self.settings.value("downloads/default_quality", "Highest"))
+        text = ASK_EVERY_TIME if ask else level
+        index = self.default_quality_combo.findText(text)
+        self.default_quality_combo.blockSignals(True)
+        self.default_quality_combo.setCurrentIndex(index if index >= 0 else 0)
+        self.default_quality_combo.blockSignals(False)
+
+    def _download_quality_changed(self, value: str) -> None:
+        """One dropdown: Ask every time, or always use the chosen quality."""
         if self._syncing_preferences:
             return
-        self.settings.setValue("downloads/default_quality", str(value))
+        value = str(value)
+        if value == ASK_EVERY_TIME:
+            self.settings.setValue("downloads/ask_quality", True)
+        elif value in DOWNLOAD_QUALITY_CHOICES:
+            self.settings.setValue("downloads/ask_quality", False)
+            self.settings.setValue("downloads/default_quality", value)
+        else:
+            return
         self.settings.sync()
 
     def _default_folder_path(self) -> Path:
@@ -1758,14 +1638,6 @@ class PreferencesPage(ScrollSidebarPage):
             self.preferences_surface.set_active_section(section_id)
         for current, button in self.section_buttons.items():
             button.set_selected(preferences_visible and current == section_id)
-
-        preview_visible = True
-        self.preview_behavior_panel.setVisible(
-            section_id == "general" and preview_visible
-        )
-        self.preview_playback_panel.setVisible(
-            section_id == "general" and preview_visible
-        )
 
         self.restore_defaults_button.setVisible(
             section_id in {"general", "downloads", "maintenance"}
@@ -2118,9 +1990,89 @@ class PreferencesPage(ScrollSidebarPage):
         self.preference_folder_picker.set_texture(dark, red)
         self.apply_scale(self.scale_factor)
 
+    def _general_groups(self) -> tuple[tuple[QWidget, ...], ...]:
+        """General's rows in their four groups, top to bottom."""
+        return (
+            (self.interface_scale_panel, self.background_motion_row),
+            (
+                self.folder_behavior,
+                self.quality_behavior,
+                self.acceleration_behavior,
+                self.parallel_row,
+            ),
+            (self.start_minimized_row, self.check_updates_row),
+            (self.validate_downloads_row, self.strict_coordination_row),
+        )
+
+    GENERAL_ROW_HEIGHT = 30
+    GENERAL_ROW_STEP = 32
+    GENERAL_GROUP_GAP = 14
+
+    def _general_content_height(self) -> int:
+        groups = self._general_groups()
+        rows = sum(len(group) for group in groups)
+        return 4 + rows * self.GENERAL_ROW_STEP + (len(groups) - 1) * self.GENERAL_GROUP_GAP + 8
+
+    def _line(self, pool: list[QFrame], index: int, object_name: str) -> QFrame:
+        while len(pool) <= index:
+            line = QFrame(self.general_container)
+            line.setObjectName(object_name)
+            line.setFrameShape(QFrame.Shape.NoFrame)
+            line.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+            line.setStyleSheet(
+                "background: #C9A6A2;" if object_name == "PreferencesGroupLine"
+                else "background: #D8D2CC;"
+            )
+            pool.append(line)
+        return pool[index]
+
+    def _layout_general(self, scale: float) -> None:
+        width = 502
+        y = 4
+        row_lines = 0
+        for group_index, group in enumerate(self._general_groups()):
+            if group_index:
+                line = self._line(self.general_group_lines, group_index - 1, "PreferencesGroupLine")
+                line.setGeometry(scaled_rect(scale, 0, y + self.GENERAL_GROUP_GAP // 2 - 3, width, 1))
+                line.show()
+                y += self.GENERAL_GROUP_GAP
+            for row_index, row in enumerate(group):
+                row.setGeometry(scaled_rect(scale, 0, y, width, self.GENERAL_ROW_HEIGHT))
+                row.show()
+                if row_index < len(group) - 1:
+                    line = self._line(self.general_row_lines, row_lines, "PreferencesRowLine")
+                    line.setGeometry(scaled_rect(scale, 0, y + self.GENERAL_ROW_HEIGHT + 1, width, 1))
+                    line.show()
+                    row_lines += 1
+                y += self.GENERAL_ROW_STEP
+        for line in self.general_row_lines[row_lines:]:
+            line.hide()
+
+    def _layout_interface_scale(self, scale: float) -> None:
+        """Offer only the sizes at which the window still fits the screen."""
+        try:
+            limit = float(self.scale_limit_callback())
+        except Exception:
+            limit = 1.75
+        offered = [p for p in (75, 100, 125, 150, 175) if p == 75 or p / 100.0 <= limit + 0.0001]
+        self.interface_heading.setGeometry(scaled_rect(scale, 0, 4, 170, 22))
+        x = 502 - len(offered) * 59 + 6
+        for percentage, button in self.interface_scale_buttons.items():
+            visible = percentage in offered
+            button.setVisible(visible)
+            if visible:
+                button.setGeometry(scaled_rect(scale, x, 2, 53, 26))
+                x += 59
+        self.interface_scale_minus.hide()
+        self.interface_scale_slider.hide()
+        self.interface_scale_plus.hide()
+        self.interface_scale_value.hide()
+
+    def offered_interface_scales(self) -> list[int]:
+        return [p for p, button in self.interface_scale_buttons.items() if not button.isHidden()]
+
     def apply_scale(self, scale: float) -> None:
-        preview_visible = True
-        general_content_height = 542 if preview_visible else self.BODY_HEIGHT
+        general_content_height = 12 + self._general_content_height() + 12
         content_heights = {
             "general": general_content_height,
             "downloads": self.BODY_HEIGHT,
@@ -2134,21 +2086,31 @@ class PreferencesPage(ScrollSidebarPage):
         )
         self.apply_shell_scale(scale, content_height, body_height=viewport_height)
 
+        # Fixed: parchment, side menu and Restore Defaults fill the page.
+        # Scrolling: only the section content, to the right of the menu.
+        scroll_width = self.CONTENT_WIDTH - SCROLL_LEFT
         self.preferences_surface.setGeometry(
-            scaled_rect(scale, 0, 0, self.CONTENT_WIDTH, content_height)
+            scaled_rect(scale, 0, 0, self.CONTENT_WIDTH, viewport_height)
         )
+        self.preferences_surface.lower()
+        self.scroll.setGeometry(scaled_rect(scale, SCROLL_LEFT, 0, scroll_width, viewport_height))
+        self.content.resize(
+            round(scroll_width * scale),
+            round(max(viewport_height, content_height) * scale),
+        )
+        self.scroll.raise_()
         self.info_container.setGeometry(
             scaled_rect(scale, 0, 0, self.CONTENT_WIDTH, self.BODY_HEIGHT)
         )
         self.general_container.setGeometry(
-            scaled_rect(scale, 180, 12, 502, max(330, content_height - 48))
+            scaled_rect(scale, 180 - SCROLL_LEFT, 12, 502, self._general_content_height())
         )
         self.maintenance_container.setGeometry(
-            scaled_rect(scale, 180, 18, 502, 540)
+            scaled_rect(scale, 180 - SCROLL_LEFT, 18, 502, 540)
         )
         self.behavior_container.hide()
         self.history_container.setGeometry(
-            scaled_rect(scale, 170, 13, 526, 342)
+            scaled_rect(scale, 170 - SCROLL_LEFT, 13, 526, 342)
         )
 
         self.scroll.setVerticalScrollBarPolicy(
@@ -2166,11 +2128,7 @@ class PreferencesPage(ScrollSidebarPage):
             self.info_container.setGeometry(
                 scaled_rect(scale, 0, 0, self.CONTENT_WIDTH, self.BODY_HEIGHT)
             )
-        elif content_height <= viewport_height:
-            self.content.resize(
-                round(self.CONTENT_WIDTH * scale),
-                round(viewport_height * scale),
-            )
+            self.info_container.raise_()
         self.bottom_version.hide()
         self.sidebar_title.hide()
         self.section_title.hide()
@@ -2181,62 +2139,18 @@ class PreferencesPage(ScrollSidebarPage):
             button.setGeometry(scaled_rect(scale, 15, 45 + index * 45, 132, 36))
             button.setIconSize(QSize(round(26 * scale), round(26 * scale)))
 
-        footer_y = content_height - 37
+        footer_y = viewport_height - 37
         self.restore_defaults_button.setGeometry(scaled_rect(scale, 22, footer_y, 118, 28))
 
-        # General, matching the approved Display / Downloads / System composition.
-        self.display_heading.setGeometry(scaled_rect(scale, 0, 0, 150, 20))
-        self.display_heading.set_visual_scale(scale)
-        self.interface_scale_panel.setGeometry(scaled_rect(scale, 0, 21, 502, 30))
-        self.interface_heading.setGeometry(scaled_rect(scale, 0, 4, 170, 22))
-        for index, percentage in enumerate((75, 100, 125, 150, 175)):
-            self.interface_scale_buttons[percentage].setGeometry(
-                scaled_rect(scale, 202 + index * 59, 2, 53, 26)
-            )
-        self.interface_scale_minus.hide()
-        self.interface_scale_slider.hide()
-        self.interface_scale_plus.hide()
-        self.interface_scale_value.hide()
-
-        self.background_motion_row.setGeometry(scaled_rect(scale, 0, 53, 502, 30))
-        self.download_options_heading.setGeometry(scaled_rect(scale, 0, 88, 150, 20))
-        self.download_options_heading.set_visual_scale(scale)
-        self.folder_behavior.setGeometry(scaled_rect(scale, 0, 111, 502, 30))
-        self.quality_behavior.setGeometry(scaled_rect(scale, 0, 143, 502, 30))
-        self.acceleration_behavior.setGeometry(scaled_rect(scale, 0, 175, 502, 30))
-        self.parallel_row.setGeometry(scaled_rect(scale, 0, 207, 502, 30))
-        self.validate_downloads_row.setGeometry(scaled_rect(scale, 0, 239, 502, 30))
-        self.system_heading.setGeometry(scaled_rect(scale, 0, 274, 150, 20))
-        self.system_heading.set_visual_scale(scale)
-        self.start_minimized_row.setGeometry(scaled_rect(scale, 0, 297, 502, 30))
-        self.check_updates_row.setGeometry(scaled_rect(scale, 0, 329, 502, 30))
-
+        # General: four groups, no headings, no descriptions.
+        self._layout_interface_scale(scale)
+        self._layout_general(scale)
         for row in self.general_rows:
             row.description.hide()
             row.set_visual_scale(scale)
         if isinstance(self.default_quality_combo.itemDelegate(), GuideTopicDelegate):
             self.default_quality_combo.itemDelegate().set_visual_scale(scale)
         self.parallel_delegate.set_visual_scale(scale)
-
-        # Unlocked Preview settings are merged beneath General and scroll only when present.
-        self.preview_behavior_panel.setGeometry(scaled_rect(scale, 0, 372, 246, 145))
-        self.preview_heading.setGeometry(scaled_rect(scale, 0, 0, 230, 22))
-        for index, row in enumerate(
-            (self.allow_preview_row, self.continue_preview_row, self.preview_quality_row)
-        ):
-            row.setGeometry(scaled_rect(scale, 0, 26 + index * 39, 246, 37))
-            row.set_visual_scale(scale)
-        self.preview_playback_panel.setGeometry(scaled_rect(scale, 256, 372, 246, 145))
-        self.preview_playback_heading.setGeometry(scaled_rect(scale, 0, 0, 230, 22))
-        for index, row in enumerate((self.stop_preview_row, self.resume_preview_row)):
-            row.setGeometry(scaled_rect(scale, 0, 31 + index * 53, 246, 45))
-            row.set_visual_scale(scale)
-        self.preview_behavior_panel.setVisible(
-            self.active_section == "general" and preview_visible
-        )
-        self.preview_playback_panel.setVisible(
-            self.active_section == "general" and preview_visible
-        )
 
         # Maintenance actions.
         self.history_maintenance.setGeometry(scaled_rect(scale, 0, 12, 502, 70))
@@ -2336,12 +2250,41 @@ class PreferencesPage(ScrollSidebarPage):
             button.set_visual_scale(scale)
 
         self._apply_small_caps(scale)
+        self._elide_row_titles()
         if self.preference_folder_picker.isVisible():
             self.preference_folder_picker.apply_scale(scale)
             self.preference_folder_picker.setGeometry(
                 self._preference_folder_target_geometry()
             )
             self.preference_folder_picker.raise_()
+
+    def _titled_rows(self) -> list[QWidget]:
+        rows: list[QWidget] = list(self.general_rows)
+        rows += [self.history_maintenance, self.cache_maintenance, self.diagnostics_maintenance]
+        rows += list(self.tool_rows.values())
+        return rows
+
+    @staticmethod
+    def set_row_title(label: QLabel, text: str) -> None:
+        """Set a row title's full text; the layout pass shortens it if needed."""
+        label.setProperty("fullText", str(text))
+        label.setText(str(text))
+
+    def _elide_row_titles(self) -> None:
+        """A title too long for its row ends in an ellipsis and shows in full on hover."""
+        for row in self._titled_rows():
+            label = getattr(row, "title", None)
+            if not isinstance(label, QLabel):
+                continue
+            full = label.property("fullText")
+            if not isinstance(full, str) or not full:
+                full = label.text()
+                label.setProperty("fullText", full)
+            label.ensurePolished()
+            available = max(0, label.width() - 2)
+            shown = QFontMetrics(label.font()).elidedText(full, Qt.TextElideMode.ElideRight, available)
+            label.setText(shown)
+            label.setToolTip(full if shown != full else "")
 
     def _apply_small_caps(self, scale: float) -> None:
         """Keep every Preferences surface in the same restrained small-caps voice."""

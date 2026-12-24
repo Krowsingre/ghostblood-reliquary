@@ -12,7 +12,8 @@ from collections.abc import Callable
 from pathlib import Path
 
 from PySide6.QtCore import (
-    QEvent, QEasingCurve, QPoint, QPropertyAnimation, QRect, QSettings, Qt, QTimer, QUrl
+    QEvent, QEasingCurve, QObject, QPoint, QPropertyAnimation, QRect, QSettings, Qt, QThread,
+    QTimer, QUrl, Signal
 )
 from PySide6.QtGui import (
     QColor, QCloseEvent, QCursor, QDesktopServices, QKeyEvent, QKeySequence, QShortcut
@@ -100,6 +101,31 @@ _PASSWORD_SLOT_LABELS.update(
     }
 )
 
+class AppUpdateWorker(QThread):
+    """Runs the Update on Startup check and download off the interface thread."""
+
+    finished_result = Signal(str)
+
+    def __init__(self, app_data: Path, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._app_data = Path(app_data)
+        self._stop = False
+        self.error = ""
+
+    def stop(self) -> None:
+        self._stop = True
+
+    def run(self) -> None:
+        from . import app_update
+
+        try:
+            version = app_update.check_and_stage(self._app_data, lambda: self._stop)
+        except Exception as exc:  # network, disk or a bad release: try again next start
+            self.error = str(exc) or exc.__class__.__name__
+            version = ""
+        self.finished_result.emit(version)
+
+
 class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
     def __init__(
         self,
@@ -131,8 +157,21 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
             self.settings.setValue("downloads/validate_completed", True)
         if not self.settings.contains("startup/start_minimized"):
             self.settings.setValue("startup/start_minimized", False)
-        # Update checking is intentionally unavailable until a release channel exists.
-        self.settings.setValue("updates/auto_check", False)
+        # Update on Startup: on unless the person turned it off.
+        if not self.settings.contains("updates/auto_check"):
+            self.settings.setValue("updates/auto_check", True)
+        # Preview is always available, never plays on during a download, and
+        # stops when it closes. These used to be preferences.
+        for retired in (
+            "preview/enabled",
+            "preview/continue_during_download",
+            "preview/use_download_quality",
+            "preview/stop_on_close",
+            "preview/resume_on_open",
+            "preview/stop_on_retract",
+            "preview/resume_on_reopen",
+        ):
+            self.settings.remove(retired)
         saved_acceleration_level = str(
             self.settings.value("downloads/acceleration_level", "Balanced")
         )
@@ -355,18 +394,7 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         self.pages["home"].message_logged.connect(self._append_message_log)  # type: ignore[attr-defined]
 
         preferences_page = self.pages["preferences"]
-        preferences_page.allow_preview_toggle.toggled.connect(  # type: ignore[attr-defined]
-            lambda _checked: QTimer.singleShot(0, self._sync_preview_availability)
-        )
-        preferences_page.stop_preview_toggle.toggled.connect(  # type: ignore[attr-defined]
-            lambda _checked: self._sync_preview_preferences()
-        )
-        preferences_page.resume_preview_toggle.toggled.connect(  # type: ignore[attr-defined]
-            lambda _checked: self._sync_preview_preferences()
-        )
-        preferences_page.continue_preview_toggle.toggled.connect(  # type: ignore[attr-defined]
-            lambda _checked: self._sync_preview_preferences()
-        )
+        preferences_page.scale_limit_callback = self.max_fitting_scale  # type: ignore[attr-defined]
 
         self.preview_page = self.pages["preview"]
         self.preview_page.prepare_requested.connect(self.prepare_preview)  # type: ignore[attr-defined]
@@ -922,15 +950,14 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         return value in _FUNCTIONAL_SECRET_BITS and bool(self._unlock_mask & value)
 
     def preview_unlocked(self) -> bool:
-        """Preview is a core feature; Preferences can still turn it off."""
+        """Preview is a core feature."""
         return True
 
     def preview_enabled(self) -> bool:
-        return str(self.settings.value("preview/enabled", "true")).lower() == "true"
+        return True
 
     def _sync_preview_availability(self) -> None:
-        allowed = str(self.settings.value("preview/enabled", "true")).lower() == "true"
-        self.pages["home"].set_preview_unlocked(allowed)  # type: ignore[attr-defined]
+        self.pages["home"].set_preview_unlocked(True)  # type: ignore[attr-defined]
 
     def _restored_unlock_mask(self) -> int:
         try:
@@ -1023,6 +1050,34 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         self._background_refresh_worker = worker
         worker.start()
         return True
+
+    def start_background_app_update(self) -> bool:
+        """Update on Startup: look for a newer Ghostblood and stage it for the next start."""
+        if not self.settings.value("updates/auto_check", True, type=bool):
+            return False
+        if getattr(self, "_app_update_worker", None) is not None:
+            return False
+        worker = AppUpdateWorker(self.paths.app_data, self)
+        worker.finished_result.connect(self._app_update_finished)
+        self._app_update_worker = worker
+        worker.start()
+        return True
+
+    def stop_background_app_update(self) -> None:
+        worker = getattr(self, "_app_update_worker", None)
+        if worker is not None and worker.isRunning():
+            worker.stop()
+            worker.wait(5000)
+
+    def _app_update_finished(self, version: str) -> None:
+        worker = getattr(self, "_app_update_worker", None)
+        self._app_update_worker = None
+        if worker is not None:
+            worker.wait(2000)
+        if version:
+            self._append_message_log(
+                f"Ghostblood {version} is ready. It installs the next time Ghostblood starts."
+            )
 
     def _background_refresh_finished(self, ready: object) -> None:
         worker = getattr(self, "_background_refresh_worker", None)
@@ -1831,27 +1886,18 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         )
 
     def _preview_preferences(self) -> dict[str, bool]:
-        stop_on_close = self.settings.value(
-            "preview/stop_on_close",
-            self.settings.value("preview/stop_on_retract", "true"),
-        )
-        resume_on_open = self.settings.value(
-            "preview/resume_on_open",
-            self.settings.value("preview/resume_on_reopen", "false"),
-        )
-        return {
-            "stop_on_close": str(stop_on_close).lower() == "true",
-            "resume_on_open": str(resume_on_open).lower() == "true",
-        }
+        # Fixed behaviour: playback ends when Preview closes and does not
+        # resume on reopening.
+        return {"stop_on_close": True, "resume_on_open": False}
 
     def _sync_preview_preferences(self) -> None:
         shared = self._preview_preferences()
         self.preview_page.set_preferences(
             stop_on_close=shared["stop_on_close"],
             resume_on_open=shared["resume_on_open"],
-            continue_during_download=str(
-                self.settings.value("preview/continue_during_download", "false")
-            ).lower() == "true",
+            # Preview streams over the same connection, so it never keeps
+            # playing while a download runs.
+            continue_during_download=False,
             quality=str(self.settings.value("downloads/default_quality", "Highest")),
         )
 
@@ -1864,14 +1910,6 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
 
     def open_preview_page(self) -> None:
         if not self.preview_unlocked():
-            return
-        enabled = str(self.settings.value("preview/enabled", "true")).lower() == "true"
-        if not enabled:
-            QMessageBox.information(
-                self,
-                "Preview Disabled",
-                "Preview is disabled in Preferences.",
-            )
             return
         self._sync_preview_preferences()
         if self._current_page_id != "preview":
@@ -2271,11 +2309,34 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
             value = float(self.settings.value("window/scale", 1.0))
         except (TypeError, ValueError):
             value = 1.0
-        return max(WINDOW.min_scale, min(WINDOW.max_scale, value))
+        return max(WINDOW.min_scale, min(self.max_fitting_scale(), value))
+
+    def max_fitting_scale(self) -> float:
+        """Largest interface scale at which the window fits the screen it is on.
+
+        Screen sizes from Qt are already in Windows-scaled (logical) pixels, so
+        this also accounts for the Windows display scale.
+        """
+        screen = None
+        try:
+            screen = self.screen()
+        except RuntimeError:
+            screen = None
+        screen = screen or QApplication.primaryScreen()
+        if screen is None:
+            return WINDOW.max_scale
+        available = screen.availableGeometry()
+        if available.width() <= 0 or available.height() <= 0:
+            return WINDOW.max_scale
+        fit = min(
+            available.width() / WINDOW.base_width,
+            available.height() / WINDOW.base_height,
+        )
+        return max(WINDOW.min_scale, min(WINDOW.max_scale, fit))
 
     def set_interface_scale(self, scale: float) -> None:
         """Animate one stable window snapshot, then apply the final scale once."""
-        scale = max(WINDOW.min_scale, min(WINDOW.max_scale, float(scale)))
+        scale = max(WINDOW.min_scale, min(self.max_fitting_scale(), float(scale)))
         if not self._scale_animation_active and abs(scale - self.scale_factor) < 0.0001:
             return
         if self._scale_animation_active and abs(scale - self._pending_interface_scale) < 0.0001:

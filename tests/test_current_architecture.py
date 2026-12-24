@@ -420,11 +420,11 @@ class CurrentArchitectureTests(unittest.TestCase):
             "maintenance_container",
             "Background Motion",
             "Default Download Folder",
-            "Confirm Download Quality",
+            "Download Quality",
             "Accelerate Compatible Downloads",
             "Validate Downloads",
             "Start in Minimized Mode",
-            "Check for Updates",
+            "Update on Startup",
             "Clear Temporary Files & Cache",
             "Quick Redownload",
         ):
@@ -468,8 +468,11 @@ class CurrentArchitectureTests(unittest.TestCase):
         self.assertIn('"startup/start_minimized"', preferences + window + app)
         self.assertIn("window.showMinimized()", app)
         self.assertIn('"updates/auto_check"', preferences + window)
-        self.assertIn('self.settings.setValue("updates/auto_check", False)', preferences + window)
-        self.assertIn("self.check_updates_toggle.setEnabled(False)", preferences)
+        # Update on Startup is a working switch now (on by default).
+        self.assertNotIn('self.settings.setValue("updates/auto_check", False)', preferences + window)
+        self.assertNotIn("self.check_updates_toggle.setEnabled(False)", preferences)
+        self.assertIn("window.start_background_app_update", app)
+        self.assertIn("app_update.apply_staged_update(paths.app_data)", app)
         self.assertIn("Preferences are intentionally immediate-apply", preferences)
 
     def test_preferences_switches_footer_and_whats_new_match_regression_fix(self) -> None:
@@ -480,12 +483,11 @@ class CurrentArchitectureTests(unittest.TestCase):
         self.assertIn("self.rect().contains(pos)", pages)
         self.assertIn("WA_TransparentForMouseEvents", combined)
         self.assertIn('knob = QColor("#F3EFE9")', pages)
-        self.assertIn('self.check_updates_toggle.setEnabled(False)', preferences)
         self.assertNotIn("footer_line_y", preferences)
-        self.assertIn("footer_ornament_y", preferences)
-        self.assertIn("self._footer_ornament", preferences)
+        # The footer ornament sat under scrolling content; it is no longer painted.
+        self.assertNotIn("footer_ornament_y", preferences)
         self.assertIn("self.restore_defaults_button", preferences)
-        self.assertIn("scaled_rect(scale, 170, 13, 526, 342)", preferences)
+        self.assertIn("scaled_rect(scale, 170 - SCROLL_LEFT, 13, 526, 342)", preferences)
         self.assertNotIn("interface_release_title", preferences)
         self.assertNotIn("interface_release_copy", preferences)
         self.assertNotIn("release_divider_one", preferences)

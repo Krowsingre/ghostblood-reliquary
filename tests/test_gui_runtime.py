@@ -746,8 +746,9 @@ class GuiRuntimeTests(unittest.TestCase):
         window.show_page("preferences")
         preferences.show_section("general")
         self.app.processEvents()
-        self.assertFalse(preferences.preview_behavior_panel.isHidden())
-        self.assertFalse(preferences.preview_playback_panel.isHidden())
+        # Preview has no options in Preferences any more: it is always on.
+        self.assertTrue(window.preview_enabled())
+        self.assertFalse(hasattr(preferences, "preview_behavior_panel"))
 
         window.open_preview_page()
         self.app.processEvents()
@@ -1255,36 +1256,65 @@ class GuiRuntimeTests(unittest.TestCase):
         expected_titles = (
             "Background Motion",
             "Default Download Folder",
-            "Confirm Download Quality",
+            "Download Quality",
             "Accelerate Compatible Downloads",
             "Simultaneous Downloads",
-            "Validate Downloads",
             "Start in Minimized Mode",
+            "Update on Startup",
+            "Validate Downloads",
             "Stricter Task Coordination (Experimental)",
-            "Check for Updates",
         )
         self.assertEqual(
-            tuple(row.title.text() for row in preferences.general_rows),
+            tuple(row.title.property("fullText") or row.title.text() for row in preferences.general_rows),
             expected_titles,
         )
         for row in preferences.general_rows:
             self.assertTrue(row.icon.isHidden())
             self.assertTrue(row.description.isHidden())
+        # No section headings, no preview options.
+        for retired in (
+            "display_heading", "download_options_heading", "system_heading",
+            "preview_behavior_panel", "preview_playback_panel", "allow_preview_toggle",
+            "continue_preview_toggle", "stop_preview_toggle", "resume_preview_toggle",
+            "confirm_quality",
+        ):
+            self.assertFalse(hasattr(preferences, retired), retired)
 
-        self.assertFalse(preferences.check_updates_toggle.isChecked())
-        self.assertFalse(preferences.check_updates_toggle.isEnabled())
+        # Update on Startup works and is on by default.
+        self.assertTrue(preferences.check_updates_toggle.isChecked())
+        self.assertTrue(preferences.check_updates_toggle.isEnabled())
+        self.assertTrue(self.settings.value("updates/auto_check", False, type=bool))
         # Plan 4.7: the stricter coordination switch is off by default.
         self.assertFalse(preferences.strict_coordination_toggle.isChecked())
-        self.assertFalse(self.settings.value("updates/auto_check", True, type=bool))
 
         self.assertTrue(preferences.folder_behavior.toggle.isHidden())
         self.assertFalse(preferences.default_folder_button.isHidden())
-        preferences.confirm_quality.setChecked(False)
-        self.app.processEvents()
-        self.assertFalse(preferences.default_folder_button.isHidden())
+        # One Download Quality dropdown replaces the switch and its fallback.
+        self.assertTrue(preferences.quality_behavior.toggle.isHidden())
         self.assertFalse(preferences.default_quality_combo.isHidden())
+        self.assertEqual(
+            [preferences.default_quality_combo.itemText(i) for i in range(preferences.default_quality_combo.count())],
+            ["Ask every time", "Highest", "High", "Medium", "Low", "Lowest"],
+        )
+        self.assertEqual(preferences.default_quality_combo.currentText(), "Ask every time")
         preferences.default_quality_combo.setCurrentText("High")
         self.assertEqual(self.settings.value("downloads/default_quality"), "High")
+        self.assertFalse(self.settings.value("downloads/ask_quality", True, type=bool))
+        preferences.default_quality_combo.setCurrentText("Ask every time")
+        self.assertTrue(self.settings.value("downloads/ask_quality", False, type=bool))
+        self.assertEqual(self.settings.value("downloads/default_quality"), "High")
+
+        # Rows never overlap, and every row sits inside the General content.
+        rows = [preferences.interface_scale_panel, *preferences.general_rows]
+        geometries = sorted((row.geometry() for row in rows), key=lambda rect: rect.top())
+        for upper, lower in zip(geometries, geometries[1:]):
+            self.assertLessEqual(upper.bottom(), lower.top())
+        for rect in geometries:
+            self.assertLessEqual(rect.bottom(), preferences.general_container.height())
+        # The side menu is not inside the scrolling content.
+        self.assertIs(preferences.preferences_surface.parent(), preferences)
+        self.assertIs(preferences.general_container.parent(), preferences.content)
+        self.assertIs(preferences.restore_defaults_button.parent(), preferences.preferences_surface)
 
         preferences.show_section("downloads")
         self.app.processEvents()
@@ -1335,16 +1365,17 @@ class GuiRuntimeTests(unittest.TestCase):
         self.app.processEvents()
         self.assertFalse(toggle.isChecked())
 
-        disabled = preferences.check_updates_toggle
-        self.assertFalse(disabled.isEnabled())
-        self.assertFalse(disabled.isChecked())
+        updates = preferences.check_updates_toggle
+        self.assertTrue(updates.isEnabled())
+        self.assertTrue(updates.isChecked())
         QTest.mouseClick(
-            disabled,
+            updates,
             Qt.MouseButton.LeftButton,
-            pos=QPoint(disabled.width() // 2, disabled.height() // 2),
+            pos=QPoint(updates.width() // 2, updates.height() // 2),
         )
         self.app.processEvents()
-        self.assertFalse(disabled.isChecked())
+        self.assertFalse(updates.isChecked())
+        self.assertFalse(self.settings.value("updates/auto_check", True, type=bool))
 
         preferences.show_section("downloads")
         self.app.processEvents()
@@ -1428,9 +1459,9 @@ class GuiRuntimeTests(unittest.TestCase):
         self.assertTrue(preferences.background_motion_toggle.isChecked())
         self.assertFalse(preferences.start_minimized_toggle.isChecked())
         self.assertTrue(preferences.acceleration_toggle.isChecked())
-        self.assertEqual(preferences.default_quality_combo.currentText(), "Highest")
-        self.assertFalse(preferences.check_updates_toggle.isChecked())
-        self.assertFalse(preferences.check_updates_toggle.isEnabled())
+        self.assertEqual(preferences.default_quality_combo.currentText(), "Ask every time")
+        self.assertTrue(preferences.check_updates_toggle.isChecked())
+        self.assertTrue(preferences.check_updates_toggle.isEnabled())
 
     def test_completed_download_validation_respects_preference(self) -> None:
         window = self.build_window()
@@ -2101,11 +2132,11 @@ class GuiRuntimeTests(unittest.TestCase):
         self.assertEqual(window._current_page_id, "home")
         self.assertEqual(home._download_step_mode, "quality")
 
+        # Preview can no longer be switched off: an old saved "off" is ignored.
         self.settings.setValue("preview/enabled", "false")
         window._sync_preview_availability()
         self.app.processEvents()
-        self.assertFalse(bar.preview_available())
-        self.assertNotIn("preview", [name for name, _w in window._tab_focus_steps()])
+        self.assertTrue(bar.preview_available())
 
     def test_url_attempt_history_navigates_only_submitted_urls(self) -> None:
         window = self.build_window()
@@ -2338,6 +2369,7 @@ class GuiRuntimeTests(unittest.TestCase):
 
     def test_interface_scale_preset_uses_same_smooth_transition(self) -> None:
         window = self.build_window()
+        window.max_fitting_scale = lambda: 1.75  # type: ignore[method-assign]
         window.show_page("preferences")
         self.app.processEvents()
         preferences = window.pages["preferences"]
@@ -2351,6 +2383,40 @@ class GuiRuntimeTests(unittest.TestCase):
         self.assertFalse(window._scale_animation_active)
         self.assertAlmostEqual(window.scale_factor, 1.25)
         self.assertEqual(preferences.interface_scale_value.text(), "125%")
+
+    def test_interface_scale_offers_only_sizes_that_fit_the_screen(self) -> None:
+        window = self.build_window()
+        window.show_page("preferences")
+        self.app.processEvents()
+        preferences = window.pages["preferences"]
+        preferences.show_section("general")
+        window.max_fitting_scale = lambda: 1.30  # type: ignore[method-assign]
+        preferences.scale_limit_callback = window.max_fitting_scale
+        preferences.apply_scale(preferences.scale_factor)
+        self.assertEqual(preferences.offered_interface_scales(), [75, 100, 125])
+        window.max_fitting_scale = lambda: 1.75  # type: ignore[method-assign]
+        preferences.scale_limit_callback = window.max_fitting_scale
+        preferences.apply_scale(preferences.scale_factor)
+        self.assertEqual(preferences.offered_interface_scales(), [75, 100, 125, 150, 175])
+        # A saved or requested scale never goes past what fits.
+        window.max_fitting_scale = lambda: 1.10  # type: ignore[method-assign]
+        self.settings.setValue("window/scale", 1.75)
+        self.assertAlmostEqual(window._restored_scale(), 1.10)
+
+    def test_long_preference_titles_end_in_an_ellipsis_with_a_tooltip(self) -> None:
+        window = self.build_window()
+        window.show_page("preferences")
+        self.app.processEvents()
+        preferences = window.pages["preferences"]
+        row = preferences.strict_coordination_row
+        preferences.set_row_title(row.title, "Stricter Task Coordination (Experimental) " * 4)
+        preferences.apply_scale(preferences.scale_factor)
+        self.assertTrue(row.title.text().endswith("…"))
+        self.assertEqual(row.title.toolTip(), "Stricter Task Coordination (Experimental) " * 4)
+        preferences.set_row_title(row.title, "Stricter Task Coordination (Experimental)")
+        preferences.apply_scale(preferences.scale_factor)
+        self.assertEqual(row.title.text(), "Stricter Task Coordination (Experimental)")
+        self.assertEqual(row.title.toolTip(), "")
 
     def test_all_current_pages_scale_without_runtime_errors(self) -> None:
         window = self.build_window(PREVIEW_UNLOCK_BIT | MUSIC_UNLOCK_BIT)
