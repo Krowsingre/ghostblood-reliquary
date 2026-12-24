@@ -110,27 +110,6 @@ jobs:
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "setup=$setup" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-      - name: Test the installer
-        # Installs silently the way the in-app updater does, smoke-tests the
-        # installed copy, then uninstalls. The [Run] entry opens the app after
-        # a silent install (as after an update); that copy is closed here.
-        run: |
-          $setup = "${{ steps.installer.outputs.setup }}"
-          $dir = Join-Path $env:RUNNER_TEMP "gb-install"
-          $p = Start-Process -FilePath $setup -ArgumentList "/SILENT","/SUPPRESSMSGBOXES","/NORESTART","/CLOSEAPPLICATIONS","/DIR=`"$dir`"" -Wait -PassThru
-          if ($p.ExitCode -ne 0) { Write-Output "Installer exit code $($p.ExitCode)"; exit 1 }
-          Start-Sleep -Seconds 5
-          Get-Process "Ghostblood Reliquary" -ErrorAction SilentlyContinue | Stop-Process -Force
-          $exe = Join-Path $dir "Ghostblood Reliquary.exe"
-          if (-not (Test-Path $exe)) { Write-Output "Installed app missing: $exe"; exit 1 }
-          & $exe --smoke-test | Out-Default
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $u = Start-Process -FilePath (Join-Path $dir "unins000.exe") -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait -PassThru
-          if ($u.ExitCode -ne 0) { Write-Output "Uninstaller exit code $($u.ExitCode)"; exit 1 }
-          Start-Sleep -Seconds 3
-          if (Test-Path $exe) { Write-Output "Uninstall left the app behind"; exit 1 }
-          Write-Output "Installer: install, smoke test and uninstall passed."
-
       - name: Upload the app
         uses: actions/upload-artifact@v4
         with:
@@ -142,6 +121,32 @@ jobs:
             dist/Ghostblood-Reliquary-Setup-*.exe.sha256
           if-no-files-found: error
           retention-days: 30
+
+      - name: Test the installer
+        timeout-minutes: 15
+        # Installs silently the way the in-app updater does, smoke-tests the
+        # installed copy, then uninstalls. The [Run] entry opens the app after
+        # a silent install (as after an update); that copy is closed here.
+        run: |
+          $setup = "${{ steps.installer.outputs.setup }}"
+          $dir = Join-Path $env:RUNNER_TEMP "gb-install"
+          # WaitForExit waits for the installer only. (Start-Process -Wait also
+          # waits for the app it opens at the end, which never exits.)
+          $p = Start-Process -FilePath $setup -ArgumentList "/SILENT","/SUPPRESSMSGBOXES","/NORESTART","/CLOSEAPPLICATIONS","/DIR=`"$dir`"" -PassThru
+          if (-not $p.WaitForExit(600000)) { Write-Output "Installer did not finish in 10 minutes"; exit 1 }
+          if ($p.ExitCode -ne 0) { Write-Output "Installer exit code $($p.ExitCode)"; exit 1 }
+          Start-Sleep -Seconds 5
+          Get-Process "Ghostblood Reliquary" -ErrorAction SilentlyContinue | Stop-Process -Force
+          $exe = Join-Path $dir "Ghostblood Reliquary.exe"
+          if (-not (Test-Path $exe)) { Write-Output "Installed app missing: $exe"; exit 1 }
+          & $exe --smoke-test | Out-Default
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $u = Start-Process -FilePath (Join-Path $dir "unins000.exe") -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -PassThru
+          if (-not $u.WaitForExit(300000)) { Write-Output "Uninstaller did not finish"; exit 1 }
+          if ($u.ExitCode -ne 0) { Write-Output "Uninstaller exit code $($u.ExitCode)"; exit 1 }
+          Start-Sleep -Seconds 3
+          if (Test-Path $exe) { Write-Output "Uninstall left the app behind"; exit 1 }
+          Write-Output "Installer: install, smoke test and uninstall passed."
 
       - name: Publish the release (version tags only)
         # Runs only when a tag like v1.2.12-alpha is pushed, and the tag must
