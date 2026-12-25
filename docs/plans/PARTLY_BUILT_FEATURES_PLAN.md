@@ -22,7 +22,7 @@ Companion plans (separate threads, separate PRs): the *not-built* features plan 
 | 4 | Sign-in hardening that the cookie work touches (cookie files, DevTools port, browser detection) | Small to medium | Do with 3 | With 3 |
 | 5 | Firefox and the typed sign-in form: honest steering now, optional Firefox driver later | Small (5a), Large (5b) | 5a none; 5b after 4 | 5a with 3; 5b not planned (decided) |
 | 6 | Audio format choice (Original, MP3, M4A, Opus) | Medium | Nothing; shares ffmpeg code with Convert (not-built plan) | Next minor |
-| 7 | Download acceleration level (Balanced/Fast/Maximum exists, no way to pick it) | Small | Your decision (keep or drop) | Next patch |
+| 7 | Download acceleration level becomes an Off/Balanced/Fast/Maximum dropdown | Small | Nothing | Next patch |
 
 Why this order (inferred): 1, 2 and 7 are small and remove confusion before anything new is added. 3 and 4 belong together because both change `site_sessions.py` and the sign-in card, and the security fixes in 4 should ship no later than the feature that makes more people use cookies. 5a is just wording plus detection and rides along with 3. 6 is independent and can go in parallel with 3. 5b is the only large item and is optional.
 
@@ -263,12 +263,13 @@ These are small fixes in the same files. Each was found while verifying item 3.
   - Other engines: `extract_audio` re-encodes with `-c:a libmp3lame` / `aac` / `libopus` at the same bitrates instead of `-c:a copy`.
   - If the source is already in the chosen codec, copy instead of re-encoding (no generation loss).
 - Live audio recordings: convert after the recording stops (same ffmpeg call), so a graceful Stop still leaves a playable file first; the original is removed only after the converted file is verified.
-- The quality picker, if it is set to "Ask every time", does not also ask for a format; format is a setting, not a per-download prompt (inferred; open question 4).
+- Decided (section 9): when Quality is set to "Ask every time", the quality card also shows an **Audio Format** dropdown for audio downloads, preset to the Settings choice. Changing it there applies to that download only and does not change the setting. When Quality is not "Ask every time", nothing extra is shown and the setting is used.
 - The completion card shows the final file name with its real extension (already true; verified the output path comes from the file written).
 
 ### Code that changes
 - `ghostblood/preferences.py`: row + combo, key `downloads/audio_format` (values `original|mp3|m4a|opus`), reset-to-defaults table (`preferences.py:1370-1380`).
-- `ghostblood/download_controller.py` (around 1822, where the request is built): read the setting into the request.
+- `ghostblood/download_controller.py` (around 1822, where the request is built): read the setting into the request, or the per-download choice from the quality card when one was made.
+- `ghostblood/pages.py`: the quality card (the "Ask every time" step) gets an Audio Format dropdown, shown only in audio mode, preset from the setting; its preferred height grows to fit.
 - `ghostblood/downloader.py`: `DownloadRequest` gets `audio_format`; line 1854 uses it; `_extract_downloaded_audio` passes it on.
 - `ghostblood/execution_plan.py`: carry `audio_format` in the plan so the output contract knows the final extension.
 - `ghostblood/audio_extraction.py`: `extract_audio(..., target="original")` with an encoder table; copy when codec already matches.
@@ -290,6 +291,7 @@ None beyond today: ffmpeg runs from the private runtime with argument lists, not
 - `extract_audio`: copy when codec matches target; re-encode argument list per target; unknown encoder greys out.
 - Output contract accepts the converted extension.
 - Preferences: row exists, saves, survives restart, reset returns to Original.
+- Quality card: with "Ask every time" on and audio mode, the Audio Format dropdown shows, preset to the setting; a choice there is used for that download only and the setting is unchanged; with "Ask every time" off, it never shows; in video mode, it never shows.
 - Shares the encoder table with Convert (not-built plan) so both use one tested helper.
 
 ### Acceptance checks you can see
@@ -298,6 +300,7 @@ None beyond today: ffmpeg runs from the private runtime with argument lists, not
 3. Switch to MP3 and download again: you get an `.mp3` that plays in Windows Media Player and shows the title and artist.
 4. Switch to M4A: you get `.m4a`. If the source was already AAC, it finishes as fast as Original (no re-encode).
 5. Record a live stream in audio mode with MP3: after Stop, you get one `.mp3`, no leftover `.ts`.
+6. Set Quality to "Ask every time" and start an audio download: the quality card shows Audio Format set to your Settings choice. Pick Opus for this one: you get `.opus`, and Settings still shows your original choice.
 
 **Effort**: about 1 day plus tests (inferred).
 
@@ -310,20 +313,22 @@ None beyond today: ffmpeg runs from the private runtime with argument lists, not
 - `window.py:204-208` validates the saved `downloads/acceleration_level`; `download_controller.py:1822` reads it and passes the count to yt-dlp as `--concurrent-fragments` (`downloader.py:1836-1837`).
 - Settings only has the on/off switch "Accelerate Compatible Downloads" (`preferences.py:977-986`). Nothing in the UI sets the level, so it is always Balanced unless someone edits the settings file.
 
-### Target behaviour (needs your decision, open question 5)
-- **Option A (recommended, inferred):** drop the level. Keep the switch, fixed at 4 fragments. Remove `ACCELERATION_LEVELS` except Balanced and retire the key. Simplest, and 8-16 fragments is more likely to get throttled (HTTP 429) by some hosts.
-- **Option B:** turn the switch row into a dropdown **Off / Balanced / Fast / Maximum** (one control instead of switch plus hidden level), following the same "one dropdown" pattern you approved for Quality.
+### Target behaviour (decided: Option B, section 9)
+- **Option A (not chosen):** drop the level. Keep the switch, fixed at 4 fragments. Remove `ACCELERATION_LEVELS` except Balanced and retire the key. Simplest, and 8-16 fragments is more likely to get throttled (HTTP 429) by some hosts.
+- **Option B (chosen):** turn the "Accelerate Compatible Downloads" switch row into a dropdown **Off / Balanced / Fast / Maximum** (one control instead of a switch plus a hidden level), following the same "one dropdown" pattern approved for Quality. Default **Balanced** (today's behaviour).
+- Migration: existing `downloads/acceleration_enabled = false` becomes Off; otherwise the saved level is kept (Balanced for nearly everyone). After migration `downloads/acceleration_enabled` is retired and `downloads/acceleration_level` gains the value `Off`.
+- If a download on Fast or Maximum fails with HTTP 429 or repeated connection resets, retry that item once at Balanced and note it in the message log ("Site limited parallel pieces; retried at Balanced"), so a strict site does not look like a Ghostblood bug. This matches the per-host back-off idea in the parallel-downloads design.
 
 ### Code that changes
-A: `acceleration.py`, `window.py:204-208`, `download_controller.py:1822`. B: `preferences.py:977-992` row becomes a combo, reset table, same controller line.
+`preferences.py:977-992` row becomes a combo; reset table (`preferences.py:1370-1380`) gets `downloads/acceleration_level: Balanced` instead of `acceleration_enabled`; `window.py:204-208` migration; `acceleration.py` adds `Off: 1`; `download_controller.py:1822-1827` reads only the level; `downloader.py` retry-at-Balanced on 429/resets.
 
 ### Tests
-A: request always gets 4 when on, 1 when off. B: each dropdown value gives the right `--concurrent-fragments`; Off gives none.
+Each dropdown value gives the right `--concurrent-fragments` (4/8/16); Off gives none; migration from `acceleration_enabled=false` gives Off; a fake 429 on Fast retries once at Balanced and logs it; reset returns to Balanced.
 
 ### Acceptance checks you can see
-A: nothing changes. B: General shows the dropdown; choosing Fast makes the message log show `--concurrent-fragments 8` for the next download.
+General shows **Accelerate Compatible Downloads** as a dropdown set to Balanced (or Off if you had the switch off). Choosing Fast makes the message log show `--concurrent-fragments 8` for the next download. Choosing Off shows no `--concurrent-fragments` at all.
 
-**Effort**: about 1-2 hours either way.
+**Effort**: about half a day including the retry and migration.
 
 ---
 
@@ -343,12 +348,11 @@ Decided by embre on 25 Dec 2026:
 1. **Cookies file import lives in the sign-in card only.** No Import Cookies File… in Maintenance for now. (Item 3.)
 2. **Clear Sign-ins clears at once**, with no confirmation step. (Item 3.)
 3. **Firefox typing: 5a only.** Firefox-only users are steered to "Use my browser's sign-in" or a cookies file before typing; the Firefox driver (5b) is not built unless people ask. (Item 5.)
+4. **Audio format: Settings choice, plus a dropdown on the quality card only when Quality is "Ask every time"**, preset to the Settings choice and applying to that download only. (Item 6.)
+5. **Acceleration: Off / Balanced / Fast / Maximum dropdown** (Option B), default Balanced. (Item 7.)
 6. **DevTools port hardening (4.3) ships in the same release as cookie import.** (Items 3 and 4.)
 
-Still open (embre asked for the reasons; not decided):
-
-4. **Audio format per download:** setting only (recommended), or also a choice on the quality card when "Ask every time" is on? (Item 6.)
-5. **Acceleration level:** Option A drop Fast and Maximum (recommended) or Option B an Off/Balanced/Fast/Maximum dropdown? (Item 7.)
+No open questions remain.
 
 ---
 
