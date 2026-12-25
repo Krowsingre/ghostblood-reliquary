@@ -14,39 +14,6 @@ from PySide6.QtWidgets import QLabel, QPushButton, QWidget
 from .config import APP_NAME, WINDOW
 from .unlocks import MUSIC_UNLOCK_BIT
 
-class ScaleTransitionOverlay(QWidget):
-    """Lightweight snapshot surface used during whole-window scale changes."""
-
-    def __init__(self, parent: QWidget) -> None:
-        super().__init__(parent)
-        self._snapshot = QPixmap()
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-
-    def set_snapshot(self, snapshot: QPixmap) -> None:
-        self._snapshot = snapshot
-        self.update()
-
-    def paintEvent(self, _event) -> None:
-        if self._snapshot.isNull():
-            return
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-        painter.drawPixmap(self.rect(), self._snapshot)
-
-    def mousePressEvent(self, event) -> None:
-        event.accept()
-
-    def mouseReleaseEvent(self, event) -> None:
-        event.accept()
-
-    def mouseDoubleClickEvent(self, event) -> None:
-        event.accept()
-
-    def wheelEvent(self, event) -> None:
-        event.accept()
-
-
 class TintedIconLabel(QWidget):
     def __init__(self, mask_path: Path, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -75,24 +42,34 @@ class TintedIconLabel(QWidget):
         painter.drawPixmap(x, y, tinted)
 
 
+def _fills_screen(window) -> bool:
+    """Maximized, or the full-screen state Windows reports for it."""
+    if hasattr(window, "fills_screen"):
+        return bool(window.fills_screen())
+    return bool(window.isMaximized() or window.isFullScreen())
+
+
 class TitleControlButton(QPushButton):
     MENU = "menu"
     MINIMIZE = "minimize"
+    MAXIMIZE = "maximize"
     CLOSE = "close"
 
     def __init__(self, control_type: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.control_type = control_type
-        self._focus_requested = False
-        self._focus_serial = 0
         self.setText("")
         self.setObjectName("TitleControlButton")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFlat(True)
+        # Qt never gives a title bar control keyboard focus by itself: not
+        # when the window opens or is activated (it would pick the first
+        # focusable control, which was Close on the launch screen), and not
+        # on a mouse click. Ghostblood's own Tab handling still moves focus
+        # here explicitly with setFocus().
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         if control_type == self.MENU:
             self.setCheckable(True)
-            # Reachable by keyboard: Tab highlights it, Enter opens the menu.
-            self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
     def keyPressEvent(self, event) -> None:
         if self.control_type == self.MENU and event.key() in {
@@ -107,27 +84,7 @@ class TitleControlButton(QPushButton):
                 return
         super().keyPressEvent(event)
 
-    def setFocus(self, *args) -> None:  # noqa: N802
-        """Focus asked for by the program (the Tab key handling) is always honoured."""
-        self._focus_requested = True
-        self._focus_serial += 1
-        super().setFocus(*args)
-
-    def _clear_if_not_requested(self, serial: int) -> None:
-        if serial == self._focus_serial:
-            self.clearFocus()
-
     def focusInEvent(self, event) -> None:
-        requested, self._focus_requested = self._focus_requested, False
-        if self.control_type == self.MENU and not requested and event.reason() in {
-            Qt.FocusReason.ActiveWindowFocusReason,
-            Qt.FocusReason.OtherFocusReason,
-        }:
-            # When a window opens or is brought back, Qt hands focus to the first
-            # control it finds. Only the Tab key should land here.
-            serial = self._focus_serial
-            QTimer.singleShot(0, lambda: self._clear_if_not_requested(serial))
-            return
         super().focusInEvent(event)
         self.update()
 
@@ -172,6 +129,31 @@ class TitleControlButton(QPushButton):
                 painter.drawLine(center_x - half, y, center_x + half, y)
         elif self.control_type == self.MINIMIZE:
             painter.drawLine(center_x - half, center_y, center_x + half, center_y)
+        elif self.control_type == self.MAXIMIZE:
+            # A square, or two overlapping squares (Restore) while maximized,
+            # drawn with the same pen as the other controls.
+            side = round(icon_width * 0.62)
+            box_half = side // 2
+            window = self.window()
+            if window is not None and _fills_screen(window):
+                offset = max(3, round(side * 0.24))
+                front = QRect(
+                    center_x - box_half - offset // 2,
+                    center_y - box_half + offset // 2,
+                    side - offset,
+                    side - offset,
+                )
+                painter.drawRect(front)
+                back_left = front.left() + offset
+                back_top = front.top() - offset
+                back_right = front.right() + offset
+                back_bottom = front.bottom() - offset
+                painter.drawLine(back_left, front.top(), back_left, back_top)
+                painter.drawLine(back_left, back_top, back_right, back_top)
+                painter.drawLine(back_right, back_top, back_right, back_bottom)
+                painter.drawLine(back_right, back_bottom, front.right(), back_bottom)
+            else:
+                painter.drawRect(QRect(center_x - box_half, center_y - box_half, side, side))
         else:
             cross_half = round(icon_width * 0.36)
             painter.drawLine(
@@ -227,6 +209,8 @@ class BodySurface(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._background = QPixmap()
+        self._background_path = ""
+        self._scaled_cache = QPixmap()
         self._corner_radius = 14.0
         self._motion_enabled = True
         self._motion_elapsed = 0.0
@@ -241,8 +225,29 @@ class BodySurface(QWidget):
 
     def configure_background(self, background_path: Path | None = None) -> None:
         if background_path is not None:
-            self._background = QPixmap(str(background_path))
+            path = str(background_path)
+            if path != self._background_path:
+                self._background_path = path
+                self._background = QPixmap(path)
+                self._scaled_cache = QPixmap()
         self.update()
+
+    def _scaled_background(self) -> QPixmap:
+        """The background scaled to the current size, scaled once per size.
+
+        The background repaints many times a second (motion, and every step of
+        a live window resize), so the smooth rescale is cached.
+        """
+        target = self._background.size().scaled(
+            self.size(), Qt.AspectRatioMode.KeepAspectRatioByExpanding
+        )
+        if self._scaled_cache.isNull() or self._scaled_cache.size() != target:
+            self._scaled_cache = self._background.scaled(
+                target,
+                Qt.AspectRatioMode.IgnoreAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+        return self._scaled_cache
 
     def set_corner_radius(self, radius: float) -> None:
         self._corner_radius = max(0.0, float(radius))
@@ -413,11 +418,7 @@ class BodySurface(QWidget):
         painter.setClipPath(clip_path)
 
         if not self._background.isNull():
-            scaled = self._background.scaled(
-                self.size(),
-                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                Qt.TransformationMode.SmoothTransformation,
-            )
+            scaled = self._scaled_background()
             x = (self.width() - scaled.width()) // 2
             y = (self.height() - scaled.height()) // 2
             painter.drawPixmap(x, y, scaled)
@@ -819,6 +820,10 @@ class TitleBar(QWidget):
         self.minimize_button.setToolTip("Minimize")
         self.minimize_button.clicked.connect(window.showMinimized)
 
+        self.maximize_button = TitleControlButton(TitleControlButton.MAXIMIZE, self)
+        self.maximize_button.setToolTip("Maximize")
+        self.maximize_button.clicked.connect(self.toggle_maximized)
+
         self.close_button = TitleControlButton(TitleControlButton.CLOSE, self)
         self.close_button.setToolTip("Close")
         self.close_button.clicked.connect(window.close)
@@ -835,26 +840,45 @@ class TitleBar(QWidget):
         )
         self.title.setGeometry(round(62 * scale), 0, round(360 * scale), height)
 
+        # Windows order, right to left: Close, Maximize, Minimize.
         self.close_button.setGeometry(
             self.width() - round(50 * scale), 0, button_width, height
         )
-        self.minimize_button.setGeometry(
+        self.maximize_button.setGeometry(
             self.width() - round(98 * scale), 0, button_width, height
         )
+        self.minimize_button.setGeometry(
+            self.width() - round(146 * scale), 0, button_width, height
+        )
         self.divider.setGeometry(
-            self.width() - round(112 * scale),
+            self.width() - round(160 * scale),
             round(9 * scale),
             max(1, round(scale)),
             round(36 * scale),
         )
         self.menu_button.setGeometry(
-            self.width() - round(174 * scale), 0, button_width, height
+            self.width() - round(222 * scale), 0, button_width, height
         )
+
+    def toggle_maximized(self) -> None:
+        window = self.window_ref
+        if _fills_screen(window):
+            window.showNormal()
+        else:
+            window.showMaximized()
+
+    def sync_window_state(self) -> None:
+        """Show Maximize or Restore to match the window."""
+        maximized = _fills_screen(self.window_ref)
+        self.maximize_button.setToolTip("Restore" if maximized else "Maximize")
+        self.maximize_button.update()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             child = self.childAt(event.position().toPoint())
-            if child in {self.menu_button, self.minimize_button, self.close_button}:
+            if child in {
+                self.menu_button, self.minimize_button, self.maximize_button, self.close_button
+            }:
                 super().mousePressEvent(event)
                 return
             self._drag_origin = event.globalPosition().toPoint()
@@ -865,8 +889,20 @@ class TitleBar(QWidget):
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         if self._drag_origin is not None and self._window_origin is not None and event.buttons() & Qt.MouseButton.LeftButton:
-            delta = event.globalPosition().toPoint() - self._drag_origin
-            self.window_ref.move(self._window_origin + delta)
+            global_pos = event.globalPosition().toPoint()
+            window = self.window_ref
+            if _fills_screen(window):
+                # Dragging a maximized window restores it under the pointer,
+                # keeping the pointer at the same share of the title bar.
+                share = event.position().x() / max(1, self.width())
+                window.showNormal()
+                self._window_origin = QPoint(
+                    global_pos.x() - round(window.width() * share),
+                    global_pos.y() - round(event.position().y()) - WINDOW.resize_border,
+                )
+                self._drag_origin = global_pos
+            delta = global_pos - self._drag_origin
+            window.move(self._window_origin + delta)
             event.accept()
             return
         super().mouseMoveEvent(event)
@@ -875,3 +911,18 @@ class TitleBar(QWidget):
         self._drag_origin = None
         self._window_origin = None
         super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        # Double-clicking the title bar maximizes and restores, as in any
+        # Windows app.
+        if event.button() == Qt.MouseButton.LeftButton:
+            child = self.childAt(event.position().toPoint())
+            if child not in {
+                self.menu_button, self.minimize_button, self.maximize_button, self.close_button
+            }:
+                self._drag_origin = None
+                self._window_origin = None
+                self.toggle_maximized()
+                event.accept()
+                return
+        super().mouseDoubleClickEvent(event)

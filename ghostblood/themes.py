@@ -648,8 +648,7 @@ def build_stylesheet(tokens: ThemeTokens, scale: float) -> str:
 
         QWidget[preferencesPage="true"] QWidget#PreferencesSurface,
         QWidget[preferencesPage="true"] QWidget#PreferencesSectionSurface,
-        QWidget[preferencesPage="true"] QWidget#PreferencesPreviewGroup,
-        QWidget[preferencesPage="true"] QWidget#PreferencesScalePanel {{
+        QWidget[preferencesPage="true"] QWidget#PreferencesPreviewGroup {{
             background: transparent;
             border: none;
         }}
@@ -690,56 +689,6 @@ def build_stylesheet(tokens: ThemeTokens, scale: float) -> str:
             font-family: "Georgia";
             font-size: {px(8)}px;
             font-weight: 400;
-        }}
-
-        QWidget[preferencesPage="true"] QLabel#PreferencesScaleMark,
-        QWidget[preferencesPage="true"] QLabel#InterfaceScaleValue {{
-            color: #625D58;
-            font-family: "Georgia";
-            font-size: {px(9)}px;
-            font-weight: 400;
-        }}
-
-        QWidget[preferencesPage="true"] QPushButton#ScaleChoice {{
-            background: rgba(255, 255, 255, 60);
-            color: #625D58;
-            border: {px(1)}px solid #B7AFA8;
-            border-radius: {px(4)}px;
-            font-family: "Georgia";
-            font-size: {px(8)}px;
-            font-weight: 400;
-            padding: 0;
-        }}
-
-        QWidget[preferencesPage="true"] QPushButton#ScaleChoice:hover {{
-            border-color: #9A4B48;
-            color: #8F3D39;
-        }}
-
-        QWidget[preferencesPage="true"] QPushButton#ScaleChoice[selected="true"],
-        QWidget[preferencesPage="true"] QPushButton#ScaleChoice:checked {{
-            background: #9D2926;
-            color: #FFF8F2;
-            border-color: #7B2525;
-        }}
-
-        QWidget[preferencesPage="true"] QSlider#InterfaceScaleSlider::groove:horizontal {{
-            height: {px(3)}px;
-            background: #C8C1BB;
-            border-radius: {px(2)}px;
-        }}
-
-        QWidget[preferencesPage="true"] QSlider#InterfaceScaleSlider::sub-page:horizontal {{
-            background: #A94743;
-            border-radius: {px(2)}px;
-        }}
-
-        QWidget[preferencesPage="true"] QSlider#InterfaceScaleSlider::handle:horizontal {{
-            width: {px(12)}px;
-            margin: -{px(5)}px 0;
-            background: #F3F0EC;
-            border: {px(1)}px solid #9F9791;
-            border-radius: {px(6)}px;
         }}
 
         QWidget[preferencesPage="true"] QPushButton#PreferenceDefaultFolderControl,

@@ -487,7 +487,7 @@ class CurrentArchitectureTests(unittest.TestCase):
         # The footer ornament sat under scrolling content; it is no longer painted.
         self.assertNotIn("footer_ornament_y", preferences)
         self.assertIn("self.restore_defaults_button", preferences)
-        self.assertIn("scaled_rect(scale, 170 - SCROLL_LEFT, 13, 526, 342)", preferences)
+        self.assertIn("scaled_rect(scale, 170 - SCROLL_LEFT, 13, 526 + extra_width, 342)", preferences)
         self.assertNotIn("interface_release_title", preferences)
         self.assertNotIn("interface_release_copy", preferences)
         self.assertNotIn("release_divider_one", preferences)

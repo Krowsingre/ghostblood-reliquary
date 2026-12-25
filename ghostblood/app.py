@@ -8,7 +8,7 @@ from pathlib import Path
 from PySide6.QtCore import QSettings, QStandardPaths, QTimer
 from PySide6.QtWidgets import QApplication
 
-from .config import APP_NAME, ORGANIZATION_NAME, WINDOW
+from .config import APP_NAME, ORGANIZATION_NAME
 from .app_health import acquire_single_instance, install_crash_logging
 from .launch import LaunchScreen, StartupRuntimeWorker
 from .paths import AppPaths, resource_root
@@ -42,14 +42,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Save an application screenshot and close.",
     )
     return parser
-
-
-def _saved_scale(settings: QSettings) -> float:
-    try:
-        value = float(settings.value("window/scale", 1.0))
-    except (TypeError, ValueError):
-        value = 1.0
-    return max(WINDOW.min_scale, min(WINDOW.max_scale, value))
 
 
 def claim_instance_and_storage(app, paths, *, isolated: bool) -> bool:
@@ -127,7 +119,13 @@ def run(argv: list[str] | None = None) -> int:
         from . import app_update
 
         try:
-            if settings.value(app_update.SETTING_KEY, True, type=bool):
+            # "Restart to Update" in Preferences asks for one install even
+            # when Update on Startup is off.
+            install_now = settings.value(app_update.INSTALL_NOW_KEY, False, type=bool)
+            if install_now:
+                settings.remove(app_update.INSTALL_NOW_KEY)
+                settings.sync()
+            if install_now or settings.value(app_update.SETTING_KEY, True, type=bool):
                 if app_update.apply_staged_update(paths.app_data):
                     return 0
             app_update.clean_after_update(paths.app_data)
@@ -144,7 +142,7 @@ def run(argv: list[str] | None = None) -> int:
     window.prepare_launch_overlay()
     launch = LaunchScreen(
         paths.packaged_data,
-        _saved_scale(settings),
+        1.0,
         host_window=window,
     )
     window.launch_screen = launch

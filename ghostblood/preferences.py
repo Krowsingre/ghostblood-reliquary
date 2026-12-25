@@ -16,7 +16,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QComboBox, QFrame, QLabel, QLineEdit,
-    QPushButton, QRadioButton, QScrollArea, QSlider, QWidget
+    QPushButton, QRadioButton, QScrollArea, QWidget
 )
 
 from .future_features import FUTURE_FEATURES
@@ -129,6 +129,8 @@ class PreferencesBackdrop(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._background = QPixmap()
+        self._scaled_cache = QPixmap()
+        self._bottom_corner_radius = 0.0
         self._right_sigil = QPixmap()
         self._left_sigil = QPixmap()
         self._heading_ornament = QPixmap()
@@ -150,6 +152,7 @@ class PreferencesBackdrop(QWidget):
         self._background = QPixmap(
             str(asset_root / "backgrounds" / "preferences_background_parchment.png")
         )
+        self._scaled_cache = QPixmap()
         self._right_sigil = QPixmap(
             str(asset_root / "sigils" / "preferences_sigil_right_viewport_4x.png")
         )
@@ -170,6 +173,20 @@ class PreferencesBackdrop(QWidget):
     def set_active_section(self, section_id: str) -> None:
         self._active_section = str(section_id)
         self.update()
+
+    def set_bottom_corner_radius(self, radius: float) -> None:
+        """Round the bottom corners to match the window's own corners.
+
+        The parchment reaches the bottom of the window, so without this it
+        would paint square corners over the window's rounded ones.
+        """
+        radius = max(0.0, float(radius))
+        if radius != self._bottom_corner_radius:
+            self._bottom_corner_radius = radius
+            self.update()
+
+    def bottom_corner_radius(self) -> float:
+        return self._bottom_corner_radius
 
     def set_motion_enabled(self, enabled: bool) -> None:
         enabled = bool(enabled)
@@ -255,13 +272,30 @@ class PreferencesBackdrop(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        radius = self._bottom_corner_radius
+        if radius > 0:
+            # The same antialiased rounded rectangle the window body uses,
+            # extended above the top so only the bottom corners are rounded.
+            clip = QPainterPath()
+            clip.addRoundedRect(
+                QRectF(0, -2 * radius, self.width() - 1, self.height() - 1 + 2 * radius),
+                radius,
+                radius,
+            )
+            painter.setClipPath(clip)
 
         if not self._background.isNull():
-            scaled = self._background.scaled(
-                self.size(),
-                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                Qt.TransformationMode.SmoothTransformation,
+            target_size = self._background.size().scaled(
+                self.size(), Qt.AspectRatioMode.KeepAspectRatioByExpanding
             )
+            # Scaled once per size: this repaints on every resize step.
+            if self._scaled_cache.isNull() or self._scaled_cache.size() != target_size:
+                self._scaled_cache = self._background.scaled(
+                    target_size,
+                    Qt.AspectRatioMode.IgnoreAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            scaled = self._scaled_cache
             painter.drawPixmap(
                 (self.width() - scaled.width()) // 2,
                 (self.height() - scaled.height()) // 2,
@@ -270,8 +304,10 @@ class PreferencesBackdrop(QWidget):
         else:
             painter.fillRect(self.rect(), QColor("#F1EEE9"))
 
-        sx = self.width() / self.REFERENCE_WIDTH if self.REFERENCE_WIDTH else 1.0
-        sy = sx
+        # Ornaments are drawn at their native size. The sidebar ornaments stay
+        # where the sidebar is; the large sigil stays in the top-right corner.
+        sx = sy = 1.0
+        right_x = max(460.0, self.width() - (self.REFERENCE_WIDTH - 460.0))
 
         self._paint_motion(painter, sx, sy)
         phase = self._motion_elapsed / self.MOTION_CYCLE_SECONDS
@@ -283,7 +319,7 @@ class PreferencesBackdrop(QWidget):
 
         if not self._right_sigil.isNull():
             target = QRectF(
-                (460 + right_dx) * sx,
+                right_x + right_dx * sx,
                 right_dy * sy,
                 246 * sx,
                 315 * sy,
@@ -401,9 +437,14 @@ class MinimalPreferenceRow(QWidget):
         self.icon.setPixmap(self._source_pixmap)
         self.icon.show()
 
-    def set_alternate_control(self, control: QWidget, *, always_visible: bool = False) -> None:
-        """Place a control where the switch would be; with always_visible the switch is dropped."""
+    def set_alternate_control(
+        self, control: QWidget, *, always_visible: bool = False, beside_switch: bool = False
+    ) -> None:
+        """Place a control where the switch would be; with always_visible the switch is dropped.
+
+        With beside_switch the control is always shown, left of the switch."""
         self._alternate_control = control
+        self._alternate_beside_switch = beside_switch
         control.setParent(self)
         if always_visible:
             self._toggle_hidden = True
@@ -417,7 +458,9 @@ class MinimalPreferenceRow(QWidget):
     def _sync_state_surface(self, _checked: bool | None = None) -> None:
         if self._alternate_control is not None:
             self._alternate_control.setVisible(
-                self._toggle_hidden or not self.toggle.isChecked()
+                self._toggle_hidden
+                or getattr(self, "_alternate_beside_switch", False)
+                or not self.toggle.isChecked()
             )
 
     def set_visual_scale(self, scale: float) -> None:
@@ -691,15 +734,18 @@ class HistoryTableRow(QWidget):
         if url:
             QApplication.clipboard().setText(url)
 
-    def set_visual_scale(self, scale: float) -> None:
+    def set_visual_scale(self, scale: float, extra_width: int = 0) -> None:
+        # extra_width is how much wider than its 526-pixel design the table
+        # is. The URL column takes all of it.
+        extra = max(0, int(extra_width))
         self.date_label.setGeometry(scaled_rect(scale, 8, 0, 94, 29))
         self.type_label.setGeometry(scaled_rect(scale, 105, 0, 55, 29))
-        self.url_label.set_base_geometry(scaled_rect(scale, 162, 0, 168, 29))
-        self.status_label.setGeometry(scaled_rect(scale, 332, 0, 82, 29))
-        self.size_label.setGeometry(scaled_rect(scale, 416, 0, 52, 29))
-        self.copy_button.setGeometry(scaled_rect(scale, 470, 3, 20, 23))
-        self.retry_button.setGeometry(scaled_rect(scale, 491, 3, 20, 23))
-        self.more_button.setGeometry(scaled_rect(scale, 512, 3, 22, 23))
+        self.url_label.set_base_geometry(scaled_rect(scale, 162, 0, 168 + extra, 29))
+        self.status_label.setGeometry(scaled_rect(scale, 332 + extra, 0, 82, 29))
+        self.size_label.setGeometry(scaled_rect(scale, 416 + extra, 0, 52, 29))
+        self.copy_button.setGeometry(scaled_rect(scale, 470 + extra, 3, 20, 23))
+        self.retry_button.setGeometry(scaled_rect(scale, 491 + extra, 3, 20, 23))
+        self.more_button.setGeometry(scaled_rect(scale, 512 + extra, 3, 22, 23))
 
 
 class PreferencesPage(ScrollSidebarPage):
@@ -707,6 +753,8 @@ class PreferencesPage(ScrollSidebarPage):
 
     SECTION_IDS = ("general", "downloads", "maintenance", "info")
     tool_status_requested = Signal()
+    app_update_check_requested = Signal()
+    app_update_install_requested = Signal()
     CONTENT_WIDTH = 706
     SIDEBAR_WIDTH = 0
     BODY_HEIGHT = 384
@@ -718,7 +766,6 @@ class PreferencesPage(ScrollSidebarPage):
         history_file: Path | None = None,
         quick_redownload_callback: Callable[[dict], None] | None = None,
         custom_redownload_callback: Callable[[dict], None] | None = None,
-        scale_callback: Callable[[float], None] | None = None,
         cache_status_callback: Callable[[], tuple[int, int]] | None = None,
         motion_callback: Callable[[bool], None] | None = None,
         close_callback: Callable[[], None] | None = None,
@@ -733,12 +780,8 @@ class PreferencesPage(ScrollSidebarPage):
         self.history_file = history_file
         self.quick_redownload_callback = quick_redownload_callback or (lambda _record: None)
         self.custom_redownload_callback = custom_redownload_callback or (lambda _record: None)
-        self.scale_callback = scale_callback or (lambda _scale: None)
-        # The window answers with the largest scale that still fits the screen.
-        self.scale_limit_callback: Callable[[], float] = lambda: 1.75
         self.cache_status_callback = cache_status_callback or (lambda: (0, 0))
         self.motion_callback = motion_callback or (lambda _enabled: None)
-        self._syncing_scale_controls = False
         self._unlock_mask = 0
         self._functional_secret_bits: tuple[int, ...] = (MUSIC_UNLOCK_BIT,)
         self._invalid_url_active = False
@@ -899,6 +942,17 @@ class PreferencesPage(ScrollSidebarPage):
         self.check_updates_toggle.toggled.connect(
             lambda checked: self._set_bool_setting(UPDATE_ON_STARTUP_KEY, checked)
         )
+        # Check for Updates: checks now, downloads a newer version, then offers
+        # Restart to Update.
+        self.check_updates_button = QPushButton("Check for Updates", self.check_updates_row)
+        self.check_updates_button.setObjectName("PreferenceDefaultFolderControl")
+        self.check_updates_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.check_updates_button.clicked.connect(self._check_updates_clicked)
+        self.check_updates_row.set_alternate_control(self.check_updates_button, beside_switch=True)
+        self._app_update_state = "idle"
+        self._app_update_reset_timer = QTimer(self)
+        self._app_update_reset_timer.setSingleShot(True)
+        self._app_update_reset_timer.timeout.connect(lambda: self.set_app_update_state("idle"))
 
         self.preference_folder_picker = FolderPickerExtender(self)
         self.preference_folder_picker.folder_confirmed.connect(
@@ -942,49 +996,6 @@ class PreferencesPage(ScrollSidebarPage):
             self.validate_downloads_row,
             self.strict_coordination_row,
         )
-        self.interface_scale_panel = QWidget(self.general_container)
-        self.interface_scale_panel.setObjectName("PreferencesScalePanel")
-        self.interface_heading = QLabel("Interface Scale", self.interface_scale_panel)
-        self.interface_heading.setObjectName("MinimalPreferenceTitle")
-        self.interface_scale_minus = QLabel("−", self.interface_scale_panel)
-        self.interface_scale_minus.setObjectName("PreferencesScaleMark")
-        self.interface_scale_minus.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.interface_scale_plus = QLabel("+", self.interface_scale_panel)
-        self.interface_scale_plus.setObjectName("PreferencesScaleMark")
-        self.interface_scale_plus.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.interface_scale_group = QButtonGroup(self)
-        self.interface_scale_group.setExclusive(True)
-        self.interface_scale_buttons: dict[int, QPushButton] = {}
-        for percentage in (75, 100, 125, 150, 175):
-            button = QPushButton(f"{percentage}%", self.interface_scale_panel)
-            button.setObjectName("ScaleChoice")
-            button.setCheckable(True)
-            button.clicked.connect(
-                lambda _checked=False, value=percentage: self._set_interface_scale_percent(value)
-            )
-            self.interface_scale_group.addButton(button)
-            self.interface_scale_buttons[percentage] = button
-        self.interface_scale_slider = QSlider(Qt.Orientation.Horizontal, self.interface_scale_panel)
-        self.interface_scale_slider.setObjectName("InterfaceScaleSlider")
-        self.interface_scale_slider.setRange(75, 175)
-        self.interface_scale_slider.setSingleStep(1)
-        self.interface_scale_slider.setPageStep(5)
-        self.interface_scale_slider.valueChanged.connect(self._interface_scale_slider_changed)
-        self.interface_scale_slider.sliderReleased.connect(self._commit_interface_scale_slider)
-        self._pending_interface_scale_percent = 100
-        self._interface_scale_commit_timer = QTimer(self)
-        self._interface_scale_commit_timer.setSingleShot(True)
-        self._interface_scale_commit_timer.setInterval(140)
-        self._interface_scale_commit_timer.timeout.connect(self._commit_interface_scale_slider)
-        self.interface_scale_value = QLabel("100%", self.interface_scale_panel)
-        self.interface_scale_value.setObjectName("InterfaceScaleValue")
-        self.interface_scale_value.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        try:
-            saved_scale = float(self.settings.value("window/scale", 1.0))
-        except (TypeError, ValueError):
-            saved_scale = 1.0
-        self._sync_interface_scale_controls(max(75, min(175, round(saved_scale * 100))))
-
         # MAINTENANCE
         self.maintenance_container = QWidget(self.content)
         self.maintenance_container.setObjectName("PreferencesSectionSurface")
@@ -1270,6 +1281,39 @@ class PreferencesPage(ScrollSidebarPage):
             self._rebuild_guide_topics()
         self.apply_scale(self.scale_factor)
 
+    _APP_UPDATE_LABELS = {
+        "idle": "Check for Updates",
+        "checking": "Checking...",
+        "current": "Up to Date",
+        "staged": "Restart to Update",
+        "unavailable": "Not Available",
+        "failed": "Check Failed",
+    }
+
+    def _check_updates_clicked(self) -> None:
+        if self._app_update_state == "staged":
+            self.app_update_install_requested.emit()
+        elif self._app_update_state != "checking":
+            self.app_update_check_requested.emit()
+
+    def set_app_update_state(self, state: str, version: str = "") -> None:
+        """Show the Check for Updates result on its button."""
+        state = state if state in self._APP_UPDATE_LABELS else "failed"
+        self._app_update_state = state
+        self._app_update_reset_timer.stop()
+        button = self.check_updates_button
+        button.setText(self._APP_UPDATE_LABELS[state])
+        button.setEnabled(state != "checking")
+        tips = {
+            "current": f"Ghostblood {version} is the newest version." if version else "",
+            "staged": f"Ghostblood {version} is downloaded. Restart to install it." if version else "",
+            "unavailable": "This copy of Ghostblood cannot update itself.",
+            "failed": "The check did not finish. The message log has the reason.",
+        }
+        button.setToolTip(tips.get(state, ""))
+        if state in {"current", "unavailable", "failed"}:
+            self._app_update_reset_timer.start(5000)
+
     def _set_bool_setting(self, key: str, checked: bool) -> None:
         if self._syncing_preferences:
             return
@@ -1310,13 +1354,6 @@ class PreferencesPage(ScrollSidebarPage):
             )
             self._set_parallel_combo_from_settings()
             self._set_quality_combo_from_settings()
-            try:
-                saved_scale = float(self.settings.value("window/scale", 1.0))
-            except (TypeError, ValueError):
-                saved_scale = 1.0
-            self._sync_interface_scale_controls(
-                max(75, min(175, round(saved_scale * 100)))
-            )
             self.folder_behavior._sync_state_surface()
             self._sync_default_folder_button()
         finally:
@@ -1327,11 +1364,6 @@ class PreferencesPage(ScrollSidebarPage):
         )
         self.preferences_surface.set_motion_enabled(bool(motion_enabled))
         self.motion_callback(bool(motion_enabled))
-        try:
-            saved_scale = float(self.settings.value("window/scale", 1.0))
-        except (TypeError, ValueError):
-            saved_scale = 1.0
-        self.scale_callback(saved_scale)
 
     def _restore_defaults(self) -> None:
         defaults = {
@@ -1345,7 +1377,6 @@ class PreferencesPage(ScrollSidebarPage):
             "startup/start_minimized": False,
             UPDATE_ON_STARTUP_KEY: True,
             "advanced/strict_coordination": False,
-            "window/scale": 1.0,
         }
         for key, value in defaults.items():
             self.settings.setValue(key, value)
@@ -1483,7 +1514,13 @@ class PreferencesPage(ScrollSidebarPage):
         self.default_folder_button.setToolTip(str(path))
 
     def _preference_folder_target_geometry(self) -> QRect:
-        return scaled_rect(self.scale_factor, 50, 26, 620, 330)
+        # The folder picker keeps its size and sits in the middle of the page.
+        scale = self.scale_factor
+        page_width = self._page_logical_width(scale)
+        page_height = round(self.height() / scale) if scale > 0 and self.height() else self.BODY_HEIGHT
+        x = 50 + max(0, (page_width - self.CONTENT_WIDTH) // 2)
+        y = 26 + max(0, (page_height - self.BODY_HEIGHT) // 2)
+        return scaled_rect(scale, x, y, 620, 330)
 
     def _preference_folder_anchor_geometry(self) -> QRect:
         origin = self.default_folder_button.mapTo(self, QPoint(0, 0))
@@ -1548,56 +1585,6 @@ class PreferencesPage(ScrollSidebarPage):
         self.settings.sync()
         self._sync_default_folder_button()
         self._hide_preference_folder_picker()
-
-    def _set_interface_scale_percent(self, percentage: int) -> None:
-        """Commit a preset scale choice through the animated window transition."""
-        percentage = max(75, min(175, int(percentage)))
-        self._interface_scale_commit_timer.stop()
-        self._pending_interface_scale_percent = percentage
-        self._sync_interface_scale_controls(percentage)
-        self.scale_callback(percentage / 100.0)
-
-    def _interface_scale_slider_changed(self, percentage: int) -> None:
-        """Preview the requested percentage without resizing while dragging."""
-        if self._syncing_scale_controls:
-            return
-        percentage = max(75, min(175, int(percentage)))
-        self._pending_interface_scale_percent = percentage
-        self._sync_interface_scale_controls(percentage)
-        if self.interface_scale_slider.isSliderDown():
-            self._interface_scale_commit_timer.stop()
-            return
-        # Keyboard and groove changes do not always emit sliderReleased. Debounce
-        # them so a held key still produces one deliberate resize transition.
-        self._interface_scale_commit_timer.start()
-
-    def _commit_interface_scale_slider(self) -> None:
-        self._interface_scale_commit_timer.stop()
-        percentage = max(75, min(175, int(self._pending_interface_scale_percent)))
-        self.scale_callback(percentage / 100.0)
-
-    def _sync_interface_scale_controls(self, percentage: int) -> None:
-        self._syncing_scale_controls = True
-        try:
-            self.interface_scale_slider.setValue(percentage)
-            self.interface_scale_value.setText(f"{percentage}%")
-            for exact, button in self.interface_scale_buttons.items():
-                selected = exact == percentage
-                if button.isChecked() != selected:
-                    button.setChecked(selected)
-                if bool(button.property("selected")) != selected:
-                    button.setProperty("selected", selected)
-                    button.style().unpolish(button)
-                    button.style().polish(button)
-        finally:
-            self._syncing_scale_controls = False
-
-    def sync_interface_scale(self, scale: float) -> None:
-        self._interface_scale_commit_timer.stop()
-        percentage = max(75, min(175, round(scale * 100)))
-        self._pending_interface_scale_percent = percentage
-        self._sync_interface_scale_controls(percentage)
-
 
     def _acceleration_toggled(self, checked: bool) -> None:
         self._set_bool_setting("downloads/acceleration_enabled", checked)
@@ -1993,7 +1980,7 @@ class PreferencesPage(ScrollSidebarPage):
     def _general_groups(self) -> tuple[tuple[QWidget, ...], ...]:
         """General's rows in their four groups, top to bottom."""
         return (
-            (self.interface_scale_panel, self.background_motion_row),
+            (self.background_motion_row,),
             (
                 self.folder_behavior,
                 self.quality_behavior,
@@ -2026,8 +2013,25 @@ class PreferencesPage(ScrollSidebarPage):
             pool.append(line)
         return pool[index]
 
+    # Settings fills the window. The section column grows with the window
+    # up to a readable maximum, so a switch never ends up far from its label.
+    DESIGN_COLUMN_WIDTH = 502
+    MAX_COLUMN_WIDTH = 900
+    COLUMN_LEFT = 180
+    COLUMN_RIGHT_MARGIN = 24
+
+    def _page_logical_width(self, scale: float | None = None) -> int:
+        actual = self.scale_factor if scale is None else float(scale)
+        if actual <= 0 or self.width() <= 0:
+            return self.CONTENT_WIDTH
+        return max(self.CONTENT_WIDTH, round(self.width() / actual))
+
+    def _column_width(self, scale: float | None = None) -> int:
+        available = self._page_logical_width(scale) - self.COLUMN_LEFT - self.COLUMN_RIGHT_MARGIN
+        return max(self.DESIGN_COLUMN_WIDTH, min(self.MAX_COLUMN_WIDTH, available))
+
     def _layout_general(self, scale: float) -> None:
-        width = 502
+        width = self._column_width(scale)
         y = 4
         row_lines = 0
         for group_index, group in enumerate(self._general_groups()):
@@ -2048,29 +2052,6 @@ class PreferencesPage(ScrollSidebarPage):
         for line in self.general_row_lines[row_lines:]:
             line.hide()
 
-    def _layout_interface_scale(self, scale: float) -> None:
-        """Offer only the sizes at which the window still fits the screen."""
-        try:
-            limit = float(self.scale_limit_callback())
-        except Exception:
-            limit = 1.75
-        offered = [p for p in (75, 100, 125, 150, 175) if p == 75 or p / 100.0 <= limit + 0.0001]
-        self.interface_heading.setGeometry(scaled_rect(scale, 0, 4, 170, 22))
-        x = 502 - len(offered) * 59 + 6
-        for percentage, button in self.interface_scale_buttons.items():
-            visible = percentage in offered
-            button.setVisible(visible)
-            if visible:
-                button.setGeometry(scaled_rect(scale, x, 2, 53, 26))
-                x += 59
-        self.interface_scale_minus.hide()
-        self.interface_scale_slider.hide()
-        self.interface_scale_plus.hide()
-        self.interface_scale_value.hide()
-
-    def offered_interface_scales(self) -> list[int]:
-        return [p for p, button in self.interface_scale_buttons.items() if not button.isHidden()]
-
     def apply_scale(self, scale: float) -> None:
         general_content_height = 12 + self._general_content_height() + 12
         content_heights = {
@@ -2088,9 +2069,12 @@ class PreferencesPage(ScrollSidebarPage):
 
         # Fixed: parchment, side menu and Restore Defaults fill the page.
         # Scrolling: only the section content, to the right of the menu.
-        scroll_width = self.CONTENT_WIDTH - SCROLL_LEFT
+        page_width = self._page_logical_width(scale)
+        column_width = self._column_width(scale)
+        extra_width = column_width - self.DESIGN_COLUMN_WIDTH
+        scroll_width = page_width - SCROLL_LEFT
         self.preferences_surface.setGeometry(
-            scaled_rect(scale, 0, 0, self.CONTENT_WIDTH, viewport_height)
+            scaled_rect(scale, 0, 0, page_width, viewport_height)
         )
         self.preferences_surface.lower()
         self.scroll.setGeometry(scaled_rect(scale, SCROLL_LEFT, 0, scroll_width, viewport_height))
@@ -2099,18 +2083,23 @@ class PreferencesPage(ScrollSidebarPage):
             round(max(viewport_height, content_height) * scale),
         )
         self.scroll.raise_()
+        # Guide keeps its two-panel design and sits in the middle of the page.
+        guide_x = max(0, (page_width - self.CONTENT_WIDTH) // 2)
+        guide_y = max(0, (viewport_height - self.BODY_HEIGHT) // 2)
         self.info_container.setGeometry(
-            scaled_rect(scale, 0, 0, self.CONTENT_WIDTH, self.BODY_HEIGHT)
+            scaled_rect(scale, guide_x, guide_y, self.CONTENT_WIDTH, self.BODY_HEIGHT)
         )
         self.general_container.setGeometry(
-            scaled_rect(scale, 180 - SCROLL_LEFT, 12, 502, self._general_content_height())
+            scaled_rect(
+                scale, self.COLUMN_LEFT - SCROLL_LEFT, 12, column_width, self._general_content_height()
+            )
         )
         self.maintenance_container.setGeometry(
-            scaled_rect(scale, 180 - SCROLL_LEFT, 18, 502, 540)
+            scaled_rect(scale, self.COLUMN_LEFT - SCROLL_LEFT, 18, column_width, 540)
         )
         self.behavior_container.hide()
         self.history_container.setGeometry(
-            scaled_rect(scale, 170 - SCROLL_LEFT, 13, 526, 342)
+            scaled_rect(scale, 170 - SCROLL_LEFT, 13, 526 + extra_width, 342)
         )
 
         self.scroll.setVerticalScrollBarPolicy(
@@ -2126,7 +2115,7 @@ class PreferencesPage(ScrollSidebarPage):
             # Guide has one fixed viewport matching the standard Reliquary body.
             # Its parent is the page itself, not the scrolling content widget.
             self.info_container.setGeometry(
-                scaled_rect(scale, 0, 0, self.CONTENT_WIDTH, self.BODY_HEIGHT)
+                scaled_rect(scale, guide_x, guide_y, self.CONTENT_WIDTH, self.BODY_HEIGHT)
             )
             self.info_container.raise_()
         self.bottom_version.hide()
@@ -2143,7 +2132,6 @@ class PreferencesPage(ScrollSidebarPage):
         self.restore_defaults_button.setGeometry(scaled_rect(scale, 22, footer_y, 118, 28))
 
         # General: four groups, no headings, no descriptions.
-        self._layout_interface_scale(scale)
         self._layout_general(scale)
         for row in self.general_rows:
             row.description.hide()
@@ -2153,13 +2141,13 @@ class PreferencesPage(ScrollSidebarPage):
         self.parallel_delegate.set_visual_scale(scale)
 
         # Maintenance actions.
-        self.history_maintenance.setGeometry(scaled_rect(scale, 0, 12, 502, 70))
-        self.cache_maintenance.setGeometry(scaled_rect(scale, 0, 91, 502, 70))
-        self.diagnostics_maintenance.setGeometry(scaled_rect(scale, 0, 170, 502, 70))
+        self.history_maintenance.setGeometry(scaled_rect(scale, 0, 12, column_width, 70))
+        self.cache_maintenance.setGeometry(scaled_rect(scale, 0, 91, column_width, 70))
+        self.diagnostics_maintenance.setGeometry(scaled_rect(scale, 0, 170, column_width, 70))
         self.tools_heading.setGeometry(scaled_rect(scale, 0, 254, 150, 20))
         self.tools_heading.set_visual_scale(scale)
         for index, row in enumerate(self.tool_rows.values()):
-            row.setGeometry(scaled_rect(scale, 0, 280 + index * 66, 502, 62))
+            row.setGeometry(scaled_rect(scale, 0, 280 + index * 66, column_width, 62))
             row.set_visual_scale(scale)
         self.history_maintenance.set_visual_scale(scale)
         self.cache_maintenance.set_visual_scale(scale)
@@ -2178,30 +2166,32 @@ class PreferencesPage(ScrollSidebarPage):
                 scaled_rect(scale, filter_x, 28, width, 27)
             )
             filter_x += width
-        self.clear_history.setGeometry(scaled_rect(scale, 329, 28, 92, 27))
-        self.export_history.setGeometry(scaled_rect(scale, 428, 28, 96, 27))
+        self.clear_history.setGeometry(scaled_rect(scale, 329 + extra_width, 28, 92, 27))
+        self.export_history.setGeometry(scaled_rect(scale, 428 + extra_width, 28, 96, 27))
 
-        self.history_table.setGeometry(scaled_rect(scale, 0, 65, 526, 178))
+        self.history_table.setGeometry(scaled_rect(scale, 0, 65, 526 + extra_width, 178))
         header_geometry = {
             "date": (8, 0, 94, 24),
             "type": (105, 0, 55, 24),
-            "url": (162, 0, 168, 24),
-            "status": (332, 0, 82, 24),
-            "size": (416, 0, 52, 24),
-            "actions": (470, 0, 56, 24),
+            "url": (162, 0, 168 + extra_width, 24),
+            "status": (332 + extra_width, 0, 82, 24),
+            "size": (416 + extra_width, 0, 52, 24),
+            "actions": (470 + extra_width, 0, 56, 24),
         }
         for key, geometry in header_geometry.items():
             self.history_header_labels[key].setGeometry(scaled_rect(scale, *geometry))
-        self.history_empty.setGeometry(scaled_rect(scale, 0, 24, 526, 145))
+        self.history_empty.setGeometry(scaled_rect(scale, 0, 24, 526 + extra_width, 145))
         for index, row in enumerate(self.history_cards):
-            row.setGeometry(scaled_rect(scale, 0, 24 + index * 29, 526, 29))
-            row.set_visual_scale(scale)
+            row.setGeometry(scaled_rect(scale, 0, 24 + index * 29, 526 + extra_width, 29))
+            row.set_visual_scale(scale, extra_width)
 
-        self.history_first_button.setGeometry(scaled_rect(scale, 205, 247, 28, 24))
-        self.history_previous_button.setGeometry(scaled_rect(scale, 235, 247, 28, 24))
-        self.history_page_label.setGeometry(scaled_rect(scale, 265, 247, 58, 24))
-        self.history_next_button.setGeometry(scaled_rect(scale, 325, 247, 28, 24))
-        self.history_last_button.setGeometry(scaled_rect(scale, 355, 247, 28, 24))
+        # The pager stays centred under the table.
+        pager_x = extra_width // 2
+        self.history_first_button.setGeometry(scaled_rect(scale, 205 + pager_x, 247, 28, 24))
+        self.history_previous_button.setGeometry(scaled_rect(scale, 235 + pager_x, 247, 28, 24))
+        self.history_page_label.setGeometry(scaled_rect(scale, 265 + pager_x, 247, 58, 24))
+        self.history_next_button.setGeometry(scaled_rect(scale, 325 + pager_x, 247, 28, 24))
+        self.history_last_button.setGeometry(scaled_rect(scale, 355 + pager_x, 247, 28, 24))
 
         self.quick_redownload_heading.setGeometry(scaled_rect(scale, 2, 275, 190, 22))
         self.quick_redownload_heading.set_visual_scale(scale)

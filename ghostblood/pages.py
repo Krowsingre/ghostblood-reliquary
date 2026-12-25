@@ -3749,8 +3749,18 @@ class DownloadCompleteExtender(QWidget):
         row = (self.internal_button, self.folder_button, *((self.send_button,) if self._send_available else ()), self.close_button)
         floor = 84 if self._send_available else 104
         pad = 22 if self._send_available else 30
-        widths = [max(self._button_width(b, pad), round(floor * self._scale)) for b in row]
+        natural = [self._button_width(b, pad) for b in row]
+        widths = [max(w, round(floor * self._scale)) for w in natural]
         total = sum(widths) + gap * (len(row) - 1)
+        if total > body_w:
+            # Wider fonts (Georgia on Windows) can make the row longer than the
+            # card: drop the minimum width first, then shrink evenly to fit.
+            widths = natural
+            room = max(len(row), body_w - gap * (len(row) - 1))
+            if sum(widths) > room:
+                factor = room / sum(widths)
+                widths = [max(1, int(w * factor)) for w in widths]
+            total = sum(widths) + gap * (len(row) - 1)
         x = body_x + max(0, (body_w - total) // 2)
         for button, width in zip(row, widths):
             button.setGeometry(x, button_y, width, button_h)
@@ -4806,6 +4816,7 @@ class HomePage(QWidget):
         from .transfer_page import TransferPanel
 
         self.transfer_panel = TransferPanel(self.download_card)
+        self._transfer_layout_key: tuple | None = None
 
         # Active download controls occupy the exact same shell positions as
         # the idle URL, media choice, and Download controls.  The progress
@@ -4891,10 +4902,21 @@ class HomePage(QWidget):
         self.parallel_card.set_texture(dark, red)
         self.transfer_panel.set_texture(dark, red)
 
+    # Home was composed for a 706-pixel-wide page with the function bar at
+    # x=91. A wider window keeps that composition and centres it.
+    DESIGN_PAGE_WIDTH = 706
+    DESIGN_CARD_X = 91
+
+    def _home_card_x(self, scale: float | None = None) -> int:
+        actual_scale = self._scale_factor if scale is None else float(scale)
+        available_width = (self.width() / actual_scale) if actual_scale > 0 else self.DESIGN_PAGE_WIDTH
+        extra = max(0.0, available_width - self.DESIGN_PAGE_WIDTH)
+        return self.DESIGN_CARD_X + round(extra / 2.0)
+
     def apply_scale(self, scale: float) -> None:
         self._scale_factor = scale
         card_height = 110
-        card_x = 91
+        card_x = self._home_card_x(scale)
         card_width = 516
         available_width = (self.width() / scale) if scale > 0 else 698.0
         folder_bar_visible = bool(
@@ -5036,7 +5058,14 @@ class HomePage(QWidget):
         self.download_button.setGeometry(scaled_rect(scale, 377, button_y, 125, 37))
         self.future_label.setGeometry(scaled_rect(scale, 28, 18, 460, card_height - 36))
         self.transfer_panel.setGeometry(0, 0, round(card_width * scale), round(card_height * scale))
-        self.transfer_panel.apply_scale(scale)
+        # The Transfer panel lives inside the function bar, so moving the bar
+        # (for example while the window is being resized) does not change it.
+        # Restyling it is expensive, so it is laid out only when its own size
+        # or the scale changes.
+        transfer_key = (scale, self.transfer_panel.size().toTuple())
+        if transfer_key != self._transfer_layout_key:
+            self._transfer_layout_key = transfer_key
+            self.transfer_panel.apply_scale(scale)
 
         # Source-resolution progress keeps the entered URL visible. Transfer
         # progress can reuse this same top-row geometry for the progress track.
@@ -5106,9 +5135,11 @@ class HomePage(QWidget):
         self.sign_in.apply_scale(scale)
         self.parallel_card.apply_scale(scale)
 
+        # The version footer keeps its distance from the bottom edge (it sat
+        # at y=347 on the 384-pixel-tall design page).
         self.bottom_version.setGeometry(
             0,
-            round(347 * scale),
+            max(round(347 * scale), self.height() - round(37 * scale)),
             self.width(),
             round(24 * scale),
         )
@@ -5120,11 +5151,13 @@ class HomePage(QWidget):
     def _radio_anchor_geometry(
         self,
         scale: float | None = None,
-        card_x: int = 91,
+        card_x: int | None = None,
         card_y: int | None = None,
         controls_y: int = 64,
     ) -> QRect:
         actual_scale = self._scale_factor if scale is None else float(scale)
+        if card_x is None:
+            card_x = self._home_card_x(actual_scale)
         if card_y is None:
             actual_height = (
                 self.height() / actual_scale if actual_scale > 0 else 384.0
@@ -5137,12 +5170,14 @@ class HomePage(QWidget):
     def _completion_anchor_geometry(
         self,
         scale: float | None = None,
-        card_x: int = 91,
+        card_x: int | None = None,
         card_y: int | None = None,
         controls_y: int = 64,
     ) -> QRect:
         # The card grows out of the function bar's own rectangle.
         actual_scale = self._scale_factor if scale is None else float(scale)
+        if card_x is None:
+            card_x = self._home_card_x(actual_scale)
         if card_y is None:
             actual_height = self.height() / actual_scale if actual_scale > 0 else 384.0
             card_y = max(0, round((actual_height - 110) / 2.0))
@@ -5151,11 +5186,13 @@ class HomePage(QWidget):
     def _completion_target_geometry(
         self,
         scale: float | None = None,
-        card_x: int = 91,
+        card_x: int | None = None,
         card_y: int | None = None,
         controls_y: int = 64,
     ) -> QRect:
         actual_scale = self._scale_factor if scale is None else float(scale)
+        if card_x is None:
+            card_x = self._home_card_x(actual_scale)
         if card_y is None:
             actual_height = self.height() / actual_scale if actual_scale > 0 else 384.0
             card_y = max(0, round((actual_height - 110) / 2.0))

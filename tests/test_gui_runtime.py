@@ -1305,7 +1305,7 @@ class GuiRuntimeTests(unittest.TestCase):
         self.assertEqual(self.settings.value("downloads/default_quality"), "High")
 
         # Rows never overlap, and every row sits inside the General content.
-        rows = [preferences.interface_scale_panel, *preferences.general_rows]
+        rows = list(preferences.general_rows)
         geometries = sorted((row.geometry() for row in rows), key=lambda rect: rect.top())
         for upper, lower in zip(geometries, geometries[1:]):
             self.assertLessEqual(upper.bottom(), lower.top())
@@ -1328,7 +1328,6 @@ class GuiRuntimeTests(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(preferences.active_section, "general")
         self.assertFalse(preferences.acceleration_behavior.isHidden())
-        self.assertFalse(preferences.interface_scale_panel.isHidden())
 
         preferences.show_section("maintenance")
         self.app.processEvents()
@@ -1889,7 +1888,8 @@ class GuiRuntimeTests(unittest.TestCase):
         launch.advance_tab()
         self.assertIs(QApplication.focusWidget(), launch.launch_bar.title_bar.close_button)
         launch.advance_tab()
-        self.assertIsNone(QApplication.focusWidget())
+        # "None": no control is selected; the launch screen keeps the keyboard.
+        self.assertIn(QApplication.focusWidget(), (None, launch))
         launch.advance_tab()
         self.assertIs(QApplication.focusWidget(), launch.launch_bar.title_bar.close_button)
         launch.close()
@@ -2077,6 +2077,29 @@ class GuiRuntimeTests(unittest.TestCase):
         self.assertEqual(home.download_complete._body_left(), 0)
         self.assertEqual(home.download_complete.width(), home.download_card.width())
         self.assertEqual(home.download_complete.x(), home.download_card.x())
+
+    def test_completion_buttons_shrink_to_fit_a_narrow_card(self) -> None:
+        # Georgia on Windows is wider than the Linux fallback font; a narrow
+        # card reproduces the same overflow on any platform.
+        window = self.build_window()
+        home = window.pages["home"]
+        f = Path(self.temporary.name) / "narrow.mp4"
+        f.write_bytes(b"x")
+        home.show_download_complete(f)
+        QTest.qWait(700)
+        self.app.processEvents()
+        panel = home.download_complete
+        panel.resize(300, panel.height())
+        panel.apply_scale(home._scale_factor)
+        for available in (False, True):
+            panel.set_send_available(available)
+            panel.apply_scale(home._scale_factor)
+            buttons = [panel.internal_button, panel.folder_button, panel.close_button]
+            if available:
+                buttons.append(panel.send_button)
+            for button in buttons:
+                self.assertGreaterEqual(button.geometry().left(), panel._body_left())
+                self.assertLessEqual(button.geometry().right(), panel.width())
 
     def test_completion_panel_matches_function_bar_width(self) -> None:
         window = self.build_window()
@@ -2356,52 +2379,228 @@ class GuiRuntimeTests(unittest.TestCase):
         self.app.processEvents()
         self.assertTrue(home.progress_bar.isHidden())
 
-    def test_interface_scale_slider_is_hidden_in_approved_layout(self) -> None:
+    def test_interface_scale_is_gone_and_old_saved_value_is_dropped(self) -> None:
+        self.settings.setValue("window/scale", 1.5)
+        self.settings.sync()
         window = self.build_window()
-        window.show_page("preferences")
-        self.app.processEvents()
+        self.assertEqual(window.scale_factor, 1.0)
+        self.assertFalse(self.settings.contains("window/scale"))
         preferences = window.pages["preferences"]
-        self.assertTrue(preferences.interface_scale_slider.isHidden())
-        self.assertTrue(preferences.interface_scale_minus.isHidden())
-        self.assertTrue(preferences.interface_scale_plus.isHidden())
-        self.assertTrue(preferences.interface_scale_value.isHidden())
-        self.assertFalse(preferences.interface_scale_buttons[100].isHidden())
+        self.assertFalse(hasattr(preferences, "interface_scale_buttons"))
+        self.assertFalse(hasattr(window, "set_interface_scale"))
+        preferences._restore_defaults()
+        self.assertFalse(self.settings.contains("window/scale"))
 
-    def test_interface_scale_preset_uses_same_smooth_transition(self) -> None:
+    def test_window_resizes_from_its_edges_with_a_minimum_size(self) -> None:
         window = self.build_window()
-        window.max_fitting_scale = lambda: 1.75  # type: ignore[method-assign]
-        window.show_page("preferences")
+        self.assertEqual(window.minimumSize().toTuple(), (720, 450))
+        self.assertGreater(window.maximumWidth(), 4000)
+        window.resize(1000, 640)
         self.app.processEvents()
+        self.assertEqual(window.size().toTuple(), (1000, 640))
+        border = 7
+        self.assertEqual(window.resize_edges_at(QPoint(2, 300)), Qt.Edge.LeftEdge)
+        self.assertEqual(window.resize_edges_at(QPoint(997, 300)), Qt.Edge.RightEdge)
+        self.assertEqual(window.resize_edges_at(QPoint(500, 2)), Qt.Edge.TopEdge)
+        self.assertEqual(window.resize_edges_at(QPoint(500, 637)), Qt.Edge.BottomEdge)
+        self.assertEqual(
+            window.resize_edges_at(QPoint(1, 1)), Qt.Edge.LeftEdge | Qt.Edge.TopEdge
+        )
+        self.assertEqual(
+            window.resize_edges_at(QPoint(998, 638)), Qt.Edge.RightEdge | Qt.Edge.BottomEdge
+        )
+        self.assertEqual(window.resize_edges_at(QPoint(500, 300)), Qt.Edge(0))
+        # The interface fills the window; nothing is a stretched snapshot.
+        self.assertEqual(window.frame.geometry().getRect(), (border, border, 1000 - 2 * border, 640 - 2 * border))
+        self.assertEqual(window.page_stack.width(), 1000 - 2 * border)
+        self.assertEqual(window.title_bar.width(), 1000 - 2 * border)
+        window.resize(400, 300)
+        self.app.processEvents()
+        self.assertEqual(window.size().toTuple(), (720, 450))
+
+    def test_window_does_not_resize_from_edges_while_launch_is_showing(self) -> None:
+        window = self.build_window()
+        window.prepare_launch_overlay()
+        launch = LaunchScreen(self.paths.packaged_data, 1.0, host_window=window)
+        window.launch_screen = launch
+        launch.sync_to_host()
+        launch.show()
+        self.app.processEvents()
+        self.assertEqual(window.resize_edges_at(QPoint(2, 200)), Qt.Edge(0))
+        launch.hide()
+        self.assertEqual(window.resize_edges_at(QPoint(2, 200)), Qt.Edge.LeftEdge)
+
+    def test_maximized_window_has_no_resize_margin_and_square_corners(self) -> None:
+        window = self.build_window()
+        window.showMaximized()
+        self.app.processEvents()
+        if not window.isMaximized():
+            self.skipTest("platform does not maximize windows")
+        self.assertEqual(window.frame.geometry().topLeft(), QPoint(0, 0))
+        self.assertEqual(window.body.corner_radius(), 0)
+        self.assertEqual(window.resize_edges_at(QPoint(1, 1)), Qt.Edge(0))
+        window.showNormal()
+        self.app.processEvents()
+        self.assertEqual(window.body.corner_radius(), 14)
+        # Double-clicking the title bar maximizes and restores.
+        QTest.mouseDClick(window.title_bar, Qt.MouseButton.LeftButton, pos=QPoint(300, 20))
+        self.app.processEvents()
+        self.assertTrue(window.isMaximized())
+        QTest.mouseDClick(window.title_bar, Qt.MouseButton.LeftButton, pos=QPoint(300, 20))
+        self.app.processEvents()
+        self.assertFalse(window.isMaximized())
+
+    def test_settings_fill_a_wider_window(self) -> None:
+        window = self.build_window()
+        window.show_page("preferences")
         preferences = window.pages["preferences"]
         preferences.show_section("general")
         self.app.processEvents()
-        preferences.interface_scale_buttons[125].click()
+        base_row_width = preferences.background_motion_row.width()
+        window.resize(1100, 700)
         self.app.processEvents()
-        self.assertTrue(window._scale_animation_active)
-        QTest.qWait(390)
+        self.assertEqual(preferences.preferences_surface.width(), preferences.width())
+        self.assertGreater(preferences.background_motion_row.width(), base_row_width)
+        row = preferences.background_motion_row
+        self.assertLessEqual(row.toggle.geometry().right(), row.width())
+        self.assertGreater(row.toggle.x(), base_row_width)
+        preferences.show_section("info")
         self.app.processEvents()
-        self.assertFalse(window._scale_animation_active)
-        self.assertAlmostEqual(window.scale_factor, 1.25)
-        self.assertEqual(preferences.interface_scale_value.text(), "125%")
+        # Guide keeps its design size and sits in the middle.
+        guide = preferences.info_container.geometry()
+        self.assertEqual(guide.size().toTuple(), (706, 384))
+        self.assertAlmostEqual(guide.center().x(), preferences.width() / 2, delta=2)
 
-    def test_interface_scale_offers_only_sizes_that_fit_the_screen(self) -> None:
+    def test_settings_keeps_the_windows_rounded_bottom_corners(self) -> None:
         window = self.build_window()
         window.show_page("preferences")
-        self.app.processEvents()
         preferences = window.pages["preferences"]
-        preferences.show_section("general")
-        window.max_fitting_scale = lambda: 1.30  # type: ignore[method-assign]
-        preferences.scale_limit_callback = window.max_fitting_scale
-        preferences.apply_scale(preferences.scale_factor)
-        self.assertEqual(preferences.offered_interface_scales(), [75, 100, 125])
-        window.max_fitting_scale = lambda: 1.75  # type: ignore[method-assign]
-        preferences.scale_limit_callback = window.max_fitting_scale
-        preferences.apply_scale(preferences.scale_factor)
-        self.assertEqual(preferences.offered_interface_scales(), [75, 100, 125, 150, 175])
-        # A saved or requested scale never goes past what fits.
-        window.max_fitting_scale = lambda: 1.10  # type: ignore[method-assign]
-        self.settings.setValue("window/scale", 1.75)
-        self.assertAlmostEqual(window._restored_scale(), 1.10)
+        self.app.processEvents()
+        surface = preferences.preferences_surface
+        self.assertEqual(surface.bottom_corner_radius(), window.body.corner_radius())
+        image = window.grab().toImage()
+        border = 7
+        bottom = window.height() - border - 2
+        # The very corner pixel is outside the rounded body, so the parchment
+        # must not cover it; a pixel just inside the curve is opaque.
+        for x in (border + 1, window.width() - border - 2):
+            self.assertLess(image.pixelColor(x, bottom).alpha(), 128)
+        self.assertEqual(image.pixelColor(window.width() // 2, bottom).alpha(), 255)
+        window.showMaximized()
+        self.app.processEvents()
+        if window.isMaximized():
+            self.assertEqual(surface.bottom_corner_radius(), 0)
+
+    def test_main_window_flags_keep_windows_frame_off(self) -> None:
+        # The minimize/maximize hints bring Windows' own title bar back.
+        window = self.build_window()
+        flags = window.windowFlags()
+        self.assertTrue(flags & Qt.WindowType.FramelessWindowHint)
+        self.assertFalse(flags & Qt.WindowType.WindowMinimizeButtonHint)
+        self.assertFalse(flags & Qt.WindowType.WindowMaximizeButtonHint)
+
+    def test_full_screen_report_counts_as_maximized_and_is_not_undone(self) -> None:
+        # Windows reports a maximized frameless window as full screen when the
+        # taskbar hides. Undoing that state made Maximize snap straight back.
+        window = self.build_window()
+        window.setWindowState(Qt.WindowState.WindowFullScreen)
+        QTest.qWait(80)
+        self.assertTrue(window.windowState() & Qt.WindowState.WindowFullScreen)
+        self.assertTrue(window.fills_screen())
+        self.assertEqual(window._window_border(), 0)
+        self.assertEqual(window.title_bar.maximize_button.toolTip(), "Restore")
+        window.title_bar.maximize_button.click()
+        QTest.qWait(80)
+        self.assertFalse(window.fills_screen())
+
+    def test_preferences_check_for_updates_button(self) -> None:
+        window = self.build_window()
+        preferences = window.pages["preferences"]
+        button = preferences.check_updates_button
+        self.assertEqual(button.text(), "Check for Updates")
+        self.assertIs(button.parentWidget(), preferences.check_updates_row)
+        preferences.check_updates_toggle.setChecked(False)
+        self.assertFalse(button.isHidden())
+        preferences.check_updates_toggle.setChecked(True)
+        self.assertFalse(button.isHidden())
+
+        checks: list[bool] = []
+        installs: list[bool] = []
+        preferences.app_update_check_requested.connect(lambda: checks.append(True))
+        preferences.app_update_install_requested.connect(lambda: installs.append(True))
+        button.click()
+        self.assertEqual(checks, [True])
+        preferences.set_app_update_state("checking")
+        self.assertFalse(button.isEnabled())
+        preferences.set_app_update_state("staged", "1.2.13-alpha")
+        self.assertEqual(button.text(), "Restart to Update")
+        button.click()
+        self.assertEqual(installs, [True])
+        self.assertEqual(checks, [True])
+        preferences.set_app_update_state("current", "1.2.12-alpha")
+        self.assertEqual(button.text(), "Up to Date")
+
+    def test_check_for_updates_from_source_reports_not_available(self) -> None:
+        window = self.build_window()
+        preferences = window.pages["preferences"]
+        self.assertTrue(window.check_for_app_update())
+        deadline = time.monotonic() + 10
+        while window._manual_update_worker is not None and time.monotonic() < deadline:
+            QTest.qWait(30)
+        self.assertEqual(preferences.check_updates_button.text(), "Not Available")
+
+    def test_title_bar_has_a_maximize_button_between_minimize_and_close(self) -> None:
+        window = self.build_window()
+        bar = window.title_bar
+        self.assertLess(bar.minimize_button.x(), bar.maximize_button.x())
+        self.assertLess(bar.maximize_button.x(), bar.close_button.x())
+        self.assertLess(bar.divider.x(), bar.minimize_button.x())
+        self.assertLess(bar.menu_button.x(), bar.divider.x())
+        self.assertEqual(bar.maximize_button.size(), bar.close_button.size())
+        self.assertEqual(bar.maximize_button.objectName(), bar.close_button.objectName())
+        self.assertEqual(bar.maximize_button.toolTip(), "Maximize")
+        bar.maximize_button.click()
+        self.app.processEvents()
+        if not window.isMaximized():
+            self.skipTest("platform does not maximize windows")
+        self.assertEqual(bar.maximize_button.toolTip(), "Restore")
+        bar.maximize_button.click()
+        self.app.processEvents()
+        self.assertFalse(window.isMaximized())
+        self.assertEqual(bar.maximize_button.toolTip(), "Maximize")
+
+    def test_no_title_bar_control_looks_selected_when_a_window_opens(self) -> None:
+        window = self.build_window()
+        window.activateWindow()
+        QTest.qWait(50)
+        bar = window.title_bar
+        for button in (bar.menu_button, bar.minimize_button, bar.maximize_button, bar.close_button):
+            self.assertFalse(button.hasFocus())
+        window.prepare_launch_overlay()
+        launch = LaunchScreen(self.paths.packaged_data, 1.0, host_window=window)
+        window.launch_screen = launch
+        launch.sync_to_host()
+        launch.show()
+        launch.activateWindow()
+        QTest.qWait(50)
+        # The launch screen itself holds the keyboard; no control is selected.
+        self.assertFalse(launch.launch_bar.title_bar.close_button.hasFocus())
+        self.assertFalse(launch.launch_button.hasFocus())
+        focus = QApplication.focusWidget()
+        self.assertTrue(focus is None or focus is launch)
+
+    def test_home_function_bar_stays_centred_in_a_wider_window(self) -> None:
+        window = self.build_window()
+        home = window.pages["home"]
+        base = home.download_card.geometry()
+        self.assertEqual(base.x(), 91)
+        window.resize(1100, 700)
+        self.app.processEvents()
+        card = home.download_card.geometry()
+        self.assertEqual(card.size(), base.size())
+        self.assertEqual(card.x(), 91 + (home.width() - 706) // 2)
+        self.assertAlmostEqual(card.center().y(), home.height() / 2, delta=3)
+        self.assertEqual(home.height() - home.bottom_version.y(), 37)
 
     def test_long_preference_titles_end_in_an_ellipsis_with_a_tooltip(self) -> None:
         window = self.build_window()
@@ -2418,11 +2617,10 @@ class GuiRuntimeTests(unittest.TestCase):
         self.assertEqual(row.title.text(), "Stricter Task Coordination (Experimental)")
         self.assertEqual(row.title.toolTip(), "")
 
-    def test_all_current_pages_scale_without_runtime_errors(self) -> None:
+    def test_all_current_pages_resize_without_runtime_errors(self) -> None:
         window = self.build_window(PREVIEW_UNLOCK_BIT | MUSIC_UNLOCK_BIT)
-        for scale in (0.75, 1.0, 1.75):
-            window.set_interface_scale(scale)
-            QTest.qWait(390)
+        for size in ((720, 450), (1100, 700), (1600, 1000), (720, 450)):
+            window.resize(*size)
             self.app.processEvents()
             for page_id in ("home", "preferences", "downloads", "guide"):
                 window.show_page(page_id)

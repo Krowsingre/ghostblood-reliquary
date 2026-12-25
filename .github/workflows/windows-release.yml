@@ -1,8 +1,9 @@
 name: Windows build and release
 
 # Builds the Windows folder app on every pull request and push to main.
-# On main it also publishes the version as a GitHub release with the zip and a
-# signed latest.json, which is where Update on Startup looks. Publishing stays
+# It also builds and tests the Windows installer. On main it publishes the
+# version as a GitHub release with the installer, the zip and a signed
+# latest.json, which is where Update on Startup looks. Publishing stays
 # off until the repository variable PUBLISH_UPDATES is set to true and the
 # secret GHOSTBLOOD_UPDATE_SIGNING_KEY exists. A version that is already
 # released is skipped, so bump ghostblood/version.py to ship an update.
@@ -20,16 +21,63 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
+      - name: Keep line endings as committed
+        # Windows git turns LF into CRLF on checkout by default. One test pins
+        # the Explorer bridge's SHA-256, which only matches the committed bytes.
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@v4
+
+      - name: Use a long-path temp folder
+        # The runner's default TEMP is an 8.3 short path (C:\Users\RUNNER~1\...),
+        # which tests that compare resolved paths read as a different folder.
+        run: |
+          "TEMP=$env:RUNNER_TEMP" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TMP=$env:RUNNER_TEMP" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
       - name: Install build requirements
-        run: python -m pip install -r requirements-build.txt
+        # requirements-dev.txt adds the local test servers (pyftpdlib, pyOpenSSL),
+        # so the FTP/SFTP tests run instead of being skipped. Not shipped.
+        run: python -m pip install -r requirements-build.txt -r requirements-dev.txt
+
+      - name: Check the real window on Windows
+        # Maximize, Restore and focus on open, with Windows' own Qt platform.
+        run: python tools/windows_gui_check.py gui-check
+
+      - name: Upload the window check screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-gui-check
+          path: gui-check
+          if-no-files-found: ignore
 
       - name: Clean generated files
+        run: python tools/clean_generated.py
+
+      - name: Validate source tree
+        run: python tools/check_source.py
+
+      - name: Run regression suite
+        id: tests
+        # The app is still built and uploaded when tests fail, so it can be
+        # tried; the last step then fails the run, so a red run means a test
+        # failed. Runs on the real Windows desktop, not Qt's offscreen
+        # platform, like BUILD_AND_TEST_WINDOWS.bat. Both runs always run so
+        # one failure does not hide the rest.
+        continue-on-error: true
+        run: |
+          python -m unittest tests.test_gui_runtime -v
+          $gui = $LASTEXITCODE
+          python -m unittest discover -s tests -v
+          $all = $LASTEXITCODE
+          if ($gui -ne 0 -or $all -ne 0) { exit 1 }
+
+      - name: Clean generated files again
         run: python tools/clean_generated.py
 
       - name: Fetch the bundled yt-dlp
@@ -51,10 +99,63 @@ jobs:
           GHOSTBLOOD_UPDATE_SIGNING_KEY: ${{ secrets.GHOSTBLOOD_UPDATE_SIGNING_KEY }}
         run: python tools/release_update.py package "dist/Ghostblood Reliquary" release
 
+      - name: Build the installer
+        id: installer
+        # Inno Setup installer (installer/ghostblood.iss): installs for the
+        # current user, adds a Start menu entry and an uninstaller. The zip and
+        # latest.json stay as they are, so copies of 1.2.12 can still update.
+        run: |
+          $version = python -c "from ghostblood.version import __version__; print(__version__)"
+          $iscc = Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --no-progress -y | Out-Default
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          & $iscc "/DAppVersion=$version" installer\ghostblood.iss | Out-Default
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $setup = "dist\Ghostblood-Reliquary-Setup-$version.exe"
+          if (-not (Test-Path $setup)) { Write-Output "Installer missing: $setup"; exit 1 }
+          Copy-Item -LiteralPath $setup -Destination release\
+          "setup=release\Ghostblood-Reliquary-Setup-$version.exe" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Test the installer
+        timeout-minutes: 15
+        # Installs silently, runs the installed copy's smoke test, then
+        # uninstalls. The installer opens the app at the end; that copy is
+        # closed here.
+        run: |
+          $setup = "${{ steps.installer.outputs.setup }}"
+          $dir = Join-Path $env:RUNNER_TEMP "gb-install"
+          $p = Start-Process -FilePath $setup -ArgumentList "/SILENT","/SUPPRESSMSGBOXES","/NORESTART","/CLOSEAPPLICATIONS","/DIR=`"$dir`"" -PassThru
+          if (-not $p.WaitForExit(600000)) { Write-Output "Installer did not finish in 10 minutes"; exit 1 }
+          if ($p.ExitCode -ne 0) { Write-Output "Installer exit code $($p.ExitCode)"; exit 1 }
+          Start-Sleep -Seconds 5
+          Get-Process "Ghostblood Reliquary" -ErrorAction SilentlyContinue | Stop-Process -Force
+          $exe = Join-Path $dir "Ghostblood Reliquary.exe"
+          if (-not (Test-Path $exe)) { Write-Output "Installed app missing: $exe"; exit 1 }
+          & $exe --smoke-test | Out-Default
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $u = Start-Process -FilePath (Join-Path $dir "unins000.exe") -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -PassThru
+          if (-not $u.WaitForExit(300000)) { Write-Output "Uninstaller did not finish"; exit 1 }
+          if ($u.ExitCode -ne 0) { Write-Output "Uninstaller exit code $($u.ExitCode)"; exit 1 }
+          Start-Sleep -Seconds 3
+          if (Test-Path $exe) { Write-Output "Uninstall left the app behind"; exit 1 }
+          Write-Output "Installer: install, smoke test and uninstall passed."
+
+      # Two downloads: the installer on its own, and the portable zip with
+      # latest.json for self-update.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ghostblood-installer
+          path: release/Ghostblood-Reliquary-Setup-*.exe
+          if-no-files-found: error
+
       - uses: actions/upload-artifact@v4
         with:
           name: ghostblood-windows
-          path: release/
+          path: |
+            release/*.zip
+            release/latest.json
           if-no-files-found: error
 
       - name: Publish the update
@@ -70,4 +171,11 @@ jobs:
           gh release view $tag 2>$null
           if ($LASTEXITCODE -eq 0) { Write-Host "$tag is already published."; exit 0 }
           $zip = Get-ChildItem release/*.zip | Select-Object -First 1
-          gh release create $tag $zip.FullName release/latest.json --title "Ghostblood Reliquary $version" --notes "Ghostblood Reliquary $version" --latest
+          $setup = Get-ChildItem release/Ghostblood-Reliquary-Setup-*.exe | Select-Object -First 1
+          gh release create $tag $setup.FullName $zip.FullName release/latest.json --title "Ghostblood Reliquary $version" --notes "Ghostblood Reliquary $version" --latest
+
+      - name: Fail the run if any test failed
+        if: steps.tests.outcome == 'failure'
+        run: |
+          Write-Output "The app was built and uploaded, but tests failed. See 'Run regression suite' above."
+          exit 1

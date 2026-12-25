@@ -1,3 +1,18 @@
+## Unreleased - Resizable window
+
+- The window can be resized like any other app: drag any edge or corner. The smallest size is the old default (720 x 450). A Maximize button sits between Minimize and Close, in the same style; it shows a Restore icon while maximized. Double-clicking the title bar also maximizes or restores. A maximized window has square corners.
+- Interface Scale is removed. It worked by stretching a screenshot of the window and then redrawing, which is what made the window blur and then snap. Text and controls now stay at their normal size, and a bigger window gives more room. Windows display scaling still applies. The old saved scale is deleted on start.
+- Settings fills the window: General and Maintenance rows widen with the window (up to a readable width), the Downloads history table widens with its URL column, and the folder picker and Guide sit in the middle.
+- Home keeps its function bar centred, with the version line at the bottom. Preview and the media player fill the window.
+- Maximize no longer snaps straight back. Windows reports a maximized frameless window as full screen when the taskbar is set to hide, and Ghostblood used to undo any full-screen state. It now treats that state as maximized.
+- Preferences > General has a Check for Updates button beside Update on Startup. It checks now and downloads a newer version, then becomes Restart to Update, which installs it and reopens Ghostblood. It works even with Update on Startup off.
+- The app icon is centred. The sigil image it is built from has uneven padding.
+- No control is selected when Ghostblood opens. Qt used to give keyboard focus to the first control it found, which on the launch screen was Close. Title bar controls and the launch button now never take focus by themselves; only Tab moves to them. The launch screen itself holds the keyboard, so Enter still unseals.
+- Settings has rounded bottom corners again, matching the window. The parchment used to paint a plain rectangle over them.
+- Windows installer: each build now also makes `Ghostblood-Reliquary-Setup-<version>.exe` (installs for your user only, no administrator prompt, Start menu entry, optional desktop icon, uninstaller in Installed apps). The build installs it, runs it and uninstalls it as a test. The app has its own icon. Self-update still uses the zip, so copies of 1.2.12 keep updating.
+- Not yet converted to fill the window (they keep their design size and stay centred): the Home function bar and its cards, Transfer, and Guide.
+- The window opens at the default size each time; it does not yet remember its size and position.
+
 ## v1.2.12 Alpha - Settings redesign, Update on Startup and safety fixes
 
 - First version published through the release workflow as a signed update (v1.2.12-alpha with latest.json). Copies from this build onward can update themselves.

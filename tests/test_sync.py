@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import time
 import unittest
 from pathlib import Path
 
@@ -9,6 +10,14 @@ from ghostblood.servers.base import Cancelled
 from ghostblood.servers.sftp import SftpSession
 from tests import test_servers as servers_tests
 from tests.test_servers import PASSWORD, USER, FtpFixture, SftpFixture
+
+
+def _wait_a_little(app) -> None:
+    # QTest.qWait keeps the GIL for most of its wait, which starves the
+    # server and worker threads (badly on Windows). Sleeping in Python
+    # lets them run; events are still processed between waits.
+    app.processEvents()
+    time.sleep(0.05)
 
 OLD, NEW = 1_600_000_000, 1_700_000_000
 
@@ -161,7 +170,7 @@ class SyncControllerTests(unittest.TestCase):
         for _ in range(400):
             if listed:
                 break
-            QTest.qWait(50)
+            _wait_a_little(app)
         self.assertTrue(listed)
 
         dialog = CompareDialog(str(self.local), "/")
@@ -173,7 +182,7 @@ class SyncControllerTests(unittest.TestCase):
         for _ in range(400):
             if dialog._differences:
                 break
-            QTest.qWait(50)
+            _wait_a_little(app)
         self.assertEqual(sorted(d.kind for d in dialog._differences), sorted([sync.ONLY_LOCAL, sync.ONLY_REMOTE, sync.SAME]))
         self.assertEqual(dialog.table.rowCount(), 2)  # matching files stay hidden
         self.assertTrue(dialog.both_button.isEnabled())
@@ -194,7 +203,7 @@ class SyncControllerTests(unittest.TestCase):
         for _ in range(400):
             if done:
                 break
-            QTest.qWait(50)
+            _wait_a_little(app)
         self.assertTrue(done[0][0], done)
         self.assertEqual((self.remote / "mine.txt").read_text(encoding="utf-8"), "mine")
         self.assertEqual((self.local / "theirs.txt").read_text(encoding="utf-8"), "theirs")

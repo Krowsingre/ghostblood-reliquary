@@ -522,7 +522,9 @@ class LaunchActionButton(QWidget):
         self.setAutoFillBackground(False)
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.ArrowCursor)
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        # Like the Close icon, the button gets keyboard focus only from the
+        # launch screen's own Tab handling, never automatically.
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
         self._ellipsis_timer = QTimer(self)
         self._ellipsis_timer.setInterval(525)
@@ -1020,7 +1022,7 @@ class LaunchFunctionBar(FunctionBarSurface):
         super().__init__(parent)
         self.data_root = Path(data_root)
         self.asset_root = self.data_root / "launch" / "v2"
-        self._scale = max(WINDOW.min_scale, min(WINDOW.max_scale, float(scale)))
+        self._scale = float(scale) if float(scale) > 0 else 1.0
         self._layout_locked = False
         self._shell_visible = True
         self._shell_opacity = 1.0
@@ -1276,7 +1278,7 @@ class LaunchScreen(QWidget):
         # storage-failure path still uses LaunchScreen as a standalone window.
         super().__init__(host_window)
         self.data_root = Path(data_root)
-        self._scale = max(WINDOW.min_scale, min(WINDOW.max_scale, float(scale)))
+        self._scale = float(scale) if float(scale) > 0 else 1.0
         self._transition: QSequentialAnimationGroup | None = None
         self._transitioning = False
         self._drag_offset: QPoint | None = None
@@ -1292,6 +1294,7 @@ class LaunchScreen(QWidget):
             )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAutoFillBackground(False)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         if self._shared_host_background:
             self.sync_to_host()
         else:
@@ -1361,8 +1364,9 @@ class LaunchScreen(QWidget):
         if index is None:
             target = stops[-1] if backward else stops[0]
         elif (backward and index == 0) or (not backward and index == len(stops) - 1):
-            if focus is not None:
-                focus.clearFocus()
+            # The "none" stop: no control is selected, and the launch screen
+            # itself keeps the keyboard so Enter still unseals.
+            self.setFocus(Qt.FocusReason.OtherFocusReason)
             return True
         else:
             target = stops[index + (-1 if backward else 1)]
@@ -1570,6 +1574,12 @@ class LaunchScreen(QWidget):
             if self._host_window.isVisible():
                 self._host_window.close()
         super().closeEvent(event)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        # The launch screen itself holds keyboard focus when it opens, so no
+        # control starts out selected and Enter unseals once ready.
+        self.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def keyPressEvent(self, event) -> None:
         if self.launch_button.is_ready and event.key() in {
