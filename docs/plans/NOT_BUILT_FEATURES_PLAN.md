@@ -670,6 +670,23 @@ Type words, get a list of results from one site at a time, pick some, send them 
 
 ## 16. Open questions for you
 
+### Answered by the owner on 25 Dec 2026
+- **1**: always remember the window; no setting.
+- **2**: dropping a link only fills the bar (or the queue); you press Download.
+- **3**: show the playlist picker from 5 items up; live entries are left out of "All".
+- **4**: app updates and tool downloads use the Windows proxy setting, not the app's proxy.
+- **5**: "Needs FFmpeg" tooltip on the disabled switches is fine; auto-generated subtitles are not included.
+- **6**: the export file does not carry unlocked hidden features.
+- **8**: remove the descriptions from the existing Maintenance rows as well.
+
+### Still open
+- **7** (portable mode): explained to the owner; awaiting an answer.
+- **9** (Receive on leaving Transfer): verified that turning Receive off today cancels a transfer that is coming in (`transfer_controller.py:198-201`, `cancel_session()`). Recommendation: on leaving the page, stop accepting **new** transfers at once, let any transfer already coming in finish, then turn Receive off. Sending is not affected. Awaiting an answer.
+- **10** (Convert and Search): "normal features" means shown to everyone, without a hidden phrase. Awaiting an answer.
+- **11** (Settings layout): awaiting an answer.
+
+### Original questions
+
 1. Window position (1): any reason to make it a setting, or always remember? (Plan: always.)
 2. Drag and drop (4): drop only fills the bar (plan), or drop starts the download straight away?
 3. Playlist picker (8): show it for every multi-item link, or only above a size such as 5 items? Exclude live entries from "All"?
