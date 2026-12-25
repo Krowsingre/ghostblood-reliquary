@@ -552,7 +552,7 @@ Transfer opens as its own page that fills the window like Settings does:
 **Edge cases**
 - Transfer running when you leave the page: keeps running; Home shows a small "Sending 2" line; coming back shows the queue.
 - Window at the minimum size: the splitter keeps both sides at least 220 px; the queue collapses automatically.
-- Receive switched on, then the page is closed: stays on (it is a setting of the session, as today) or off? (Open question 9.)
+- Leaving the page while Receive is on: no new batches are accepted, the batch already arriving finishes all its files, then Receive turns off (owner approved, question 9).
 - Drag files from Explorer onto either side: the left sends, the right is the target folder.
 - Remote servers with 3,000+ entries: table uses a model (`MAX_LOCAL_ENTRIES = 3000`, `transfer_page.py:34`, keeps its cap).
 
@@ -681,11 +681,11 @@ Type words, get a list of results from one site at a time, pick some, send them 
 
 ### Answered later on 25 Dec 2026
 - **7**: approved: sign-ins do not travel with a portable copy. The app is installer-first, so portable mode stays minimal (the `portable.txt` switch, the data folder beside the app, and the updater keeping the marker). No UI for it.
-- **9**: see below.
+- **9**: approved, as described below.
 - **10**: Convert and Search **stay behind their hidden phrases** once built. Do not add them to `_FUNCTIONAL_SECRET_BITS` as "normal" features; they become functional for people who have unlocked them, exactly as Music works today.
 - **11**: approved: the 7 new rows go in a new Settings sidebar section, not in General.
 
-### Question 9, decided behaviour pending the owner's yes
+### Question 9, approved behaviour
 Verified: a batch from one device is one receive session holding every file (`nearby/server.py:27-39`). Each file is moved to its final place as soon as it arrives (`nearby/server.py:58, 417-418`). Turning Receive off today calls `cancel_session()` (`transfer_controller.py:198-201`), which stops the whole batch: files already finished are kept, the one in progress and the rest are dropped. New batches are refused while `accepting` is false (`nearby/server.py:276`).
 Recommendation: on leaving the Transfer page, set `accepting = False` at once (no new batches), let the batch already coming in finish **all** its files, then turn Receive off. Home shows "Receiving 3 of 12" while it finishes. Pressing Receive off by hand still cancels at once, as today.
 
