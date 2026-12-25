@@ -112,6 +112,9 @@ def main() -> int:
         framed = control.frameGeometry().size() != control.geometry().size()
         print("control window with min/max hints gets a Windows frame:", framed,
               control.frameGeometry(), control.geometry())
+        # As a CI annotation so the result shows on the check, not just the log.
+        print(f"::notice::frame check control (min/max hints) framed={framed}; "
+              f"main window frame={frame.size().toTuple()} client={inner.size().toTuple()}")
         control.screen().grabWindow(
             0, control.frameGeometry().x(), control.frameGeometry().y(),
             control.frameGeometry().width(), control.frameGeometry().height(),
@@ -120,6 +123,7 @@ def main() -> int:
         wait(200)
     for failure in failures:
         print("FAIL:", failure)
+        print(f"::error::{failure}")
     print("Windows GUI check:", "failed" if failures else "passed")
     return 1 if failures else 0
 
