@@ -5,6 +5,40 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 ACTIVE_TEST_FILES = {
+    "test_background_tool_refresh.py",
+    "test_cancel_responsiveness.py",
+    "test_compatibility_fixtures.py",
+    "test_dynamic_media_types.py",
+    "test_failure_evidence.py",
+    "test_gallery_dl_isolation.py",
+    "test_gallery_selection.py",
+    "test_medium_issue_fixes.py",
+    "test_nearby_approval.py",
+    "test_nearby_transfer.py",
+    "test_operation_registry.py",
+    "test_optional_deno.py",
+    "test_optional_tools.py",
+    "test_parallel_downloads.py",
+    "test_preview_session.py",
+    "test_queue_cancel.py",
+    "test_resume_disposition.py",
+    "test_runtime_recovery.py",
+    "test_runtime_update_rollback.py",
+    "test_server_publish.py",
+    "test_server_sessions.py",
+    "test_servers.py",
+    "test_sigil_rail.py",
+    "test_sign_in_scope.py",
+    "test_site_login.py",
+    "test_startup_speed.py",
+    "test_state_files.py",
+    "test_sync.py",
+    "test_title_bar_focus.py",
+    "test_tool_download_quit.py",
+    "test_transfer_missing_packages.py",
+    "test_transfer_page.py",
+    "test_transfer_safety.py",
+    "test_app_update.py",
     "test_appearance_and_music.py",
     "test_audio_extraction.py",
     "test_current_architecture.py",
@@ -48,6 +82,8 @@ def main() -> int:
 
     for path in PROJECT_ROOT.rglob("*"):
         relative = path.relative_to(PROJECT_ROOT)
+        if relative.parts and relative.parts[0] == ".git":
+            continue  # a git checkout's own metadata, never part of the release
         if any(part in FORBIDDEN_GENERATED_PARTS for part in relative.parts):
             failures.append(f"generated path: {relative}")
         if path.is_file() and path.suffix.lower() in FORBIDDEN_SUFFIXES:
@@ -135,7 +171,7 @@ def main() -> int:
         ("class MediaPlayerPage", player_source, True, "MediaPlayerPage missing from video_player.py"),
         ("class TitleControlButton", window_source, False, "title chrome leaked back into window.py"),
         ("class TitleControlButton", chrome_source, True, "title chrome missing from chrome.py"),
-        ("class GhostbloodWindow(DownloadWorkflowMixin, QWidget)", window_source, True, "GhostbloodWindow no longer uses DownloadWorkflowMixin"),
+        ("DownloadWorkflowMixin, QWidget):", window_source, True, "GhostbloodWindow no longer uses DownloadWorkflowMixin"),
         ("class DownloadWorkflowMixin", controller_source, True, "download workflow mixin missing"),
         ("class SourceInspectionResult", downloader_source, False, "duplicate source inspection result returned"),
         ("def probe_profile", resolver_source, False, "duplicate immediate resolver probe returned"),
@@ -157,7 +193,7 @@ def main() -> int:
         ('label="initial-setup-profiles"', runtime_setup_source, True, "Initial Setup profiles are no longer transactional"),
         ("def initial_setup_state_path(", runtime_setup_source, True, "durable Initial Setup state missing"),
         ("def perform_startup_bootstrap(", startup_source, True, "startup bootstrap coordinator missing"),
-        ("active_update_root(app_data).is_dir()", runtime_source, True, "unsafe interrupted-update startup guard missing"),
+        ("active_update_root(app_data).exists()", runtime_source, True, "unsafe interrupted-update startup guard missing"),
         ("cleanup_stale_startup_state", startup_source, True, "stale startup cleanup missing"),
         ("class DownloadFailureKind", downloader_source, True, "download failure classification layer missing"),
         ("def _emit_ytdlp_transfer_progress", downloader_source, True, "yt-dlp progress coalescing missing"),

@@ -21,14 +21,28 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
+      - name: Keep line endings as committed
+        # Windows git turns LF into CRLF on checkout by default. One test pins
+        # the Explorer bridge's SHA-256, which only matches the committed bytes.
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@v4
+
+      - name: Use a long-path temp folder
+        # The runner's default TEMP is an 8.3 short path (C:\Users\RUNNER~1\...),
+        # which tests that compare resolved paths read as a different folder.
+        run: |
+          "TEMP=$env:RUNNER_TEMP" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TMP=$env:RUNNER_TEMP" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
       - name: Install build requirements
-        run: python -m pip install -r requirements-build.txt
+        # requirements-dev.txt adds the local test servers (pyftpdlib, pyOpenSSL),
+        # so the FTP/SFTP tests run instead of being skipped. Not shipped.
+        run: python -m pip install -r requirements-build.txt -r requirements-dev.txt
 
       - name: Check the real window on Windows
         # Maximize, Restore and focus on open, with Windows' own Qt platform.
@@ -43,6 +57,27 @@ jobs:
           if-no-files-found: ignore
 
       - name: Clean generated files
+        run: python tools/clean_generated.py
+
+      - name: Validate source tree
+        run: python tools/check_source.py
+
+      - name: Run regression suite
+        id: tests
+        # The app is still built and uploaded when tests fail, so it can be
+        # tried; the last step then fails the run, so a red run means a test
+        # failed. Runs on the real Windows desktop, not Qt's offscreen
+        # platform, like BUILD_AND_TEST_WINDOWS.bat. Both runs always run so
+        # one failure does not hide the rest.
+        continue-on-error: true
+        run: |
+          python -m unittest tests.test_gui_runtime -v
+          $gui = $LASTEXITCODE
+          python -m unittest discover -s tests -v
+          $all = $LASTEXITCODE
+          if ($gui -ne 0 -or $all -ne 0) { exit 1 }
+
+      - name: Clean generated files again
         run: python tools/clean_generated.py
 
       - name: Fetch the bundled yt-dlp
@@ -138,3 +173,9 @@ jobs:
           $zip = Get-ChildItem release/*.zip | Select-Object -First 1
           $setup = Get-ChildItem release/Ghostblood-Reliquary-Setup-*.exe | Select-Object -First 1
           gh release create $tag $setup.FullName $zip.FullName release/latest.json --title "Ghostblood Reliquary $version" --notes "Ghostblood Reliquary $version" --latest
+
+      - name: Fail the run if any test failed
+        if: steps.tests.outcome == 'failure'
+        run: |
+          Write-Output "The app was built and uploaded, but tests failed. See 'Run regression suite' above."
+          exit 1

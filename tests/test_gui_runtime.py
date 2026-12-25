@@ -2078,6 +2078,29 @@ class GuiRuntimeTests(unittest.TestCase):
         self.assertEqual(home.download_complete.width(), home.download_card.width())
         self.assertEqual(home.download_complete.x(), home.download_card.x())
 
+    def test_completion_buttons_shrink_to_fit_a_narrow_card(self) -> None:
+        # Georgia on Windows is wider than the Linux fallback font; a narrow
+        # card reproduces the same overflow on any platform.
+        window = self.build_window()
+        home = window.pages["home"]
+        f = Path(self.temporary.name) / "narrow.mp4"
+        f.write_bytes(b"x")
+        home.show_download_complete(f)
+        QTest.qWait(700)
+        self.app.processEvents()
+        panel = home.download_complete
+        panel.resize(300, panel.height())
+        panel.apply_scale(home._scale_factor)
+        for available in (False, True):
+            panel.set_send_available(available)
+            panel.apply_scale(home._scale_factor)
+            buttons = [panel.internal_button, panel.folder_button, panel.close_button]
+            if available:
+                buttons.append(panel.send_button)
+            for button in buttons:
+                self.assertGreaterEqual(button.geometry().left(), panel._body_left())
+                self.assertLessEqual(button.geometry().right(), panel.width())
+
     def test_completion_panel_matches_function_bar_width(self) -> None:
         window = self.build_window()
         home = window.pages["home"]
