@@ -60,22 +60,21 @@ Why this order (inferred): A has a one-shot migration and a real bug (section A,
    - **Installed copies never use the folder swap.** This closes cause 4.
    - **Portable copies**: keep the zip swap as it is.
    - Keep one switch, Update on Startup, and the Preferences Check for Updates button; both use the same choice.
-3. **Moving zip users to the installer** (portable 1.2.13+):
-   - After a portable copy is on 1.2.13, Preferences shows one line under Update on Startup: "This copy runs from a folder. Install Ghostblood to get Start menu entries and updates." with an Install button. Not a startup pop-up.
-   - Install downloads and verifies `windows-x86_64-setup`, runs it **with the normal wizard** (not silent, so you choose and see the folder), and passes `/MIGRATEFROM="<old folder>"` through to the app via a one-off marker file in app data (Inno does not need to know about it).
-   - On first start, the installed copy sees the marker and asks once: "Ghostblood is installed. Remove the old copy in <folder>?" Remove / Keep. Remove deletes **only the files the portable zip shipped**: the list of paths in that version's zip, written into the folder as `ghostblood-files.txt` when the zip is built. Anything else in the folder (downloads, notes, other files) is left where it is, and the folder itself is removed only if it is then empty. Nothing is removed if the folder has an `unins000.exe`, or if the file list is missing (older zips): then the prompt only says where the old copy is.
-   - Settings and history are not touched: they are in app data, shared by both (verified above). Downloads are **not** always in app data: the default folder is `~/Downloads` and any folder can be chosen (`preferences.py:1502-1504`), so a portable folder can hold downloads. That is why Remove deletes only the shipped files.
-4. **Repair for copies already hit by cause 4**: on start, if the Uninstall registry key for this App ID points at this folder but `unins000.exe` is missing, show the same Install line ("Reinstall to fix Installed apps"). Running the Setup exe once over the folder restores the uninstaller.
+3. **Portable copies stay a supported version** (decided by embre, 25 Dec: keep portable, no Install line):
+   - Every release publishes both the Setup exe and the portable zip, for good. People pick one when they download.
+   - A portable copy updates itself by the zip swap; an installed copy updates itself with the installer. Neither is pushed to become the other, and there is no Install line in Preferences.
+   - Someone who wants to switch just runs the Setup exe. Settings and history carry over, because both use the same app-data folder (verified above). The old portable folder is left as it is for them to delete.
+4. **Repair for copies already hit by cause 4**: on start, if the Uninstall registry key for this App ID points at this folder but `unins000.exe` is missing, show one line in Preferences, under Update on Startup: "Ghostblood's uninstaller is missing. Run the installer once to fix it." with a button that downloads, verifies and opens the Setup exe. Running the Setup exe once over the folder restores the uninstaller.
 5. **Workflow**: reorder the steps as in 1; after "Publish", nothing else changes. Update the `.iss` header comment. Delete the `windows-build-latest` draft release: **approved by embre on 25 Dec**. This session is not allowed to delete releases, so embre deletes it on the Releases page.
 6. **Bump `version.py` to 1.2.13** in the PR that ships this, so the merge publishes `v1.2.13-alpha`.
 
 ### Code touched
 
-`tools/release_update.py`, `.github/workflows/windows-release.yml`, `ghostblood/app_update.py`, `ghostblood/app.py` (startup apply), `ghostblood/window.py` (`check_for_app_update`, `install_staged_app_update`, lines 1111-1140), `ghostblood/preferences.py` (Install line), `installer/ghostblood.iss` (comment only), `ghostblood/version.py`, `CHANGELOG.md`.
+`tools/release_update.py`, `.github/workflows/windows-release.yml`, `ghostblood/app_update.py`, `ghostblood/app.py` (startup apply), `ghostblood/window.py` (`check_for_app_update`, `install_staged_app_update`, lines 1111-1140), `ghostblood/preferences.py` (missing-uninstaller line only), `installer/ghostblood.iss` (comment only), `ghostblood/version.py`, `CHANGELOG.md`.
 
 ### Tests
 
-- `tests/test_app_update.py`: manifest with both entries parses each key; a 1.2.12-style parse of the new manifest still returns the zip; the setup entry fails if its signature is for the zip URL; `install_kind` for a folder with and without `unins000.*`; an installed copy never stages a zip; the helper command line for the installer has the right flags and folder; the migrate prompt only deletes a folder with the exe and no uninstaller.
+- `tests/test_app_update.py`: manifest with both entries parses each key; a 1.2.12-style parse of the new manifest still returns the zip; the setup entry fails if its signature is for the zip URL; `install_kind` for a folder with and without `unins000.*`; an installed copy never stages a zip; the helper command line for the installer has the right flags and folder; the missing-uninstaller line shows only when the registry key points at this folder and `unins000.exe` is missing.
 - CI (`windows-release.yml`, new step after "Test the installer"): install 1.2.13's Setup exe, then run that installed copy's updater against a local `latest.json` that points at a **second installer built with `/DAppVersion=1.2.14-alpha`** (a renamed exe keeps its compiled version, and `parse_version` accepts only `X.Y.Z[-stageN]`), signed with a throwaway test key that the test build embeds instead of the real one, and check `unins000.exe` is still there and the uninstall registry key shows the new version. Then uninstall.
 - CI: unzip the portable zip to a temp folder, check the 1.2.12 code path (`parse_manifest` from the `v1.2.12-alpha` tag, imported from a checkout) accepts the new `latest.json`.
 
@@ -83,7 +82,7 @@ Why this order (inferred): A has a one-shot migration and a real bug (section A,
 
 - The 1.2.13 release page has `Ghostblood-Reliquary-Setup-1.2.13-alpha.exe`, the zip, and `latest.json`.
 - Your 1.2.12 zip copy, with Update on Startup on, updates itself to 1.2.13 and stays where it is.
-- That copy's Preferences shows "Install Ghostblood"; pressing it opens the installer; after it finishes you are asked once whether to remove the old folder.
+- The release page keeps both downloads: the Setup exe and the portable zip. A portable copy stays portable and keeps updating itself.
 - An installed 1.2.13 updates to 1.2.14 by itself; Installed apps then shows 1.2.14 and Uninstall still works.
 - No `windows-build-latest` on GitHub.
 
@@ -282,9 +281,9 @@ That page uses the extra room when the window grows, nothing overlaps or is cut 
 1. **Text size**: DECIDED, add a text-size setting (see D).
 2. **Maximize**: with auto-hide on, does the taskbar come up when Ghostblood is maximized today?
 3. **First-run "tools missing" offer**: DECIDED, stays on Home's card.
-4. **Moving to the installer**: an Install line in Preferences (recommended) or a one-time prompt at start?
+4. **Moving to the installer**: DECIDED, no Install line and no prompt; portable stays a supported version.
 5. **Two copies**: CLOSED, embre reports the extra copy is gone. The uninstaller-loss bug in A.4 still needs fixing.
-6. **Portable zip after 1.2.13**: DECIDED, keep publishing it until no 1.2.12 copies are left, then installer only.
+6. **Portable zip after 1.2.13**: DECIDED, keep publishing it on every release, long term.
 7. **Nightly and Master rows**: DECIDED, always shown as smaller rows under Stable (as in E).
 8. **Delete the `windows-build-latest` draft release**: DECIDED, yes (embre deletes it; see A.5).
 
