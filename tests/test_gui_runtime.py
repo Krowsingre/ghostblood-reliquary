@@ -2468,6 +2468,14 @@ class GuiRuntimeTests(unittest.TestCase):
         if window.isMaximized():
             self.assertEqual(surface.bottom_corner_radius(), 0)
 
+    def test_main_window_flags_keep_windows_frame_off(self) -> None:
+        # The minimize/maximize hints bring Windows' own title bar back.
+        window = self.build_window()
+        flags = window.windowFlags()
+        self.assertTrue(flags & Qt.WindowType.FramelessWindowHint)
+        self.assertFalse(flags & Qt.WindowType.WindowMinimizeButtonHint)
+        self.assertFalse(flags & Qt.WindowType.WindowMaximizeButtonHint)
+
     def test_full_screen_report_counts_as_maximized_and_is_not_undone(self) -> None:
         # Windows reports a maximized frameless window as full screen when the
         # taskbar hides. Undoing that state made Maximize snap straight back.

@@ -258,15 +258,13 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         self._unlock_mask = self._restored_unlock_mask()
 
         self.setWindowTitle(f"{APP_NAME} {APP_VERSION}")
-        # Minimize and Maximize hints tell Windows the window may be minimized
-        # and maximized (Win+Up, the taskbar), though Ghostblood draws its own
-        # buttons; frameless means Windows draws none.
+        # Frameless: Ghostblood draws its own title bar. Do not add the
+        # minimize or maximize button hints here: on Windows they bring back
+        # the system title bar and border above Ghostblood's own.
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.Window
             | Qt.WindowType.CustomizeWindowHint
-            | Qt.WindowType.WindowMinimizeButtonHint
-            | Qt.WindowType.WindowMaximizeButtonHint
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
