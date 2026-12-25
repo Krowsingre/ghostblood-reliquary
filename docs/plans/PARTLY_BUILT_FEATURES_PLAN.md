@@ -20,7 +20,7 @@ Companion plans (separate threads, separate PRs): the *not-built* features plan 
 | 2 | Transfer no longer registered as a "future feature" | Small | Nothing | Next patch |
 | 3 | Sign-ins: "Use a cookies file" in the sign-in card, and a Sign-ins row with **Clear Sign-ins** in Maintenance | Medium | Nothing hard; easier after the Home cards move to layouts (resize phase 2) | Next minor |
 | 4 | Sign-in hardening that the cookie work touches (cookie files, DevTools port, browser detection) | Small to medium | Do with 3 | With 3 |
-| 5 | Firefox and the typed sign-in form: honest steering now, optional Firefox driver later | Small (5a), Large (5b) | 5a none; 5b after 4 | 5a with 3; 5b later, only if you want it |
+| 5 | Firefox and the typed sign-in form: honest steering now, optional Firefox driver later | Small (5a), Large (5b) | 5a none; 5b after 4 | 5a with 3; 5b not planned (decided) |
 | 6 | Audio format choice (Original, MP3, M4A, Opus) | Medium | Nothing; shares ffmpeg code with Convert (not-built plan) | Next minor |
 | 7 | Download acceleration level (Balanced/Fast/Maximum exists, no way to pick it) | Small | Your decision (keep or drop) | Next patch |
 
@@ -127,8 +127,8 @@ None visible on purpose. Transfer, Convert and Search look exactly as they do no
 
 **In Settings › Maintenance**
 - A new row after "Clear Temporary Files & Cache": **Sign-ins**, status text "None this session" or "3 sites this session: example.com, …" (first three, then "and 2 more"), button **Clear Sign-ins** (disabled when there are none).
-- Clear Sign-ins forgets every cookie, every per-site browser choice, and deletes every short-lived cookie file; it cancels a running hidden-browser sign-in first. No confirmation step (nothing is lost that a sign-in can't bring back; inferred). The row then says "Cleared".
-- Optionally (decision for you) the same row gets **Import Cookies File…** for importing before a download is attempted. If added, the import there is not scoped to one site (there is no site yet), so it would keep the whole file in memory; scoping then happens when the file is written for an engine (`usable_cookie_file(url)` already filters by host).
+- Clear Sign-ins forgets every cookie, every per-site browser choice, and deletes every short-lived cookie file; it cancels a running hidden-browser sign-in first. No confirmation step (decided, section 9). The row then says "Cleared".
+- Decided: no Import Cookies File… in this row for now (section 9). If it is added later, the row would get **Import Cookies File…** for importing before a download is attempted. If added, the import there is not scoped to one site (there is no site yet), so it would keep the whole file in memory; scoping then happens when the file is written for an engine (`usable_cookie_file(url)` already filters by host).
 
 **Wording** follows the app's style: title-case row labels, short sentences, no "session"/"profile" jargon in the UI ("sign-in", "this session" only in the status line).
 
@@ -217,7 +217,7 @@ These are small fixes in the same files. Each was found while verifying item 3.
 - When the only browser is Firefox, the card opens on the browser view with Firefox preselected (already the default when it is the system default browser, `site_login.py:533-536`).
 - The `NO_BROWSER` message stays as a fallback but should never be reached in practice.
 
-**5b (optional, large; needs your go-ahead)**
+**5b (not planned for now: section 9 decided 5a only)**
 - A second hidden-browser driver that speaks WebDriver BiDi to Firefox (`firefox --headless --remote-debugging-port` serves BiDi; inferred from Mozilla's docs above, to be confirmed in a spike).
 - `SiteLogin` talks to an interface (navigate, evaluate, click at, insert text, press Enter, cookies) with two implementations: CDP (today's) and BiDi (new).
 - Throwaway Firefox profile, deleted on close, same as today's Chromium profile.
@@ -336,14 +336,19 @@ A: nothing changes. B: General shows the dropdown; choosing Fast makes the messa
 
 ---
 
-## 9. Open questions for you
+## 9. Decisions and open questions
 
-1. **Cookies file in Maintenance:** besides the sign-in card, do you also want **Import Cookies File…** in the Maintenance Sign-ins row (for importing before a download)? (Item 3.) Recommendation: card only at first.
-2. **Clear Sign-ins confirmation:** clear at once (recommended), or ask "Clear 3 sign-ins?" first? (Item 3.)
-3. **Firefox typing (5b):** is 5a enough, or do you want the Firefox driver built? (Item 5.) Recommendation: 5a now; revisit if people ask.
+Decided by embre on 25 Dec 2026:
+
+1. **Cookies file import lives in the sign-in card only.** No Import Cookies File… in Maintenance for now. (Item 3.)
+2. **Clear Sign-ins clears at once**, with no confirmation step. (Item 3.)
+3. **Firefox typing: 5a only.** Firefox-only users are steered to "Use my browser's sign-in" or a cookies file before typing; the Firefox driver (5b) is not built unless people ask. (Item 5.)
+6. **DevTools port hardening (4.3) ships in the same release as cookie import.** (Items 3 and 4.)
+
+Still open (embre asked for the reasons; not decided):
+
 4. **Audio format per download:** setting only (recommended), or also a choice on the quality card when "Ask every time" is on? (Item 6.)
-5. **Acceleration level:** Option A drop it (recommended) or Option B dropdown? (Item 7.)
-6. **DevTools port hardening (4.3):** include in the same release as cookie import (recommended), or schedule separately?
+5. **Acceleration level:** Option A drop Fast and Maximum (recommended) or Option B an Off/Balanced/Fast/Maximum dropdown? (Item 7.)
 
 ---
 
