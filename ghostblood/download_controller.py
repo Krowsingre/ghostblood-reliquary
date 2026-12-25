@@ -11,7 +11,8 @@ from PySide6.QtCore import QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QFileDialog, QInputDialog, QMessageBox
 
-from .acceleration import ACCELERATION_LEVELS
+from .acceleration import DEFAULT_ACCELERATION_LEVEL, acceleration_connections
+from .audio_extraction import DEFAULT_AUDIO_FORMAT, normalize_audio_format
 from .config import APP_NAME
 from .diagnostics import attempt_started, failure_line, resolution_lines
 from .dialogs import CustomRedownloadDialog
@@ -1153,7 +1154,14 @@ class DownloadWorkflowMixin(CoordinationMixin):
             "downloads/ask_quality", False, type=bool
         )
         if ask_quality:
-            home.begin_download_quality_step(default_quality)  # type: ignore[attr-defined]
+            audio_format = (
+                normalize_audio_format(
+                    self.settings.value("downloads/audio_format", DEFAULT_AUDIO_FORMAT)
+                )
+                if self._pending_download_mode == "audio"
+                else ""
+            )
+            home.begin_download_quality_step(default_quality, audio_format)  # type: ignore[attr-defined]
             return
         self._download_quality_selected(default_quality)
 
@@ -1258,9 +1266,11 @@ class DownloadWorkflowMixin(CoordinationMixin):
             )
         return plans
 
-    def _download_quality_selected(self, quality: str) -> None:
+    def _download_quality_selected(self, quality: str, audio_format: str = "") -> None:
         if not self._pending_queue_items:
             return
+        # Set only when the quality card offered Audio Format (Ask every time).
+        self._pending_audio_format = normalize_audio_format(audio_format) if audio_format else ""
         choices = ["Lowest", "Low", "Medium", "High", "Highest"]
         selected = str(quality).strip()
         if selected not in choices:
@@ -1434,7 +1444,9 @@ class DownloadWorkflowMixin(CoordinationMixin):
             name=name,
             quality=quality,
             media_mode=mode,
+            audio_format=getattr(self, "_pending_audio_format", "") if mode == "audio" else "",
         )
+        self._pending_audio_format = ""
         self._set_download_controls(False)
         home = self.pages["home"]
         if self._parallel_limit() > 1 and self.queue_run.total > 1:
@@ -1861,6 +1873,7 @@ class DownloadWorkflowMixin(CoordinationMixin):
         item = run.items[index]
         home = self.pages["home"]
         result = self._validated_download_result(result)
+        self._log_download_note(result)
 
         if result.cancelled and stop == "return" and not run.cancel_requested:
             item.set_status("waiting")
@@ -1915,16 +1928,28 @@ class DownloadWorkflowMixin(CoordinationMixin):
         self._schedule_parallel()
 
     def _configured_download_request(self, request: DownloadRequest) -> DownloadRequest:
-        enabled = self.settings.value(
-            "downloads/acceleration_enabled", True, type=bool
-        )
-        level = str(self.settings.value("downloads/acceleration_level", "Balanced"))
-        connections = ACCELERATION_LEVELS.get(level, ACCELERATION_LEVELS["Balanced"])
+        level = str(self.settings.value("downloads/acceleration_level", DEFAULT_ACCELERATION_LEVEL))
+        connections = acceleration_connections(level)
+        enabled = connections > 1
+        # The quality card's Audio Format applies to its own queue only;
+        # everything else uses the setting.
+        run = getattr(self, "queue_run", None)
+        audio_format = str(getattr(run, "audio_format", "") or "") if run is not None else ""
+        if not audio_format:
+            audio_format = normalize_audio_format(
+                self.settings.value("downloads/audio_format", DEFAULT_AUDIO_FORMAT)
+            )
         return replace(
             request,
             acceleration_enabled=enabled,
             acceleration_connections=connections if enabled else 1,
+            audio_format=normalize_audio_format(audio_format),
         )
+
+    def _log_download_note(self, result: DownloadResult) -> None:
+        note = str(getattr(result, "note", "") or "").strip()
+        if note:
+            self._append_message_log(f"[{getattr(self, '_attempt_id', 'd0')}] {note}")
 
     def _launch_download_worker(self, request: DownloadRequest) -> None:
         request = self._configured_download_request(request)
@@ -2070,6 +2095,7 @@ class DownloadWorkflowMixin(CoordinationMixin):
             return
 
         result = self._validated_download_result(result)
+        self._log_download_note(result)
         history_file = self.paths.history / "download-history.json"
         try:
             if self._history_enabled():

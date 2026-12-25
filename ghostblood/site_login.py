@@ -16,7 +16,7 @@ from enum import Enum
 from typing import Any, Callable
 from urllib.parse import urlparse
 
-from .hidden_browser import BrowserUnavailable, CDPError, HiddenBrowser, find_browser
+from .hidden_browser import BrowserUnavailable, CDPError, HiddenBrowser
 
 
 class StepKind(str, Enum):
@@ -392,7 +392,7 @@ def run_login(
     ``browser`` is the browser picked in the sign-in card; the hidden browser
     uses it when it is Chromium-based and installed.
     """
-    login = login or SiteLogin(HiddenBrowser(find_browser(browser)), human=human)
+    login = login or SiteLogin(HiddenBrowser(preferred=browser), human=human)
     try:
         try:
             on_status("Opening the sign-in page")

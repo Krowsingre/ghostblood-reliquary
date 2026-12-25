@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import subprocess
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -18,6 +20,80 @@ _CODEC_EXTENSIONS = {
     "ac3": "ac3",
     "eac3": "eac3",
 }
+
+
+# Settings > General > Audio Format. "original" keeps the source codec (no
+# re-encode, no quality loss); the others convert when the source differs.
+AUDIO_FORMATS = ("original", "mp3", "m4a", "opus")
+AUDIO_FORMAT_LABELS = {
+    "original": "Original",
+    "mp3": "MP3",
+    "m4a": "M4A (AAC)",
+    "opus": "Opus",
+}
+DEFAULT_AUDIO_FORMAT = "original"
+# format -> (ffmpeg encoder, file extension, codec name ffprobe reports)
+AUDIO_FORMAT_TARGETS = {
+    "mp3": ("libmp3lame", "mp3", "mp3"),
+    "m4a": ("aac", "m4a", "aac"),
+    "opus": ("libopus", "opus", "opus"),
+}
+# Download Quality -> bitrate when converting.
+AUDIO_BITRATES = {
+    "Highest": "256k",
+    "High": "256k",
+    "Medium": "192k",
+    "Low": "128k",
+    "Lowest": "96k",
+}
+
+
+def normalize_audio_format(value: object) -> str:
+    text = str(value or "").strip().casefold()
+    return text if text in AUDIO_FORMATS else DEFAULT_AUDIO_FORMAT
+
+
+def audio_bitrate(quality: str) -> str:
+    return AUDIO_BITRATES.get(str(quality or "").strip(), AUDIO_BITRATES["Highest"])
+
+
+_ENCODER_CACHE: dict[str, frozenset[str]] = {}
+_ENCODER_LOCK = threading.Lock()
+
+
+def available_encoders(ffmpeg: str, *, run: Callable[[list[str]], str] | None = None) -> frozenset[str]:
+    """Encoder names this ffmpeg build offers (asked once per ffmpeg path)."""
+    with _ENCODER_LOCK:
+        cached = _ENCODER_CACHE.get(ffmpeg)
+    if cached is not None:
+        return cached
+
+    def default_run(args: list[str]) -> str:
+        kwargs: dict = {"capture_output": True, "text": True, "timeout": 15}
+        if hasattr(subprocess, "CREATE_NO_WINDOW"):
+            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        return subprocess.run(args, **kwargs).stdout or ""
+
+    try:
+        output = (run or default_run)([ffmpeg, "-hide_banner", "-encoders"])
+    except (OSError, subprocess.SubprocessError):
+        output = ""
+    names = set()
+    for line in output.splitlines():
+        parts = line.split()
+        # " A..... libmp3lame  libmp3lame MP3 (MPEG audio layer 3)"
+        if len(parts) >= 2 and len(parts[0]) == 6 and parts[0][0] in "VAS":
+            names.add(parts[1])
+    result = frozenset(names)
+    if result:
+        with _ENCODER_LOCK:
+            _ENCODER_CACHE[ffmpeg] = result
+    return result
+
+
+def audio_format_supported(target: str, encoders: frozenset[str]) -> bool:
+    entry = AUDIO_FORMAT_TARGETS.get(target)
+    return entry is not None and entry[0] in encoders
 
 
 @dataclass(frozen=True)
@@ -50,8 +126,15 @@ def extract_audio(
     is_cancelled: Callable[[], bool],
     progress_callback: Callable[[str, float | None, str], None],
     tool_lookup: Callable[[str], str | None] = sandbox_which,
+    target: str = DEFAULT_AUDIO_FORMAT,
+    quality: str = "Highest",
 ) -> AudioExtractionResult:
-    """Copy the first readable audio stream from downloaded media."""
+    """Copy (or, for a chosen Audio Format, convert) the first audio stream.
+
+    With ``target`` "original" the stream is copied into a container picked
+    from its codec. Otherwise it is re-encoded to ``target`` at the bitrate for
+    ``quality``, unless it already is that codec, in which case it is copied.
+    """
 
     ffmpeg = tool_lookup("ffmpeg")
     ffprobe = tool_lookup("ffprobe")
@@ -86,8 +169,20 @@ def extract_audio(
         )
 
     destination.mkdir(parents=True, exist_ok=True)
-    output = _unique_audio_path(destination, media_file.stem, audio_extension_for_codec(codec))
-    progress_callback("Extracting audio", None, output.name)
+    target = normalize_audio_format(target)
+    encode = ["copy"]
+    extension = audio_extension_for_codec(codec)
+    stage = "Extracting audio"
+    entry = AUDIO_FORMAT_TARGETS.get(target)
+    if entry is not None:
+        encoder, extension, target_codec = entry
+        if codec.strip().lower() != target_codec:
+            encode = [encoder, "-b:a", audio_bitrate(quality)]
+            stage = "Converting audio"
+        if target == "mp3":
+            encode += ["-id3v2_version", "3"]  # older players read ID3v2.3
+    output = _unique_audio_path(destination, media_file.stem, extension)
+    progress_callback(stage, None, output.name)
     code, lines = run_process(
         [
             ffmpeg,
@@ -102,7 +197,7 @@ def extract_audio(
             "0",
             "-vn",
             "-c:a",
-            "copy",
+            *encode,
             str(output),
         ]
     )

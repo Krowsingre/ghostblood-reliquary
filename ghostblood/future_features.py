@@ -10,8 +10,12 @@ from .unlocks import (
 
 
 @dataclass(frozen=True, slots=True)
-class FutureFeature:
-    """Stable contract for a feature that is intentionally not implemented yet."""
+class AppFunction:
+    """One unlockable Home function. ``functional`` says whether it is built.
+
+    A function that is not built shows "<label> is not yet available." when
+    its mode is chosen. Building one only flips ``functional`` here.
+    """
 
     id: str
     label: str
@@ -19,11 +23,17 @@ class FutureFeature:
     functional: bool = False
 
 
-FUTURE_FEATURES = (
-    FutureFeature("convert", "Convert", CONVERSION_UNLOCK_BIT),
-    FutureFeature("transfer", "Transfer", TRANSFER_UNLOCK_BIT),
-    FutureFeature("search", "Search", SEARCH_UNLOCK_BIT),
+FUNCTIONS = (
+    AppFunction("convert", "Convert", CONVERSION_UNLOCK_BIT),
+    AppFunction("transfer", "Transfer", TRANSFER_UNLOCK_BIT, functional=True),
+    AppFunction("search", "Search", SEARCH_UNLOCK_BIT),
 )
 
-FUTURE_FEATURE_BY_ID = {feature.id: feature for feature in FUTURE_FEATURES}
-FUTURE_FEATURE_BY_BIT = {feature.unlock_bit: feature for feature in FUTURE_FEATURES}
+FUNCTION_BY_ID = {function.id: function for function in FUNCTIONS}
+FUNCTION_BY_BIT = {function.unlock_bit: function for function in FUNCTIONS}
+
+# Old names, kept for one release so nothing that still imports them breaks.
+FutureFeature = AppFunction
+FUTURE_FEATURES = FUNCTIONS
+FUTURE_FEATURE_BY_ID = FUNCTION_BY_ID
+FUTURE_FEATURE_BY_BIT = FUNCTION_BY_BIT

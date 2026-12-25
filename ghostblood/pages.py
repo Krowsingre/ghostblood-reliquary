@@ -58,7 +58,8 @@ from PySide6.QtWidgets import (
 from .unlocks import ALL_UNLOCK_BITS, MUSIC_UNLOCK_BIT
 from .profiles import is_probable_url
 from .music import MusicMiniPlayer, QueueMiniBar
-from .future_features import FUTURE_FEATURES, FUTURE_FEATURE_BY_ID
+from .future_features import FUNCTION_BY_ID, FUNCTIONS
+from .audio_extraction import AUDIO_FORMAT_LABELS, AUDIO_FORMATS, normalize_audio_format
 from .version import FOOTER_VERSION
 from .windows_shell_browser import WindowsShellFolderBrowser
 from .download_location import DownloadLocationPlan, safe_output_component
@@ -1858,6 +1859,15 @@ class DownloadQualityBar(QWidget):
         self.preview_button.clicked.connect(self._preview)
         self.preview_button.hide()
 
+        # Audio Format for this download only. Shown only when Quality is
+        # "Ask every time" and the download is audio; preset to the setting.
+        self.audio_format_combo = QComboBox(self)
+        self.audio_format_combo.setObjectName("DownloadStepAudioFormat")
+        self.audio_format_combo.setToolTip("Audio Format for this download only")
+        for key in AUDIO_FORMATS:
+            self.audio_format_combo.addItem(AUDIO_FORMAT_LABELS[key], key)
+        self.audio_format_combo.hide()
+
         self.hide()
 
     def set_preview_available(self, available: bool) -> None:
@@ -1877,7 +1887,14 @@ class DownloadQualityBar(QWidget):
         self.cancel_button.set_textures(dark_path, red_path)
         self.preview_button.set_textures(dark_path, red_path)
 
-    def configure(self, default: str) -> None:
+    def configure(self, default: str, audio_format: str = "") -> None:
+        """``audio_format`` non-empty shows the Audio Format dropdown, preset to it."""
+        if audio_format:
+            value = normalize_audio_format(audio_format)
+            self.audio_format_combo.setCurrentIndex(AUDIO_FORMATS.index(value))
+            self.audio_format_combo.show()
+        else:
+            self.audio_format_combo.hide()
         index = self.quality_combo.findText(default)
         self.quality_combo.setCurrentIndex(index if index >= 0 else len(QUALITY_OPTIONS) - 1)
         self.quality_options_tab.set_current_value(self.quality_combo.currentText())
@@ -1886,6 +1903,12 @@ class DownloadQualityBar(QWidget):
 
     def current_value(self) -> str:
         return self.quality_combo.currentText().strip()
+
+    def selected_audio_format(self) -> str:
+        """The per-download Audio Format, or "" when the dropdown is not shown."""
+        if self.audio_format_combo.isHidden():
+            return ""
+        return normalize_audio_format(self.audio_format_combo.currentData())
 
     def focus_primary_field(self) -> None:
         self.quality_combo.setFocus(Qt.FocusReason.OtherFocusReason)
@@ -1974,6 +1997,26 @@ class DownloadQualityBar(QWidget):
         self.cancel_button.setGeometry(scaled_rect(self._scale, 338, 58, 68, 37))
         self.confirm_button.setGeometry(scaled_rect(self._scale, 414, 58, 88, 37))
         self.preview_button.setGeometry(scaled_rect(self._scale, 262, 58, 68, 37))
+        # Left of the buttons, in the row's free space, so the card keeps its size.
+        self.audio_format_combo.setGeometry(scaled_rect(self._scale, PATH_BAR_X, 62, 128, 29))
+        border = max(1, round(self._scale))
+        radius = max(5, round(7 * self._scale))
+        pad = max(6, round(8 * self._scale))
+        font_px = max(9, round(12 * self._scale))
+        self.audio_format_combo.setStyleSheet(
+            f"""
+            QComboBox {{
+                background: rgba(239, 236, 233, 252); color: #4A4542;
+                border: {border}px solid #985653; border-radius: {radius}px;
+                padding: 0 {pad}px; font-family: Georgia; font-size: {font_px}px;
+            }}
+            QComboBox:focus {{ border-color: #76201F; }}
+            QComboBox QAbstractItemView {{
+                background: #EFECE9; color: #4A4542; selection-background-color: #76201F;
+                selection-color: #FFF8F2; font-family: Georgia; font-size: {font_px}px;
+            }}
+            """
+        )
         self.confirm_button.set_visual_scale(self._scale)
         self.cancel_button.set_visual_scale(self._scale)
         self.preview_button.set_visual_scale(self._scale)
@@ -4703,13 +4746,13 @@ class ApplicationConfirmationExtender(QWidget):
 
 
 class HomePage(QWidget):
-    MODES = ("download",) + tuple(feature.id for feature in FUTURE_FEATURES)
+    MODES = ("download",) + tuple(feature.id for feature in FUNCTIONS)
 
     message_logged = Signal(str)
     password_submitted = Signal(str)
     password_timed_out = Signal()
     music_visibility_changed = Signal(bool)
-    download_quality_selected = Signal(str)
+    download_quality_selected = Signal(str, str)  # quality, audio format ("" = setting)
     download_location_selected = Signal(object)
     download_step_cancelled = Signal()
     download_step_preview_requested = Signal(str)
@@ -4784,7 +4827,7 @@ class HomePage(QWidget):
 
         self.mode_tabs: dict[str, GhostbloodStoneButton] = {}
         for mode, label in (("download", "Download"),) + tuple(
-            (feature.id, feature.label) for feature in FUTURE_FEATURES
+            (feature.id, feature.label) for feature in FUNCTIONS
         ):
             button = GhostbloodStoneButton(GhostbloodStoneButton.TAB, label, self)
             button.setObjectName("ModeTab")
@@ -4858,7 +4901,9 @@ class HomePage(QWidget):
 
         self.download_step_bar = DownloadQualityBar(self.download_card)
         self.download_step_bar.quality_confirmed.connect(
-            self.download_quality_selected.emit
+            lambda value: self.download_quality_selected.emit(
+                value, self.download_step_bar.selected_audio_format()
+            )
         )
         self.download_step_bar.cancelled.connect(self.download_step_cancelled.emit)
         self.download_step_bar.preview_requested.connect(
@@ -5671,7 +5716,8 @@ class HomePage(QWidget):
         if self._download_step_mode == "quality" or self._download_step_transitioning:
             self.apply_scale(self._scale_factor)
 
-    def begin_download_quality_step(self, default: str) -> None:
+    def begin_download_quality_step(self, default: str, audio_format: str = "") -> None:
+        self._download_step_audio_format = str(audio_format or "")
         self._show_download_step(default)
 
     def begin_download_location_step(
@@ -5702,7 +5748,7 @@ class HomePage(QWidget):
 
         self._download_step_mode = "quality"
         self._download_step_transitioning = True
-        self.download_step_bar.configure(value)
+        self.download_step_bar.configure(value, getattr(self, "_download_step_audio_format", ""))
         self.progress_status.setText("Choose download quality")
         self._sync_mode_visibility()
         self.apply_scale(self._scale_factor)
@@ -6319,7 +6365,7 @@ class HomePage(QWidget):
     def _mode_available(self, mode: str) -> bool:
         if mode == "download":
             return True
-        feature = FUTURE_FEATURE_BY_ID.get(mode)
+        feature = FUNCTION_BY_ID.get(mode)
         return feature is not None and bool(self._unlock_mask & feature.unlock_bit)
 
     def active_mode(self) -> str:
@@ -7268,12 +7314,13 @@ class HomePage(QWidget):
             download and not folder_visible and not show_download_step
         )
 
-        feature = FUTURE_FEATURE_BY_ID.get(self.current_mode)
+        feature = FUNCTION_BY_ID.get(self.current_mode)
+        placeholder = feature is not None and not feature.functional
         self.future_label.setText(
-            f"{feature.label} is not yet available." if feature is not None else ""
+            f"{feature.label} is not yet available." if placeholder else ""
         )
         transfer_ready = self.current_mode == "transfer" and self._mode_available("transfer")
-        self.future_label.setVisible(not download and feature is not None and not transfer_ready)
+        self.future_label.setVisible(not download and placeholder)
         self.transfer_panel.setVisible(transfer_ready)
         if transfer_ready:
             self.transfer_panel.raise_()

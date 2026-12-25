@@ -185,15 +185,33 @@ class _PipeTransport:
         return message
 
     def close(self) -> None:
+        """Stop sending. The read end stays open until ``finish``.
+
+        On Windows the C runtime holds a lock on a file descriptor for as long
+        as a read on it is blocked, so closing the read end here, while the
+        browser is still running, would wait forever. ``finish`` closes it
+        once the browser has gone and the reader has seen the end.
+        """
         with self._send_lock:
             if self._closed:
                 return
             self._closed = True
-        for fd in (self._write_fd, self._read_fd):
+        try:
+            os.close(self._write_fd)
+        except OSError:
+            pass
+
+    def finish(self, timeout: float = 5.0) -> None:
+        self.close()
+        self._reader.join(timeout)
+        if self._reader.is_alive():
+            return  # something still holds the browser's end; never block on it
+        if self._read_fd >= 0:
             try:
-                os.close(fd)
+                os.close(self._read_fd)
             except OSError:
                 pass
+            self._read_fd = -1
 
 
 def _pipe_launch(args: list[str], kwargs: dict[str, Any]) -> tuple[list[str], dict[str, Any], tuple[int, int], tuple[int, int]]:
@@ -221,10 +239,24 @@ def _pipe_launch(args: list[str], kwargs: dict[str, Any]) -> tuple[list[str], di
         kwargs["close_fds"] = True
         args = [*args, "--remote-debugging-pipe", f"--remote-debugging-io-pipes={read_handle},{write_handle}"]
     else:
-        # Chromium reads commands on fd 3 and writes answers on fd 4.
+        # Chromium reads commands on fd 3 and writes answers on fd 4. A shell
+        # moves the pipes there just before it becomes the browser. Lift them
+        # to 10 or above first so neither can be one of the targets, and use
+        # bash, which (unlike dash) accepts descriptors above 9.
+        import fcntl
+
+        lifted = tuple(fcntl.fcntl(fd, fcntl.F_DUPFD, 10) for fd in childs)
+        for fd in childs:
+            os.close(fd)
+        childs = lifted
+        shell = "/bin/bash" if Path("/bin/bash").is_file() else (shutil.which("bash") or "")
+        if not shell:
+            for fd in (*ours, *childs):
+                os.close(fd)
+            raise BrowserUnavailable("The hidden browser needs bash on this system.")
         kwargs["pass_fds"] = childs
         args = [
-            "/bin/sh", "-c", f'exec "$@" 3<&{to_browser_read} 4>&{from_browser_write}', "sh",
+            shell, "-c", f'exec "$@" 3<&{childs[0]} 4>&{childs[1]}', "bash",
             *args, "--remote-debugging-pipe",
         ]
     return args, kwargs, ours, childs
@@ -238,8 +270,10 @@ _USER_AGENT_FIX = ("HeadlessChrome", "Chrome")
 
 
 class HiddenBrowser:
-    def __init__(self, executable: str | None = None, *, language: str = "en-US") -> None:
-        self.executable = executable or find_browser()
+    def __init__(
+        self, executable: str | None = None, *, language: str = "en-US", preferred: str = ""
+    ) -> None:
+        self.executable = executable or find_browser(preferred)
         self.language = language
         self._process: subprocess.Popen | None = None
         self._profile: Path | None = None
@@ -337,9 +371,9 @@ class HiddenBrowser:
         raise BrowserUnavailable("The browser did not open a page.")
 
     def close(self) -> None:
-        if self._ws is not None:
-            self._ws.close()
-            self._ws = None
+        transport, self._ws = self._ws, None
+        if transport is not None:
+            transport.close()
         self._session = ""
         process, self._process = self._process, None
         if process is not None:
@@ -359,6 +393,8 @@ class HiddenBrowser:
                     process.kill()
                 except Exception:
                     pass
+        if transport is not None:
+            transport.finish()
         profile, self._profile = self._profile, None
         if profile is not None:
             for _ in range(10):

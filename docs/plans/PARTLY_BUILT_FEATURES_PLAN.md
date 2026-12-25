@@ -2,6 +2,8 @@
 
 A plan only. No application code is changed by this document or its pull request.
 
+**Status, 25 Dec 2026:** all seven items are built on branch `claude/project-thread-2i4mxv` (5b stays not planned). Differences from the text below: the quality card's Audio Format dropdown sits left of its buttons, so the card keeps its height; the sign-in card keeps its opening height when switching views; Formats FFmpeg cannot make are not greyed out in Settings, the download falls back to the original format and the message log says why; 4.2 is documented (the folder is under %LOCALAPPDATA%, which is per-user already) rather than given a new ACL.
+
 Checked against `main` at **96c5ff7** (merge of PR #5, 25 Dec 2026). Line numbers are for that commit.
 
 **Labels**

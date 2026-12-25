@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 
 from . import tool_downloads
 from .operation_registry import PREVIEW_SET, TOOL_REPLACE_SET
-from .acceleration import ACCELERATION_LEVELS
+from .acceleration import ACCELERATION_LEVELS, DEFAULT_ACCELERATION_LEVEL
 from .config import APP_NAME, APP_VERSION, WINDOW
 from .pages import ApplicationConfirmationExtender, HomePage
 from .preferences import PreferencesPage
@@ -57,7 +57,7 @@ from .site_sessions import SiteSessionStore
 from .downloader import DownloadRequest, DownloadWorker, SourceInspector
 from .download_queue import QueueItem, QueueRun
 from .unlocks import ALL_UNLOCK_BITS, COOLDOWN_UNLOCK_BIT, MUSIC_UNLOCK_BIT
-from .future_features import FUTURE_FEATURES
+from .future_features import FUNCTIONS
 from .sigil_rail import SigilRail
 from .themes import build_palette, build_stylesheet, ghostblood_tokens
 from .download_controller import DownloadWorkflowMixin
@@ -98,7 +98,7 @@ _PASSWORD_SLOT_LABELS = {
 _PASSWORD_SLOT_LABELS.update(
     {
         feature.unlock_bit.bit_length() - 1: feature.label
-        for feature in FUTURE_FEATURES
+        for feature in FUNCTIONS
     }
 )
 
@@ -173,11 +173,6 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         self.paths = paths
         self.appearance_tokens = ghostblood_tokens()
         self.settings = settings
-        # These are fixed application behaviors rather than user preferences.
-        self.settings.setValue("downloads/ask_overwrite", True)
-        self.settings.setValue("downloads/default_type", "Audio")
-        if not self.settings.contains("downloads/acceleration_enabled"):
-            self.settings.setValue("downloads/acceleration_enabled", True)
         if not self.settings.contains("appearance/background_motion"):
             self.settings.setValue("appearance/background_motion", True)
         if not self.settings.contains("downloads/ask_quality"):
@@ -199,13 +194,24 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
             "preview/resume_on_open",
             "preview/stop_on_retract",
             "preview/resume_on_reopen",
+            # Written on every start by older versions and never read.
+            "downloads/ask_overwrite",
+            "downloads/default_type",
+            "history/enabled",
+            "preview/clear_on_close",
         ):
             self.settings.remove(retired)
+        # Acceleration is one dropdown (Off/Balanced/Fast/Maximum). The old
+        # switch being off becomes Off; then the switch's key is retired.
+        if self.settings.contains("downloads/acceleration_enabled"):
+            if not self.settings.value("downloads/acceleration_enabled", True, type=bool):
+                self.settings.setValue("downloads/acceleration_level", "Off")
+            self.settings.remove("downloads/acceleration_enabled")
         saved_acceleration_level = str(
-            self.settings.value("downloads/acceleration_level", "Balanced")
+            self.settings.value("downloads/acceleration_level", DEFAULT_ACCELERATION_LEVEL)
         )
         if saved_acceleration_level not in ACCELERATION_LEVELS:
-            self.settings.setValue("downloads/acceleration_level", "Balanced")
+            self.settings.setValue("downloads/acceleration_level", DEFAULT_ACCELERATION_LEVEL)
         self.profile_store = ProfileStore(self.paths.profiles / "profiles.json")
         # Recover profile records only when a profile executable already exists
         # in Ghostblood's private sandbox. A genuinely fresh install remains at
