@@ -215,7 +215,7 @@ The player and Preview have rounded bottom corners like Home and Settings, squar
 6. **Flow**: pressing Update or Switch is the confirmation (no third card). Progress replaces the bottom row with a progress bar and the existing status text from `ProfileUpdateInstallWorker`; the installer with rollback is reused as is. Success: "yt-dlp updated to Stable 2026.12.12" + Close. Failure: the error text + Close; the old yt-dlp is kept (existing rollback).
 7. **One tool per dialog**: the yt-dlp button checks yt-dlp only. The gallery-dl row gets its own "Check for Update" once installed, which opens the same dialog for gallery-dl.
 8. **Runtime check stays in front** (`runtime-checking` / `runtime-confirm`), shown inside the same dialog as a status line and a Repair button, not a separate card.
-9. **Other Maintenance flows move too**: single-tool installs and "Update unavailable" notices opened from Settings use the dialog. The first-run "tools missing" offer is shown on Home, so it stays on Home's card (open question 3).
+9. **Other Maintenance flows move too**: single-tool installs and "Update unavailable" notices opened from Settings use the dialog. The first-run "tools missing" offer is shown on Home, so it stays on Home's card (decided by embre, 25 Dec).
 10. **Wording**: "yt-dlp" and "gallery-dl", never "profile".
 11. **State**: the `_profile_update_*` state and phases move from `window.py` into a small `ToolUpdateFlow` object the dialog owns. The quit-during-install handling (`window.py:871`, the `"checking"`/`"installing"` phases) keeps working: closing the app during an install still waits for, or keeps alive, the worker as today.
 
@@ -281,9 +281,9 @@ That page uses the extra room when the window grows, nothing overlaps or is cut 
 
 1. **Text size**: DECIDED, add a text-size setting (see D).
 2. **Maximize**: with auto-hide on, does the taskbar come up when Ghostblood is maximized today?
-3. **First-run "tools missing" offer**: keep it on Home's card (recommended, it opens on Home) or move it to the new dialog?
+3. **First-run "tools missing" offer**: DECIDED, stays on Home's card.
 4. **Moving to the installer**: an Install line in Preferences (recommended) or a one-time prompt at start?
-5. **Two copies**: which two folders do you see? (The Installed apps entry's location, and the folder you unzipped.) That confirms which cause in A applies.
+5. **Two copies**: CLOSED, embre reports the extra copy is gone. The uninstaller-loss bug in A.4 still needs fixing.
 6. **Portable zip after 1.2.13**: DECIDED, keep publishing it until no 1.2.12 copies are left, then installer only.
 7. **Nightly and Master rows**: DECIDED, always shown as smaller rows under Stable (as in E).
 8. **Delete the `windows-build-latest` draft release**: DECIDED, yes (embre deletes it; see A.5).
