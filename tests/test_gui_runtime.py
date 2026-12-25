@@ -562,7 +562,10 @@ class GuiRuntimeTests(unittest.TestCase):
                     ) if w.isVisible()
                 ]
                 for widget in visible:
-                    self.assertTrue(card.rect().contains(widget.geometry()), widget.objectName())
+                    self.assertTrue(
+                        card.rect().contains(widget.geometry()),
+                        f"{widget.objectName() or widget.text()} {widget.geometry()} outside {card.rect()}",
+                    )
                 link = card.cookie_file_button.geometry()
                 for widget in visible:
                     if widget in (card.cookie_file_button, card.heading, card.message):

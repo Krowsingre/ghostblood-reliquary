@@ -4265,6 +4265,16 @@ class SignInExtender(QWidget):
         widths = [max(self._button_width(b, 30), round(86 * s)) for b in buttons]
         spacing = max(7, round(10 * s))
         total = sum(widths) + spacing * max(0, len(buttons) - 1)
+        if total > content_w and buttons:
+            # Wider system fonts (Georgia on Windows): tighter padding first,
+            # then share the row so no button runs past the card's edge.
+            widths = [self._button_width(b, 16) for b in buttons]
+            total = sum(widths) + spacing * max(0, len(buttons) - 1)
+            if total > content_w:
+                room = max(1, content_w - spacing * max(0, len(buttons) - 1))
+                scale_down = room / max(1, sum(widths))
+                widths = [max(1, int(w * scale_down)) for w in widths]
+                total = sum(widths) + spacing * max(0, len(buttons) - 1)
         x = content_x + max(0, (content_w - total) // 2)
         for button, width in zip(buttons, widths):
             button.setGeometry(x, button_y, width, button_h)
