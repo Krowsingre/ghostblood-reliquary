@@ -590,7 +590,7 @@ Turn local audio or video files into another format.
 **Code that changes**
 - New `ghostblood/convert.py`: target table → ffmpeg argument lists; `ConvertWorker(QThread)` reading `-progress pipe:1`; duration from ffprobe for percent.
 - New `ghostblood/convert_page.py`.
-- `future_features.py`: set `functional=True` for convert; `window.py:92`: add `CONVERSION_UNLOCK_BIT` to `_FUNCTIONAL_SECRET_BITS`, **or** make Convert a core feature without a phrase (open question 10).
+- `future_features.py`: set `functional=True` for convert; `window.py:92`: add `CONVERSION_UNLOCK_BIT` to `_FUNCTIONAL_SECRET_BITS` so it works for people who have unlocked it. It stays hidden behind its phrase (owner's decision, question 10).
 - `operation_registry.py`: register conversions so quitting asks first, like downloads (GB-028 pattern).
 
 **Edge cases**
@@ -632,7 +632,7 @@ Type words, get a list of results from one site at a time, pick some, send them 
 **Code that changes**
 - New `ghostblood/search.py`: `search(site, query, page)` builds `ytsearch{n}:` style URLs and reuses the resolver's flat inspection; returns `SearchResult` (url, title, uploader, duration, thumbnail url).
 - New `ghostblood/search_page.py`; thumbnails loaded lazily with a small in-memory cache, never written to disk.
-- `future_features.py` and `window.py:92` as for Convert.
+- `future_features.py` and `window.py:92` as for Convert: functional once unlocked, still hidden behind its phrase.
 - Hooks into existing Home queue (`_append_download_queue_item`, `pages.py:6397`) and Preview.
 
 **Edge cases**
@@ -661,7 +661,7 @@ Type words, get a list of results from one site at a time, pick some, send them 
   3. Embed Metadata, Embed Thumbnail, Embed Subtitles, Warn About Duplicates
   4. Start in Minimized Mode, Notify When Downloads Finish, Update on Startup
   5. Validate Downloads, Stricter Task Coordination
-  Inferred: General gets long; an alternative is a new **Downloads options** sidebar section (open question 11).
+  Decided (question 11): the seven new rows go in a **new sidebar section** instead of General; General keeps its current rows.
 - **Tests run on Windows CI** (`windows-release.yml` runs the suite since PR #5). Every PR above adds tests to that run.
 - **Version bumps**: each shipped group bumps `version.py` so the self-updater publishes it.
 - **CHANGELOG**: one entry per PR, plain words.
@@ -679,11 +679,15 @@ Type words, get a list of results from one site at a time, pick some, send them 
 - **6**: the export file does not carry unlocked hidden features.
 - **8**: remove the descriptions from the existing Maintenance rows as well.
 
-### Still open
-- **7** (portable mode): explained to the owner; awaiting an answer.
-- **9** (Receive on leaving Transfer): verified that turning Receive off today cancels a transfer that is coming in (`transfer_controller.py:198-201`, `cancel_session()`). Recommendation: on leaving the page, stop accepting **new** transfers at once, let any transfer already coming in finish, then turn Receive off. Sending is not affected. Awaiting an answer.
-- **10** (Convert and Search): "normal features" means shown to everyone, without a hidden phrase. Awaiting an answer.
-- **11** (Settings layout): awaiting an answer.
+### Answered later on 25 Dec 2026
+- **7**: approved: sign-ins do not travel with a portable copy. The app is installer-first, so portable mode stays minimal (the `portable.txt` switch, the data folder beside the app, and the updater keeping the marker). No UI for it.
+- **9**: see below.
+- **10**: Convert and Search **stay behind their hidden phrases** once built. Do not add them to `_FUNCTIONAL_SECRET_BITS` as "normal" features; they become functional for people who have unlocked them, exactly as Music works today.
+- **11**: approved: the 7 new rows go in a new Settings sidebar section, not in General.
+
+### Question 9, decided behaviour pending the owner's yes
+Verified: a batch from one device is one receive session holding every file (`nearby/server.py:27-39`). Each file is moved to its final place as soon as it arrives (`nearby/server.py:58, 417-418`). Turning Receive off today calls `cancel_session()` (`transfer_controller.py:198-201`), which stops the whole batch: files already finished are kept, the one in progress and the rest are dropped. New batches are refused while `accepting` is false (`nearby/server.py:276`).
+Recommendation: on leaving the Transfer page, set `accepting = False` at once (no new batches), let the batch already coming in finish **all** its files, then turn Receive off. Home shows "Receiving 3 of 12" while it finishes. Pressing Receive off by hand still cancels at once, as today.
 
 ### Original questions
 
