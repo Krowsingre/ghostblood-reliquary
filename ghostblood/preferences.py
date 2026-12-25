@@ -769,6 +769,7 @@ class PreferencesPage(ScrollSidebarPage):
         cache_status_callback: Callable[[], tuple[int, int]] | None = None,
         motion_callback: Callable[[bool], None] | None = None,
         close_callback: Callable[[], None] | None = None,
+        sign_ins_callback: Callable[[], list[str]] | None = None,
     ) -> None:
         super().__init__(with_sidebar=False)
         self.setProperty("preferencesPage", True)
@@ -782,6 +783,7 @@ class PreferencesPage(ScrollSidebarPage):
         self.custom_redownload_callback = custom_redownload_callback or (lambda _record: None)
         self.cache_status_callback = cache_status_callback or (lambda: (0, 0))
         self.motion_callback = motion_callback or (lambda _enabled: None)
+        self.sign_ins_callback = sign_ins_callback or (lambda: [])
         self._unlock_mask = 0
         self._functional_secret_bits: tuple[int, ...] = (MUSIC_UNLOCK_BIT,)
         self._invalid_url_active = False
@@ -1013,6 +1015,17 @@ class PreferencesPage(ScrollSidebarPage):
             self.maintenance_container,
         )
         self.cache_maintenance.button.clicked.connect(self._request_cache_clear)
+        # Sign-ins are memory only; this row shows which sites have one this
+        # run and forgets them all at once (no confirmation, decided 25 Dec).
+        self.sign_ins_maintenance = MinimalActionRow(
+            "Sign-ins",
+            "None this session",
+            "Clear Sign-ins",
+            self.maintenance_container,
+        )
+        self.sign_ins_maintenance.button.clicked.connect(
+            lambda: self.history_action("clear_sign_ins")
+        )
         self.diagnostics_maintenance = MinimalActionRow(
             "Diagnostics Bundle",
             "Save the message log, startup report and tool versions in one zip for support. No cookies or passwords are included.",
@@ -1264,6 +1277,7 @@ class PreferencesPage(ScrollSidebarPage):
         self.show_guide_info_panel("whats_new")
 
         self.refresh_cache_status()
+        self.refresh_sign_ins_status()
         self.show_section("general")
 
     def begin_edit_session(self) -> None:
@@ -1415,6 +1429,32 @@ class PreferencesPage(ScrollSidebarPage):
                 "No Ghostblood temporary files or cached data are present."
             )
             self.cache_maintenance.button.setEnabled(False)
+
+    @staticmethod
+    def sign_ins_summary(sites: list[str]) -> str:
+        if not sites:
+            return "None this session"
+        count = len(sites)
+        shown = ", ".join(sites[:3])
+        noun = "site" if count == 1 else "sites"
+        more = f" and {count - 3} more" if count > 3 else ""
+        return f"{count} {noun} this session: {shown}{more}"
+
+    def refresh_sign_ins_status(self) -> None:
+        try:
+            sites = list(self.sign_ins_callback() or [])
+        except Exception:
+            sites = []
+        self.sign_ins_maintenance.description.setText(self.sign_ins_summary(sites))
+        self.sign_ins_maintenance.button.setEnabled(bool(sites))
+
+    def show_sign_ins_cleared(self, downloads_running: bool = False) -> None:
+        self.sign_ins_maintenance.description.setText(
+            "Cleared; downloads already running keep their access until they finish."
+            if downloads_running
+            else "Cleared"
+        )
+        self.sign_ins_maintenance.button.setEnabled(False)
 
     def set_tool_status(self, rows: list[dict]) -> None:
         """Show which tools are installed and offer Install for the missing ones."""
@@ -1634,6 +1674,7 @@ class PreferencesPage(ScrollSidebarPage):
             self.refresh_history()
         elif section_id == "maintenance":
             self.refresh_cache_status()
+            self.refresh_sign_ins_status()
 
         self.scroll.verticalScrollBar().setValue(0)
         self.apply_scale(self.scale_factor)
@@ -2057,7 +2098,7 @@ class PreferencesPage(ScrollSidebarPage):
         content_heights = {
             "general": general_content_height,
             "downloads": self.BODY_HEIGHT,
-            "maintenance": 580,
+            "maintenance": 660,
             "info": self.BODY_HEIGHT,
         }
         content_height = content_heights[self.active_section]
@@ -2095,7 +2136,7 @@ class PreferencesPage(ScrollSidebarPage):
             )
         )
         self.maintenance_container.setGeometry(
-            scaled_rect(scale, self.COLUMN_LEFT - SCROLL_LEFT, 18, column_width, 540)
+            scaled_rect(scale, self.COLUMN_LEFT - SCROLL_LEFT, 18, column_width, 620)
         )
         self.behavior_container.hide()
         self.history_container.setGeometry(
@@ -2143,14 +2184,16 @@ class PreferencesPage(ScrollSidebarPage):
         # Maintenance actions.
         self.history_maintenance.setGeometry(scaled_rect(scale, 0, 12, column_width, 70))
         self.cache_maintenance.setGeometry(scaled_rect(scale, 0, 91, column_width, 70))
-        self.diagnostics_maintenance.setGeometry(scaled_rect(scale, 0, 170, column_width, 70))
-        self.tools_heading.setGeometry(scaled_rect(scale, 0, 254, 150, 20))
+        self.sign_ins_maintenance.setGeometry(scaled_rect(scale, 0, 170, column_width, 70))
+        self.diagnostics_maintenance.setGeometry(scaled_rect(scale, 0, 249, column_width, 70))
+        self.tools_heading.setGeometry(scaled_rect(scale, 0, 333, 150, 20))
         self.tools_heading.set_visual_scale(scale)
         for index, row in enumerate(self.tool_rows.values()):
-            row.setGeometry(scaled_rect(scale, 0, 280 + index * 66, column_width, 62))
+            row.setGeometry(scaled_rect(scale, 0, 359 + index * 66, column_width, 62))
             row.set_visual_scale(scale)
         self.history_maintenance.set_visual_scale(scale)
         self.cache_maintenance.set_visual_scale(scale)
+        self.sign_ins_maintenance.set_visual_scale(scale)
         self.diagnostics_maintenance.set_visual_scale(scale)
 
         # Downloads history toolbar.
@@ -2250,7 +2293,10 @@ class PreferencesPage(ScrollSidebarPage):
 
     def _titled_rows(self) -> list[QWidget]:
         rows: list[QWidget] = list(self.general_rows)
-        rows += [self.history_maintenance, self.cache_maintenance, self.diagnostics_maintenance]
+        rows += [
+            self.history_maintenance, self.cache_maintenance,
+            self.sign_ins_maintenance, self.diagnostics_maintenance,
+        ]
         rows += list(self.tool_rows.values())
         return rows
 

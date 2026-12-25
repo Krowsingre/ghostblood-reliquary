@@ -1,5 +1,8 @@
 """A hidden Edge/Chrome the app can drive through the DevTools protocol.
 
+DevTools runs over the browser's own pipes (``--remote-debugging-pipe``), not a
+local network port, so no other program can attach to it.
+
 Used for sign-in and for pages that only show their media after running
 JavaScript. Nothing is bundled: it borrows the Edge or Chrome already on the
 computer, with a throwaway profile folder that is deleted when it closes, so
@@ -7,19 +10,16 @@ the user's own history, cookies and logins are never touched.
 """
 from __future__ import annotations
 
-import base64
 import json
 import os
+import queue
 import shutil
 import signal
-import socket
-import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -36,127 +36,198 @@ class CDPError(RuntimeError):
 # Finding a browser
 # --------------------------------------------------------------------------
 
-def find_browser() -> str | None:
+# Browsers that can be driven over DevTools for "Type my details", in the order
+# tried when the person has not picked one. Opera is left out: its opera.exe is
+# a launcher that starts the real browser as another process, so the DevTools
+# pipe never reaches it.
+TYPING_BROWSERS = ("edge", "chrome", "brave", "vivaldi", "chromium")
+
+# Where each browser installs on Windows, relative to Program Files (x86),
+# Program Files and the per-user LocalAppData folder.
+WINDOWS_BROWSER_PATHS: dict[str, tuple[str, ...]] = {
+    "edge": ("Microsoft/Edge/Application/msedge.exe",),
+    "chrome": ("Google/Chrome/Application/chrome.exe",),
+    "firefox": ("Mozilla Firefox/firefox.exe",),
+    "brave": ("BraveSoftware/Brave-Browser/Application/brave.exe",),
+    "vivaldi": ("Vivaldi/Application/vivaldi.exe",),
+    "opera": ("Opera/opera.exe", "Programs/Opera/opera.exe"),
+    "chromium": ("Chromium/Application/chrome.exe",),
+}
+
+_MAC_BROWSERS = {
+    "edge": "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    "chrome": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "chromium": "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    "brave": "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+    "vivaldi": "/Applications/Vivaldi.app/Contents/MacOS/Vivaldi",
+}
+_LINUX_BROWSERS = {
+    "edge": ("microsoft-edge",),
+    "chrome": ("google-chrome",),
+    "chromium": ("chromium", "chromium-browser"),
+    "brave": ("brave-browser",),
+    "vivaldi": ("vivaldi",),
+}
+
+
+def windows_browser_roots() -> list[Path]:
+    return [
+        Path(base) for base in (
+            os.environ.get(variable, "") for variable in ("ProgramFiles(x86)", "ProgramFiles", "LocalAppData")
+        ) if base
+    ]
+
+
+def windows_browser_path(name: str, roots: list[Path] | None = None) -> str | None:
+    """The installed executable of ``name`` on Windows, or None."""
+    for root in windows_browser_roots() if roots is None else roots:
+        for relative in WINDOWS_BROWSER_PATHS.get(name, ()):
+            candidate = root / relative
+            if candidate.is_file():
+                return str(candidate)
+    return None
+
+
+def _browser_candidates(name: str) -> list[str]:
+    if sys.platform == "win32":
+        found = windows_browser_path(name)
+        return [found] if found else []
+    if sys.platform == "darwin":
+        path = _MAC_BROWSERS.get(name)
+        return [path] if path else []
+    candidates = [found for found in (shutil.which(p) for p in _LINUX_BROWSERS.get(name, ())) if found]
+    if name == "chromium":
+        root = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "")
+        if root:
+            candidates += [str(p) for p in sorted(Path(root).glob("chromium-*/chrome-linux*/chrome"))]
+    return candidates
+
+
+def find_browser(preferred: str = "") -> str | None:
+    """A Chromium-based browser for the hidden browser.
+
+    ``preferred`` is the browser the person picked in the sign-in card; it is
+    used when it can be driven and is installed, otherwise the usual order.
+    """
     override = os.environ.get("GHOSTBLOOD_BROWSER", "").strip()
     if override and Path(override).is_file():
         return override
-    candidates: list[str] = []
-    if sys.platform == "win32":
-        for variable in ("ProgramFiles(x86)", "ProgramFiles", "LocalAppData"):
-            base = os.environ.get(variable)
-            if not base:
-                continue
-            candidates.append(str(Path(base) / "Microsoft" / "Edge" / "Application" / "msedge.exe"))
-            candidates.append(str(Path(base) / "Google" / "Chrome" / "Application" / "chrome.exe"))
-            candidates.append(str(Path(base) / "BraveSoftware" / "Brave-Browser" / "Application" / "brave.exe"))
-            candidates.append(str(Path(base) / "Vivaldi" / "Application" / "vivaldi.exe"))
-    elif sys.platform == "darwin":
-        candidates += [
-            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-            "/Applications/Chromium.app/Contents/MacOS/Chromium",
-            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-            "/Applications/Vivaldi.app/Contents/MacOS/Vivaldi",
-        ]
-    else:
-        for name in ("microsoft-edge", "google-chrome", "chromium", "chromium-browser", "brave-browser", "vivaldi"):
-            found = shutil.which(name)
-            if found:
-                candidates.append(found)
-        root = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "")
-        if root:
-            candidates += [str(p) for p in sorted(Path(root).glob("chromium-*/chrome-linux/chrome"))]
-    for candidate in candidates:
-        if candidate and Path(candidate).is_file():
-            return candidate
+    order = list(TYPING_BROWSERS)
+    choice = str(preferred or "").strip().lower()
+    if choice in order:
+        order.remove(choice)
+        order.insert(0, choice)
+    for name in order:
+        for candidate in _browser_candidates(name):
+            if candidate and Path(candidate).is_file():
+                return candidate
     return None
 
 
 # --------------------------------------------------------------------------
-# A very small WebSocket client (text frames only), enough for DevTools
+# DevTools over the browser's own pipes (no network port)
 # --------------------------------------------------------------------------
 
-class _WebSocket:
-    def __init__(self, host: str, port: int, path: str, timeout: float = 10.0) -> None:
-        self._sock = socket.create_connection((host, port), timeout=timeout)
-        key = base64.b64encode(os.urandom(16)).decode("ascii")
-        request = (
-            f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\n"
-            f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
-            "Sec-WebSocket-Version: 13\r\n\r\n"
-        )
-        self._sock.sendall(request.encode("ascii"))
-        response = b""
-        while b"\r\n\r\n" not in response:
-            chunk = self._sock.recv(4096)
-            if not chunk:
-                raise CDPError("The browser closed the debugging connection.")
-            response += chunk
-        header, _, rest = response.partition(b"\r\n\r\n")
-        if b" 101 " not in header.split(b"\r\n", 1)[0] + b" ":
-            raise CDPError("The browser refused the debugging connection.")
-        self._buffer = rest
+class _PipeTransport:
+    """DevTools messages over two pipes, each message ended by a NUL byte.
+
+    ``--remote-debugging-pipe`` makes the browser read commands from one pipe
+    and write answers to another instead of opening a local TCP port, so no
+    other program on the computer can connect while a password is typed.
+    """
+
+    def __init__(self, read_fd: int, write_fd: int) -> None:
+        self._read_fd = read_fd
+        self._write_fd = write_fd
+        self._messages: "queue.Queue[str | None]" = queue.Queue()
         self._send_lock = threading.Lock()
+        self._closed = False
+        self._reader = threading.Thread(target=self._read_loop, name="devtools-pipe", daemon=True)
+        self._reader.start()
 
-    def _read(self, count: int) -> bytes:
-        while len(self._buffer) < count:
-            chunk = self._sock.recv(65536)
-            if not chunk:
-                raise CDPError("The browser closed the debugging connection.")
-            self._buffer += chunk
-        data, self._buffer = self._buffer[:count], self._buffer[count:]
-        return data
-
-    def send_text(self, text: str) -> None:
-        payload = text.encode("utf-8")
-        header = bytearray([0x81])
-        length = len(payload)
-        if length < 126:
-            header.append(0x80 | length)
-        elif length < 65536:
-            header.append(0x80 | 126)
-            header += struct.pack(">H", length)
-        else:
-            header.append(0x80 | 127)
-            header += struct.pack(">Q", length)
-        mask = os.urandom(4)
-        masked = bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload))
-        with self._send_lock:
-            self._sock.sendall(bytes(header) + mask + masked)
-
-    def recv_text(self, timeout: float) -> str | None:
-        """Return the next text message, or None if nothing arrives in time."""
-        self._sock.settimeout(timeout)
-        message = b""
+    def _read_loop(self) -> None:
+        pending = b""
         try:
             while True:
-                first, second = self._read(2)
-                opcode = first & 0x0F
-                length = second & 0x7F
-                if length == 126:
-                    length = struct.unpack(">H", self._read(2))[0]
-                elif length == 127:
-                    length = struct.unpack(">Q", self._read(8))[0]
-                payload = self._read(length)
-                if opcode == 0x9:  # ping
-                    with self._send_lock:
-                        self._sock.sendall(bytes([0x8A, 0x80]) + os.urandom(4))
-                    continue
-                if opcode == 0x8:
-                    raise CDPError("The browser closed the debugging connection.")
-                message += payload
-                if first & 0x80:
-                    return message.decode("utf-8", "replace")
-        except socket.timeout:
-            if message:
-                raise CDPError("The browser sent a partial message.")
-            return None
-
-    def close(self) -> None:
-        try:
-            self._sock.close()
+                chunk = os.read(self._read_fd, 65536)
+                if not chunk:
+                    break
+                pending += chunk
+                while b"\0" in pending:
+                    message, _, pending = pending.partition(b"\0")
+                    self._messages.put(message.decode("utf-8", "replace"))
         except OSError:
             pass
+        finally:
+            self._messages.put(None)
+
+    def send_text(self, text: str) -> None:
+        data = text.encode("utf-8") + b"\0"
+        with self._send_lock:
+            if self._closed:
+                raise CDPError("The browser is not running.")
+            view = memoryview(data)
+            try:
+                while view:
+                    written = os.write(self._write_fd, view)
+                    view = view[written:]
+            except OSError as exc:
+                raise CDPError("The browser closed the debugging connection.") from exc
+
+    def recv_text(self, timeout: float) -> str | None:
+        try:
+            message = self._messages.get(timeout=max(0.0, timeout))
+        except queue.Empty:
+            return None
+        if message is None:
+            self._messages.put(None)  # stay closed for later reads
+            raise CDPError("The browser closed the debugging connection.")
+        return message
+
+    def close(self) -> None:
+        with self._send_lock:
+            if self._closed:
+                return
+            self._closed = True
+        for fd in (self._write_fd, self._read_fd):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _pipe_launch(args: list[str], kwargs: dict[str, Any]) -> tuple[list[str], dict[str, Any], tuple[int, int], tuple[int, int]]:
+    """Command line and Popen options that hand the browser its two pipes.
+
+    Returns (args, kwargs, (our_read, our_write), (child_read, child_write)).
+    The child's ends must be closed by the caller once the browser started.
+    """
+    to_browser_read, to_browser_write = os.pipe()
+    from_browser_read, from_browser_write = os.pipe()
+    ours = (from_browser_read, to_browser_write)
+    childs = (to_browser_read, from_browser_write)
+    kwargs = dict(kwargs)
+    if sys.platform == "win32":
+        import msvcrt
+
+        read_handle = msvcrt.get_osfhandle(to_browser_read)
+        write_handle = msvcrt.get_osfhandle(from_browser_write)
+        os.set_handle_inheritable(read_handle, True)
+        os.set_handle_inheritable(write_handle, True)
+        startupinfo = subprocess.STARTUPINFO()
+        # Only these two handles (and the standard ones) reach the browser.
+        startupinfo.lpAttributeList = {"handle_list": [read_handle, write_handle]}
+        kwargs["startupinfo"] = startupinfo
+        kwargs["close_fds"] = True
+        args = [*args, "--remote-debugging-pipe", f"--remote-debugging-io-pipes={read_handle},{write_handle}"]
+    else:
+        # Chromium reads commands on fd 3 and writes answers on fd 4.
+        kwargs["pass_fds"] = childs
+        args = [
+            "/bin/sh", "-c", f'exec "$@" 3<&{to_browser_read} 4>&{from_browser_write}', "sh",
+            *args, "--remote-debugging-pipe",
+        ]
+    return args, kwargs, ours, childs
 
 
 # --------------------------------------------------------------------------
@@ -172,7 +243,8 @@ class HiddenBrowser:
         self.language = language
         self._process: subprocess.Popen | None = None
         self._profile: Path | None = None
-        self._ws: _WebSocket | None = None
+        self._ws: _PipeTransport | None = None
+        self._session = ""
         self._next_id = 0
         self._events: list[dict[str, Any]] = []
 
@@ -184,7 +256,6 @@ class HiddenBrowser:
         args = [
             self.executable,
             "--headless=new",
-            "--remote-debugging-port=0",
             f"--user-data-dir={self._profile}",
             "--no-first-run",
             "--no-default-browser-check",
@@ -196,7 +267,6 @@ class HiddenBrowser:
             "--disable-gpu",
             "--window-size=1280,900",
             f"--lang={self.language}",
-            "about:blank",
         ]
         if os.environ.get("GHOSTBLOOD_BROWSER_NO_SANDBOX") == "1":
             args.append("--no-sandbox")
@@ -206,15 +276,27 @@ class HiddenBrowser:
             kwargs["creationflags"] = 0x08000000 | 0x00000200  # no window, new group
         else:
             kwargs["start_new_session"] = True
+        # 4.3: DevTools over pipes, never a local port another program could use.
+        args, kwargs, ours, childs = _pipe_launch(args, kwargs)
+        args.append("about:blank")
         try:
             self._process = subprocess.Popen(args, **kwargs)
         except OSError as exc:
+            for fd in (*ours, *childs):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             self.close()
             raise BrowserUnavailable(f"The browser could not be started: {exc}") from exc
+        for fd in childs:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self._ws = _PipeTransport(*ours)
         try:
-            port = self._wait_for_port()
-            target = self._page_target(port)
-            self._ws = _WebSocket("127.0.0.1", port, target)
+            self._session = self._attach_to_page()
             self.call("Page.enable")
             self.call("Runtime.enable")
             version = self.call("Browser.getVersion")
@@ -229,33 +311,28 @@ class HiddenBrowser:
             raise
         return self
 
-    def _wait_for_port(self) -> int:
-        assert self._profile is not None and self._process is not None
-        marker = self._profile / "DevToolsActivePort"
+    def _attach_to_page(self) -> str:
+        """Attach to the browser's first page and return its session id."""
         deadline = time.monotonic() + 20.0
         while time.monotonic() < deadline:
-            if self._process.poll() is not None:
+            if self._process is not None and self._process.poll() is not None:
                 raise BrowserUnavailable("The browser stopped before it was ready.")
             try:
-                lines = marker.read_text(encoding="utf-8").splitlines()
-                if lines and lines[0].strip().isdigit():
-                    return int(lines[0].strip())
-            except OSError:
-                pass
-            time.sleep(0.1)
-        raise BrowserUnavailable("The browser did not become ready in time.")
-
-    @staticmethod
-    def _page_target(port: int) -> str:
-        deadline = time.monotonic() + 10.0
-        while time.monotonic() < deadline:
-            try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=3) as r:
-                    for item in json.load(r):
-                        if item.get("type") == "page" and item.get("webSocketDebuggerUrl"):
-                            return "/" + item["webSocketDebuggerUrl"].split("/", 3)[3]
-            except Exception:
-                pass
+                targets = self.call("Target.getTargets", timeout=max(1.0, deadline - time.monotonic()))
+            except CDPError as exc:
+                if self._process is not None and self._process.poll() is not None:
+                    raise BrowserUnavailable("The browser stopped before it was ready.") from exc
+                if "in time" in str(exc):
+                    raise BrowserUnavailable("The browser did not become ready in time.") from exc
+                raise
+            for info in targets.get("targetInfos", []):
+                if info.get("type") == "page" and info.get("targetId"):
+                    attached = self.call(
+                        "Target.attachToTarget", {"targetId": info["targetId"], "flatten": True}
+                    )
+                    session = str(attached.get("sessionId", ""))
+                    if session:
+                        return session
             time.sleep(0.15)
         raise BrowserUnavailable("The browser did not open a page.")
 
@@ -263,6 +340,7 @@ class HiddenBrowser:
         if self._ws is not None:
             self._ws.close()
             self._ws = None
+        self._session = ""
         process, self._process = self._process, None
         if process is not None:
             try:
@@ -301,7 +379,10 @@ class HiddenBrowser:
             raise CDPError("The browser is not running.")
         self._next_id += 1
         ident = self._next_id
-        self._ws.send_text(json.dumps({"id": ident, "method": method, "params": params or {}}))
+        message_out: dict[str, Any] = {"id": ident, "method": method, "params": params or {}}
+        if self._session and not method.startswith(("Target.", "Browser.")):
+            message_out["sessionId"] = self._session
+        self._ws.send_text(json.dumps(message_out))
         deadline = time.monotonic() + timeout
         while True:
             remaining = deadline - time.monotonic()

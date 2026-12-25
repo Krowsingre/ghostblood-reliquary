@@ -3830,7 +3830,13 @@ class SignInExtender(QWidget):
     submitted = Signal(str, str)
     code_submitted = Signal(str)
     browser_requested = Signal(str)
+    cookie_file_requested = Signal()
     cancelled = Signal()
+
+    TYPING_UNAVAILABLE_TEXT = (
+        "Typing your details needs Edge or Chrome. "
+        "Use your browser's sign-in or a cookies file instead."
+    )
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -3841,6 +3847,8 @@ class SignInExtender(QWidget):
         self._mode = "form"  # form | busy | code
         self._view = "form"  # which screen "form" means: browser | form
         self._browsers: list[str] = []
+        self._can_type = True
+        self._notice = ""
         self._indicator_parent_y: float | None = None
 
         self.heading = QLabel("Sign in", self)
@@ -3867,6 +3875,20 @@ class SignInExtender(QWidget):
         self.status = QLabel("", self)
         self.status.setObjectName("SignInStatus")
         self.status.setWordWrap(False)
+        self.typing_note = QLabel(self.TYPING_UNAVAILABLE_TEXT, self)
+        self.typing_note.setObjectName("SignInTypingNote")
+        self.typing_note.setWordWrap(True)
+        self.typing_note.hide()
+        # A third, smaller choice under the other two: a cookies.txt file.
+        self.cookie_file_button = QPushButton("Use a cookies file\u2026", self)
+        self.cookie_file_button.setObjectName("SignInCookieFile")
+        self.cookie_file_button.setFlat(True)
+        self.cookie_file_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.cookie_file_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.cookie_file_button.setToolTip(
+            "Export cookies for this site only, and delete the file when you're done."
+        )
+        self.cookie_file_button.clicked.connect(self._request_cookie_file)
 
         self.sign_in_button = GhostbloodStoneButton(GhostbloodStoneButton.PRIMARY, "Sign in", self)
         self.browser_button = GhostbloodStoneButton(
@@ -3888,9 +3910,16 @@ class SignInExtender(QWidget):
 
     # -- state ---------------------------------------------------------
     def configure(
-        self, host: str, message: str = "", browsers: Sequence[str] = (), default: str = ""
+        self,
+        host: str,
+        message: str = "",
+        browsers: Sequence[str] = (),
+        default: str = "",
+        can_type: bool = True,
     ) -> None:
         self._mode = "form"
+        self._notice = ""
+        self._can_type = bool(can_type)
         self._browsers = [str(b) for b in browsers]
         self.browser_combo.blockSignals(True)
         self.browser_combo.clear()
@@ -3899,11 +3928,14 @@ class SignInExtender(QWidget):
         if default in self._browsers:
             self.browser_combo.setCurrentIndex(self._browsers.index(default))
         self.browser_combo.blockSignals(False)
-        self._view = "browser" if self._browsers else "form"
+        # 5a: without a browser that can be driven, never offer to type details.
+        self._view = "browser" if (self._browsers or not self._can_type) else "form"
         self.heading.setText(f"Sign in to {host}")
-        self._browser_message = (
-            message
-            or "Ghostblood can use the sign-in you already have in your browser. "
+        self._browser_message = message or (
+            "Ghostblood can use the sign-in you already have in your browser. "
+            "Nothing is copied or stored."
+            if self._browsers
+            else "Ghostblood can use a cookies file exported from your browser. "
             "Nothing is copied or stored."
         )
         self._form_message = (
@@ -3924,8 +3956,26 @@ class SignInExtender(QWidget):
     def selected_browser(self) -> str:
         return str(self.browser_combo.currentData() or "")
 
+    def can_type(self) -> bool:
+        return self._can_type
+
+    def _request_cookie_file(self, _checked: bool = False) -> None:
+        if self._mode != "form":
+            return
+        self.status.clear()
+        self.cookie_file_requested.emit()
+
+    def show_loaded(self, text: str) -> None:
+        """A short success notice in place of the card's message, then busy."""
+        self._mode = "busy"
+        self._notice = str(text)
+        self.status.clear()
+        self._sync_mode()
+
     def _toggle_view(self, _checked: bool = False) -> None:
         if self._mode != "form":
+            return
+        if self._view == "browser" and not self._can_type:
             return
         self._view = "form" if self._view == "browser" else "browser"
         self.status.clear()
@@ -3934,6 +3984,7 @@ class SignInExtender(QWidget):
 
     def show_error(self, text: str) -> None:
         self._mode = "form"
+        self._notice = ""
         self.status.setStyleSheet("color: #E2827E; background: transparent;")
         self.status.setText(str(text))
         self.status.setToolTip(str(text))
@@ -4002,26 +4053,46 @@ class SignInExtender(QWidget):
         self.user_edit.setVisible(form)
         self.password_edit.setVisible(form)
         self.code_edit.setVisible(code)
-        self.browser_combo.setVisible(browser)
-        self.note.setVisible(browser)
-        self.message.setText(self._browser_message if self._view == "browser" else self._form_message)
-        self.sign_in_button.setVisible(form or code or browser)
+        has_browsers = bool(self._browsers)
+        self.browser_combo.setVisible(browser and has_browsers)
+        self.note.setVisible(browser and has_browsers)
+        self.typing_note.setVisible(browser and not self._can_type)
+        self.cookie_file_button.setVisible(browser or form)
+        if self._notice:
+            self.message.setText(self._notice)
+        else:
+            self.message.setText(self._browser_message if self._view == "browser" else self._form_message)
+        self.sign_in_button.setVisible(form or code or (browser and has_browsers))
         if browser:
             self.sign_in_button.setText(f"Use {self.browser_combo.currentText()}")
         else:
             self.sign_in_button.setText("Send code" if code else "Sign in")
-        self.browser_button.setVisible((form or browser) and (bool(self._browsers) or browser))
+        self.browser_button.setVisible(
+            (form and has_browsers) or (browser and self._can_type)
+        )
         self.browser_button.setText(
             "Type my details instead" if browser else "Use my browser's sign-in"
         )
         self.cancel_button.setVisible(True)
         self.user_edit.setEnabled(not busy)
         self.password_edit.setEnabled(not busy)
+        self.cookie_file_button.setEnabled(not busy)
         self._sync_enabled()
         self.apply_scale(self._scale)
 
+    # Room for the "Use a cookies file…" line and the 5a typing note.
+    COOKIE_LINE_HEIGHT = 24
+    TYPING_NOTE_HEIGHT = 30
+
     def preferred_height(self) -> int:
-        return 290 if (self._view == "browser" and self._mode != "code") else 236
+        if self._mode == "code":
+            return 236
+        if self._view == "browser":
+            height = (290 if self._browsers else 196) + self.COOKIE_LINE_HEIGHT
+            if not self._can_type:
+                height += self.TYPING_NOTE_HEIGHT
+            return height
+        return 236 + self.COOKIE_LINE_HEIGHT
 
     def set_indicator_anchor_y(self, parent_y: float | int) -> None:
         self._indicator_parent_y = float(parent_y)
@@ -4035,7 +4106,7 @@ class SignInExtender(QWidget):
 
     def focus_first(self) -> None:
         if self._mode == "form" and self._view == "browser":
-            target = self.browser_combo
+            target = self.browser_combo if self._browsers else self.cookie_file_button
         else:
             target = self.user_edit if self._mode == "form" else self.code_edit
         target.setFocus(Qt.FocusReason.OtherFocusReason)
@@ -4072,6 +4143,18 @@ class SignInExtender(QWidget):
             f"font-size: {max(8, small_px - 1)}px;"
         )
         self.note.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.typing_note.setStyleSheet(
+            "color: #D8D0CA; background: transparent; font-family: Georgia; "
+            f"font-size: {max(8, small_px - 1)}px;"
+        )
+        self.typing_note.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.cookie_file_button.setStyleSheet(
+            "QPushButton { color: #E7C9B8; background: transparent; border: none; "
+            f"font-family: Georgia; font-size: {small_px}px; text-decoration: underline; padding: 0; }}"
+            "QPushButton:hover { color: #FFF8F2; }"
+            "QPushButton:focus { color: #FFF8F2; }"
+            "QPushButton:disabled { color: #8E8580; }"
+        )
         self.heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.message.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
@@ -4119,7 +4202,20 @@ class SignInExtender(QWidget):
         button_h = max(28, round(34 * s))
         button_y = self.height() - margin - button_h
         status_h = max(14, round(16 * s))
-        self.status.setGeometry(content_x, button_y - status_h - max(3, round(5 * s)), content_w, status_h)
+        status_y = button_y - status_h - max(3, round(5 * s))
+        self.status.setGeometry(content_x, status_y, content_w, status_h)
+        link_h = max(16, round(20 * s))
+        link_y = status_y - link_h - max(2, round(3 * s))
+        link_font = QFont("Georgia")
+        link_font.setPixelSize(small_px)
+        link_w = min(content_w, QFontMetrics(link_font).horizontalAdvance(
+            self.cookie_file_button.text()) + max(12, round(16 * s)))
+        self.cookie_file_button.setGeometry(content_x + (content_w - link_w) // 2, link_y, link_w, link_h)
+        typing_h = max(22, round(28 * s))
+        self.typing_note.setGeometry(content_x, link_y - typing_h - max(1, round(2 * s)), content_w, typing_h)
+        if not self._browsers:
+            # No browser list: the typing note sits right under the message.
+            self.typing_note.move(content_x, first_y)
         for button in (self.sign_in_button, self.browser_button, self.cancel_button):
             button.set_visual_scale(s)
         buttons = [b for b in (self.sign_in_button, self.browser_button, self.cancel_button) if not b.isHidden()]
@@ -4621,6 +4717,7 @@ class HomePage(QWidget):
     sign_in_submitted = Signal(str, str)
     sign_in_code_submitted = Signal(str)
     sign_in_browser_requested = Signal(str)
+    sign_in_cookie_file_requested = Signal()
     parallel_row_action = Signal(int, str)
     mode_changed = Signal(str)
     modes_changed = Signal(tuple)
@@ -4793,6 +4890,7 @@ class HomePage(QWidget):
         self.sign_in.submitted.connect(self.sign_in_submitted)
         self.sign_in.code_submitted.connect(self.sign_in_code_submitted)
         self.sign_in.browser_requested.connect(self.sign_in_browser_requested)
+        self.sign_in.cookie_file_requested.connect(self.sign_in_cookie_file_requested)
         self.sign_in.cancelled.connect(self.sign_in_cancelled)
         self.sign_in.hide()
         self.parallel_card = ParallelDownloadsExtender(self)
@@ -5780,11 +5878,16 @@ class HomePage(QWidget):
         return self.sign_in if self._signin_mode else self.download_complete
 
     def show_sign_in(
-        self, host: str, message: str = "", browsers: Sequence[str] = (), default: str = ""
+        self,
+        host: str,
+        message: str = "",
+        browsers: Sequence[str] = (),
+        default: str = "",
+        can_type: bool = True,
     ) -> None:
         """Turn the function bar into the sign-in card."""
         self._signin_mode = True
-        self.sign_in.configure(host, message, browsers, default)
+        self.sign_in.configure(host, message, browsers, default, can_type)
         self._open_completion_surface()
         self.sign_in.focus_first()
 

@@ -16,7 +16,7 @@ from enum import Enum
 from typing import Any, Callable
 from urllib.parse import urlparse
 
-from .hidden_browser import BrowserUnavailable, CDPError, HiddenBrowser
+from .hidden_browser import BrowserUnavailable, CDPError, HiddenBrowser, find_browser
 
 
 class StepKind(str, Enum):
@@ -385,9 +385,14 @@ def run_login(
     login: SiteLogin | None = None,
     approval_seconds: float = 150.0,
     human: bool = True,
+    browser: str = "",
 ) -> LoginResult:
-    """Drive a whole sign-in. ``ask_code`` is called when a code is needed."""
-    login = login or SiteLogin(human=human)
+    """Drive a whole sign-in. ``ask_code`` is called when a code is needed.
+
+    ``browser`` is the browser picked in the sign-in card; the hidden browser
+    uses it when it is Chromium-based and installed.
+    """
+    login = login or SiteLogin(HiddenBrowser(find_browser(browser)), human=human)
     try:
         try:
             on_status("Opening the sign-in page")
@@ -504,27 +509,17 @@ def default_browser() -> str:
 
 def installed_cookie_browsers() -> list[str]:
     """Browsers whose existing sign-in yt-dlp can read; the default one comes first."""
-    import os
     import shutil
     import sys
-    from pathlib import Path
 
     found: list[str] = []
 
-    def exists(*paths: str) -> bool:
-        return any(path and Path(path).is_file() for path in paths)
-
     if sys.platform == "win32":
-        roots = [os.environ.get(v, "") for v in ("ProgramFiles(x86)", "ProgramFiles", "LocalAppData")]
-        for name, relative in (
-            ("edge", "Microsoft/Edge/Application/msedge.exe"),
-            ("chrome", "Google/Chrome/Application/chrome.exe"),
-            ("firefox", "Mozilla Firefox/firefox.exe"),
-            ("brave", "BraveSoftware/Brave-Browser/Application/brave.exe"),
-            ("vivaldi", "Vivaldi/Application/vivaldi.exe"),
-            ("opera", "Opera/opera.exe"),
-        ):
-            if exists(*[str(Path(r) / relative) for r in roots if r]):
+        from .hidden_browser import windows_browser_path
+
+        # Opera usually installs per user under LocalAppData\Programs\Opera.
+        for name in ("edge", "chrome", "firefox", "brave", "vivaldi", "opera", "chromium"):
+            if windows_browser_path(name):
                 found.append(name)
     else:
         for program, name in _DESKTOP_BROWSERS:

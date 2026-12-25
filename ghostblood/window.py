@@ -361,6 +361,7 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
                 self._cache_status,
                 self.set_background_motion,
                 self.show_home,
+                self.site_session_store.signed_in_sites,
             ),
             "preview": PreviewPage(),
             "player": MediaPlayerPage(
@@ -399,6 +400,7 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         home_page.sign_in_submitted.connect(self._sign_in_submitted)  # type: ignore[attr-defined]
         home_page.sign_in_code_submitted.connect(self._sign_in_code_submitted)  # type: ignore[attr-defined]
         home_page.sign_in_browser_requested.connect(self._sign_in_use_browser)  # type: ignore[attr-defined]
+        home_page.sign_in_cookie_file_requested.connect(self._sign_in_choose_cookie_file)  # type: ignore[attr-defined]
         home_page.parallel_row_action.connect(self._parallel_row_action)  # type: ignore[attr-defined]
         home_page.parallel_cancel_all.connect(self._parallel_cancel_all)  # type: ignore[attr-defined]
         self._connect_transfer(home_page)
