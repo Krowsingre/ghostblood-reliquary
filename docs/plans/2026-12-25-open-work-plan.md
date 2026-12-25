@@ -279,7 +279,7 @@ That page uses the extra room when the window grows, nothing overlaps or is cut 
 ## G. Open questions for you
 
 1. **Text size**: DECIDED, add a text-size setting (see D).
-2. **Maximize**: with auto-hide on, does the taskbar come up when Ghostblood is maximized today?
+2. **Maximize**: DEFERRED by embre (25 Dec). The CI auto-hide check in B can still be added; the 1 px fix waits for an answer.
 3. **First-run "tools missing" offer**: DECIDED, stays on Home's card.
 4. **Moving to the installer**: DECIDED, no Install line and no prompt; portable stays a supported version.
 5. **Two copies**: CLOSED, embre reports the extra copy is gone. The uninstaller-loss bug in A.4 still needs fixing.
