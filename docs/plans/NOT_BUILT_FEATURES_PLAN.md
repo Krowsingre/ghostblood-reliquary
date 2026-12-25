@@ -494,9 +494,9 @@ Three switches, all off by default except metadata:
 **Where it fits in the UI**: Settings › Maintenance, two `MinimalActionRow`s, title and button only (the Maintenance rows on main still have descriptions, `preferences.py:1002-1020`; they follow the same rule and get none): **"Export Settings"** › Export, **"Import Settings"** › Import. Portable mode has no UI (inferred; a file switch is the common pattern and avoids a toggle that moves your data).
 
 **Code that changes**
-- `paths.py` `AppPaths.create()`: if `resource_root().parent / "portable.txt"` exists (frozen builds), `app_data = <install parent>/Ghostblood Data`.
+- `paths.py` `AppPaths.create()`: portable if `portable.txt` is beside the exe **or** `<install parent>/Ghostblood Data/portable.txt` exists (frozen builds); then `app_data = <install parent>/Ghostblood Data`. On first portable start, write that second marker into the data folder, so the choice no longer depends on a file inside the install folder.
 - `app.py`: the instance lock and settings path follow `AppPaths` already, so no extra change (verify `claim_instance_and_storage`, `app.py:47`).
-- `app_update.py`: confirm the swap leaves the sibling data folder alone (it should; add a test).
+- `app_update.py`: the swap replaces the whole install folder with the staged one from the release zip, which has no `portable.txt` (verified: `helper_script` moves `install` away and `staging` in). So the updater must also **carry the marker over**: when staging, copy `portable.txt` from the current install into the staged folder before the swap. Together with the marker in the data folder (above), an update can never drop a portable copy back to `%LOCALAPPDATA%`. Also confirm the swap leaves the sibling data folder alone. (Found by the Codex review on this PR.)
 - New `ghostblood/settings_transfer.py`: `export_settings(dest)`, `read_settings_bundle(src)` (validate: version, size limit, only known file names, no path traversal), `apply_settings_bundle()` at next start, with a backup of the current files.
 - `preferences.py`: two Maintenance rows; remove descriptions from the existing Maintenance rows to match the rule (needs your yes; open question 8).
 
@@ -507,13 +507,14 @@ Three switches, all off by default except metadata:
 - Portable on a read-only folder or a CD: fall back to the normal location and show one line at start.
 - Portable copy run on two PCs: the single-instance lock is per data folder, so two PCs at once on a shared drive would fight (inferred; document as unsupported).
 - Moving from installed to portable: no automatic migration; use Export then Import.
+- Updating a portable copy: the release zip has no marker, so without the carry-over step the updated app would quietly use `%LOCALAPPDATA%` and look as if settings and queue were lost. Covered by the two markers above.
 
 **Tests**
 - Export contains only the allowed files; no cookie file, no password, no unlock key.
 - Import rejects traversal and oversize entries.
 - Round trip: export, wipe, import, restart: same settings.
 - Portable flag moves every `AppPaths` folder; nothing is written to `%LOCALAPPDATA%`.
-- The update swap leaves `Ghostblood Data` untouched.
+- The update swap leaves `Ghostblood Data` untouched, the staged folder contains `portable.txt` when the old install had it, and a relaunched (updated) app still picks the portable data folder, not `%LOCALAPPDATA%`.
 
 **Acceptance**: Maintenance › Export Settings saves a file; on another PC, Import Settings and restart: same folder, quality and servers (passwords asked again). Put `portable.txt` next to the exe: Ghostblood keeps everything in `Ghostblood Data` next to its folder, and an update keeps it.
 
