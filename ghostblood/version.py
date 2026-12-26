@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-VERSION_NUMBER = "1.2.12"
+VERSION_NUMBER = "1.2.13"
 PRERELEASE = "alpha"
 
 __version__ = f"{VERSION_NUMBER}-{PRERELEASE}"
