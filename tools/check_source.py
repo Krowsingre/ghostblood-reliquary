@@ -47,6 +47,7 @@ ACTIVE_TEST_FILES = {
     "test_download_pipeline_reliability.py",
     "test_download_queue.py",
     "test_download_setup_refinement.py",
+    "test_sign_ins_audio_format_acceleration.py",
     "test_execution_plan.py",
     "test_function_bar_folder_browser.py",
     "test_gui_runtime.py",

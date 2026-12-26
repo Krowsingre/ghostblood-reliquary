@@ -58,7 +58,8 @@ from PySide6.QtWidgets import (
 from .unlocks import ALL_UNLOCK_BITS, MUSIC_UNLOCK_BIT
 from .profiles import is_probable_url
 from .music import MusicMiniPlayer, QueueMiniBar
-from .future_features import FUTURE_FEATURES, FUTURE_FEATURE_BY_ID
+from .future_features import FUNCTION_BY_ID, FUNCTIONS
+from .audio_extraction import AUDIO_FORMAT_LABELS, AUDIO_FORMATS, normalize_audio_format
 from .version import FOOTER_VERSION
 from .windows_shell_browser import WindowsShellFolderBrowser
 from .download_location import DownloadLocationPlan, safe_output_component
@@ -1858,6 +1859,15 @@ class DownloadQualityBar(QWidget):
         self.preview_button.clicked.connect(self._preview)
         self.preview_button.hide()
 
+        # Audio Format for this download only. Shown only when Quality is
+        # "Ask every time" and the download is audio; preset to the setting.
+        self.audio_format_combo = QComboBox(self)
+        self.audio_format_combo.setObjectName("DownloadStepAudioFormat")
+        self.audio_format_combo.setToolTip("Audio Format for this download only")
+        for key in AUDIO_FORMATS:
+            self.audio_format_combo.addItem(AUDIO_FORMAT_LABELS[key], key)
+        self.audio_format_combo.hide()
+
         self.hide()
 
     def set_preview_available(self, available: bool) -> None:
@@ -1877,7 +1887,14 @@ class DownloadQualityBar(QWidget):
         self.cancel_button.set_textures(dark_path, red_path)
         self.preview_button.set_textures(dark_path, red_path)
 
-    def configure(self, default: str) -> None:
+    def configure(self, default: str, audio_format: str = "") -> None:
+        """``audio_format`` non-empty shows the Audio Format dropdown, preset to it."""
+        if audio_format:
+            value = normalize_audio_format(audio_format)
+            self.audio_format_combo.setCurrentIndex(AUDIO_FORMATS.index(value))
+            self.audio_format_combo.show()
+        else:
+            self.audio_format_combo.hide()
         index = self.quality_combo.findText(default)
         self.quality_combo.setCurrentIndex(index if index >= 0 else len(QUALITY_OPTIONS) - 1)
         self.quality_options_tab.set_current_value(self.quality_combo.currentText())
@@ -1886,6 +1903,12 @@ class DownloadQualityBar(QWidget):
 
     def current_value(self) -> str:
         return self.quality_combo.currentText().strip()
+
+    def selected_audio_format(self) -> str:
+        """The per-download Audio Format, or "" when the dropdown is not shown."""
+        if self.audio_format_combo.isHidden():
+            return ""
+        return normalize_audio_format(self.audio_format_combo.currentData())
 
     def focus_primary_field(self) -> None:
         self.quality_combo.setFocus(Qt.FocusReason.OtherFocusReason)
@@ -1974,6 +1997,26 @@ class DownloadQualityBar(QWidget):
         self.cancel_button.setGeometry(scaled_rect(self._scale, 338, 58, 68, 37))
         self.confirm_button.setGeometry(scaled_rect(self._scale, 414, 58, 88, 37))
         self.preview_button.setGeometry(scaled_rect(self._scale, 262, 58, 68, 37))
+        # Left of the buttons, in the row's free space, so the card keeps its size.
+        self.audio_format_combo.setGeometry(scaled_rect(self._scale, PATH_BAR_X, 62, 128, 29))
+        border = max(1, round(self._scale))
+        radius = max(5, round(7 * self._scale))
+        pad = max(6, round(8 * self._scale))
+        font_px = max(9, round(12 * self._scale))
+        self.audio_format_combo.setStyleSheet(
+            f"""
+            QComboBox {{
+                background: rgba(239, 236, 233, 252); color: #4A4542;
+                border: {border}px solid #985653; border-radius: {radius}px;
+                padding: 0 {pad}px; font-family: Georgia; font-size: {font_px}px;
+            }}
+            QComboBox:focus {{ border-color: #76201F; }}
+            QComboBox QAbstractItemView {{
+                background: #EFECE9; color: #4A4542; selection-background-color: #76201F;
+                selection-color: #FFF8F2; font-family: Georgia; font-size: {font_px}px;
+            }}
+            """
+        )
         self.confirm_button.set_visual_scale(self._scale)
         self.cancel_button.set_visual_scale(self._scale)
         self.preview_button.set_visual_scale(self._scale)
@@ -3830,7 +3873,13 @@ class SignInExtender(QWidget):
     submitted = Signal(str, str)
     code_submitted = Signal(str)
     browser_requested = Signal(str)
+    cookie_file_requested = Signal()
     cancelled = Signal()
+
+    TYPING_UNAVAILABLE_TEXT = (
+        "Typing your details needs Edge or Chrome. "
+        "Use your browser's sign-in or a cookies file instead."
+    )
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -3841,6 +3890,8 @@ class SignInExtender(QWidget):
         self._mode = "form"  # form | busy | code
         self._view = "form"  # which screen "form" means: browser | form
         self._browsers: list[str] = []
+        self._can_type = True
+        self._notice = ""
         self._indicator_parent_y: float | None = None
 
         self.heading = QLabel("Sign in", self)
@@ -3867,6 +3918,20 @@ class SignInExtender(QWidget):
         self.status = QLabel("", self)
         self.status.setObjectName("SignInStatus")
         self.status.setWordWrap(False)
+        self.typing_note = QLabel(self.TYPING_UNAVAILABLE_TEXT, self)
+        self.typing_note.setObjectName("SignInTypingNote")
+        self.typing_note.setWordWrap(True)
+        self.typing_note.hide()
+        # A third, smaller choice under the other two: a cookies.txt file.
+        self.cookie_file_button = QPushButton("Use a cookies file\u2026", self)
+        self.cookie_file_button.setObjectName("SignInCookieFile")
+        self.cookie_file_button.setFlat(True)
+        self.cookie_file_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.cookie_file_button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.cookie_file_button.setToolTip(
+            "Export cookies for this site only, and delete the file when you're done."
+        )
+        self.cookie_file_button.clicked.connect(self._request_cookie_file)
 
         self.sign_in_button = GhostbloodStoneButton(GhostbloodStoneButton.PRIMARY, "Sign in", self)
         self.browser_button = GhostbloodStoneButton(
@@ -3888,9 +3953,16 @@ class SignInExtender(QWidget):
 
     # -- state ---------------------------------------------------------
     def configure(
-        self, host: str, message: str = "", browsers: Sequence[str] = (), default: str = ""
+        self,
+        host: str,
+        message: str = "",
+        browsers: Sequence[str] = (),
+        default: str = "",
+        can_type: bool = True,
     ) -> None:
         self._mode = "form"
+        self._notice = ""
+        self._can_type = bool(can_type)
         self._browsers = [str(b) for b in browsers]
         self.browser_combo.blockSignals(True)
         self.browser_combo.clear()
@@ -3899,11 +3971,14 @@ class SignInExtender(QWidget):
         if default in self._browsers:
             self.browser_combo.setCurrentIndex(self._browsers.index(default))
         self.browser_combo.blockSignals(False)
-        self._view = "browser" if self._browsers else "form"
+        # 5a: without a browser that can be driven, never offer to type details.
+        self._view = "browser" if (self._browsers or not self._can_type) else "form"
         self.heading.setText(f"Sign in to {host}")
-        self._browser_message = (
-            message
-            or "Ghostblood can use the sign-in you already have in your browser. "
+        self._browser_message = message or (
+            "Ghostblood can use the sign-in you already have in your browser. "
+            "Nothing is copied or stored."
+            if self._browsers
+            else "Ghostblood can use a cookies file exported from your browser. "
             "Nothing is copied or stored."
         )
         self._form_message = (
@@ -3924,8 +3999,26 @@ class SignInExtender(QWidget):
     def selected_browser(self) -> str:
         return str(self.browser_combo.currentData() or "")
 
+    def can_type(self) -> bool:
+        return self._can_type
+
+    def _request_cookie_file(self, _checked: bool = False) -> None:
+        if self._mode != "form":
+            return
+        self.status.clear()
+        self.cookie_file_requested.emit()
+
+    def show_loaded(self, text: str) -> None:
+        """A short success notice in place of the card's message, then busy."""
+        self._mode = "busy"
+        self._notice = str(text)
+        self.status.clear()
+        self._sync_mode()
+
     def _toggle_view(self, _checked: bool = False) -> None:
         if self._mode != "form":
+            return
+        if self._view == "browser" and not self._can_type:
             return
         self._view = "form" if self._view == "browser" else "browser"
         self.status.clear()
@@ -3934,6 +4027,7 @@ class SignInExtender(QWidget):
 
     def show_error(self, text: str) -> None:
         self._mode = "form"
+        self._notice = ""
         self.status.setStyleSheet("color: #E2827E; background: transparent;")
         self.status.setText(str(text))
         self.status.setToolTip(str(text))
@@ -4002,26 +4096,46 @@ class SignInExtender(QWidget):
         self.user_edit.setVisible(form)
         self.password_edit.setVisible(form)
         self.code_edit.setVisible(code)
-        self.browser_combo.setVisible(browser)
-        self.note.setVisible(browser)
-        self.message.setText(self._browser_message if self._view == "browser" else self._form_message)
-        self.sign_in_button.setVisible(form or code or browser)
+        has_browsers = bool(self._browsers)
+        self.browser_combo.setVisible(browser and has_browsers)
+        self.note.setVisible(browser and has_browsers)
+        self.typing_note.setVisible(browser and not self._can_type)
+        self.cookie_file_button.setVisible(browser or form)
+        if self._notice:
+            self.message.setText(self._notice)
+        else:
+            self.message.setText(self._browser_message if self._view == "browser" else self._form_message)
+        self.sign_in_button.setVisible(form or code or (browser and has_browsers))
         if browser:
             self.sign_in_button.setText(f"Use {self.browser_combo.currentText()}")
         else:
             self.sign_in_button.setText("Send code" if code else "Sign in")
-        self.browser_button.setVisible((form or browser) and (bool(self._browsers) or browser))
+        self.browser_button.setVisible(
+            (form and has_browsers) or (browser and self._can_type)
+        )
         self.browser_button.setText(
             "Type my details instead" if browser else "Use my browser's sign-in"
         )
         self.cancel_button.setVisible(True)
         self.user_edit.setEnabled(not busy)
         self.password_edit.setEnabled(not busy)
+        self.cookie_file_button.setEnabled(not busy)
         self._sync_enabled()
         self.apply_scale(self._scale)
 
+    # Room for the "Use a cookies file…" line and the 5a typing note.
+    COOKIE_LINE_HEIGHT = 24
+    TYPING_NOTE_HEIGHT = 30
+
     def preferred_height(self) -> int:
-        return 290 if (self._view == "browser" and self._mode != "code") else 236
+        if self._mode == "code":
+            return 236
+        if self._view == "browser":
+            height = (290 if self._browsers else 196) + self.COOKIE_LINE_HEIGHT
+            if not self._can_type:
+                height += self.TYPING_NOTE_HEIGHT
+            return height
+        return 236 + self.COOKIE_LINE_HEIGHT
 
     def set_indicator_anchor_y(self, parent_y: float | int) -> None:
         self._indicator_parent_y = float(parent_y)
@@ -4035,7 +4149,7 @@ class SignInExtender(QWidget):
 
     def focus_first(self) -> None:
         if self._mode == "form" and self._view == "browser":
-            target = self.browser_combo
+            target = self.browser_combo if self._browsers else self.cookie_file_button
         else:
             target = self.user_edit if self._mode == "form" else self.code_edit
         target.setFocus(Qt.FocusReason.OtherFocusReason)
@@ -4072,6 +4186,18 @@ class SignInExtender(QWidget):
             f"font-size: {max(8, small_px - 1)}px;"
         )
         self.note.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.typing_note.setStyleSheet(
+            "color: #D8D0CA; background: transparent; font-family: Georgia; "
+            f"font-size: {max(8, small_px - 1)}px;"
+        )
+        self.typing_note.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.cookie_file_button.setStyleSheet(
+            "QPushButton { color: #E7C9B8; background: transparent; border: none; "
+            f"font-family: Georgia; font-size: {small_px}px; text-decoration: underline; padding: 0; }}"
+            "QPushButton:hover { color: #FFF8F2; }"
+            "QPushButton:focus { color: #FFF8F2; }"
+            "QPushButton:disabled { color: #8E8580; }"
+        )
         self.heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.message.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
@@ -4119,13 +4245,36 @@ class SignInExtender(QWidget):
         button_h = max(28, round(34 * s))
         button_y = self.height() - margin - button_h
         status_h = max(14, round(16 * s))
-        self.status.setGeometry(content_x, button_y - status_h - max(3, round(5 * s)), content_w, status_h)
+        status_y = button_y - status_h - max(3, round(5 * s))
+        self.status.setGeometry(content_x, status_y, content_w, status_h)
+        link_h = max(16, round(20 * s))
+        link_y = status_y - link_h - max(2, round(3 * s))
+        link_font = QFont("Georgia")
+        link_font.setPixelSize(small_px)
+        link_w = min(content_w, QFontMetrics(link_font).horizontalAdvance(
+            self.cookie_file_button.text()) + max(12, round(16 * s)))
+        self.cookie_file_button.setGeometry(content_x + (content_w - link_w) // 2, link_y, link_w, link_h)
+        typing_h = max(22, round(28 * s))
+        self.typing_note.setGeometry(content_x, link_y - typing_h - max(1, round(2 * s)), content_w, typing_h)
+        if not self._browsers:
+            # No browser list: the typing note sits right under the message.
+            self.typing_note.move(content_x, first_y)
         for button in (self.sign_in_button, self.browser_button, self.cancel_button):
             button.set_visual_scale(s)
         buttons = [b for b in (self.sign_in_button, self.browser_button, self.cancel_button) if not b.isHidden()]
         widths = [max(self._button_width(b, 30), round(86 * s)) for b in buttons]
         spacing = max(7, round(10 * s))
         total = sum(widths) + spacing * max(0, len(buttons) - 1)
+        if total > content_w and buttons:
+            # Wider system fonts (Georgia on Windows): tighter padding first,
+            # then share the row so no button runs past the card's edge.
+            widths = [self._button_width(b, 16) for b in buttons]
+            total = sum(widths) + spacing * max(0, len(buttons) - 1)
+            if total > content_w:
+                room = max(1, content_w - spacing * max(0, len(buttons) - 1))
+                scale_down = room / max(1, sum(widths))
+                widths = [max(1, int(w * scale_down)) for w in widths]
+                total = sum(widths) + spacing * max(0, len(buttons) - 1)
         x = content_x + max(0, (content_w - total) // 2)
         for button, width in zip(buttons, widths):
             button.setGeometry(x, button_y, width, button_h)
@@ -4607,13 +4756,13 @@ class ApplicationConfirmationExtender(QWidget):
 
 
 class HomePage(QWidget):
-    MODES = ("download",) + tuple(feature.id for feature in FUTURE_FEATURES)
+    MODES = ("download",) + tuple(feature.id for feature in FUNCTIONS)
 
     message_logged = Signal(str)
     password_submitted = Signal(str)
     password_timed_out = Signal()
     music_visibility_changed = Signal(bool)
-    download_quality_selected = Signal(str)
+    download_quality_selected = Signal(str, str)  # quality, audio format ("" = setting)
     download_location_selected = Signal(object)
     download_step_cancelled = Signal()
     download_step_preview_requested = Signal(str)
@@ -4621,6 +4770,7 @@ class HomePage(QWidget):
     sign_in_submitted = Signal(str, str)
     sign_in_code_submitted = Signal(str)
     sign_in_browser_requested = Signal(str)
+    sign_in_cookie_file_requested = Signal()
     parallel_row_action = Signal(int, str)
     mode_changed = Signal(str)
     modes_changed = Signal(tuple)
@@ -4687,7 +4837,7 @@ class HomePage(QWidget):
 
         self.mode_tabs: dict[str, GhostbloodStoneButton] = {}
         for mode, label in (("download", "Download"),) + tuple(
-            (feature.id, feature.label) for feature in FUTURE_FEATURES
+            (feature.id, feature.label) for feature in FUNCTIONS
         ):
             button = GhostbloodStoneButton(GhostbloodStoneButton.TAB, label, self)
             button.setObjectName("ModeTab")
@@ -4761,7 +4911,9 @@ class HomePage(QWidget):
 
         self.download_step_bar = DownloadQualityBar(self.download_card)
         self.download_step_bar.quality_confirmed.connect(
-            self.download_quality_selected.emit
+            lambda value: self.download_quality_selected.emit(
+                value, self.download_step_bar.selected_audio_format()
+            )
         )
         self.download_step_bar.cancelled.connect(self.download_step_cancelled.emit)
         self.download_step_bar.preview_requested.connect(
@@ -4793,6 +4945,7 @@ class HomePage(QWidget):
         self.sign_in.submitted.connect(self.sign_in_submitted)
         self.sign_in.code_submitted.connect(self.sign_in_code_submitted)
         self.sign_in.browser_requested.connect(self.sign_in_browser_requested)
+        self.sign_in.cookie_file_requested.connect(self.sign_in_cookie_file_requested)
         self.sign_in.cancelled.connect(self.sign_in_cancelled)
         self.sign_in.hide()
         self.parallel_card = ParallelDownloadsExtender(self)
@@ -5573,7 +5726,8 @@ class HomePage(QWidget):
         if self._download_step_mode == "quality" or self._download_step_transitioning:
             self.apply_scale(self._scale_factor)
 
-    def begin_download_quality_step(self, default: str) -> None:
+    def begin_download_quality_step(self, default: str, audio_format: str = "") -> None:
+        self._download_step_audio_format = str(audio_format or "")
         self._show_download_step(default)
 
     def begin_download_location_step(
@@ -5604,7 +5758,7 @@ class HomePage(QWidget):
 
         self._download_step_mode = "quality"
         self._download_step_transitioning = True
-        self.download_step_bar.configure(value)
+        self.download_step_bar.configure(value, getattr(self, "_download_step_audio_format", ""))
         self.progress_status.setText("Choose download quality")
         self._sync_mode_visibility()
         self.apply_scale(self._scale_factor)
@@ -5780,11 +5934,16 @@ class HomePage(QWidget):
         return self.sign_in if self._signin_mode else self.download_complete
 
     def show_sign_in(
-        self, host: str, message: str = "", browsers: Sequence[str] = (), default: str = ""
+        self,
+        host: str,
+        message: str = "",
+        browsers: Sequence[str] = (),
+        default: str = "",
+        can_type: bool = True,
     ) -> None:
         """Turn the function bar into the sign-in card."""
         self._signin_mode = True
-        self.sign_in.configure(host, message, browsers, default)
+        self.sign_in.configure(host, message, browsers, default, can_type)
         self._open_completion_surface()
         self.sign_in.focus_first()
 
@@ -6216,7 +6375,7 @@ class HomePage(QWidget):
     def _mode_available(self, mode: str) -> bool:
         if mode == "download":
             return True
-        feature = FUTURE_FEATURE_BY_ID.get(mode)
+        feature = FUNCTION_BY_ID.get(mode)
         return feature is not None and bool(self._unlock_mask & feature.unlock_bit)
 
     def active_mode(self) -> str:
@@ -7165,12 +7324,13 @@ class HomePage(QWidget):
             download and not folder_visible and not show_download_step
         )
 
-        feature = FUTURE_FEATURE_BY_ID.get(self.current_mode)
+        feature = FUNCTION_BY_ID.get(self.current_mode)
+        placeholder = feature is not None and not feature.functional
         self.future_label.setText(
-            f"{feature.label} is not yet available." if feature is not None else ""
+            f"{feature.label} is not yet available." if placeholder else ""
         )
         transfer_ready = self.current_mode == "transfer" and self._mode_available("transfer")
-        self.future_label.setVisible(not download and feature is not None and not transfer_ready)
+        self.future_label.setVisible(not download and placeholder)
         self.transfer_panel.setVisible(transfer_ready)
         if transfer_ready:
             self.transfer_panel.raise_()

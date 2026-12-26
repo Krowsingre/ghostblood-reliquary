@@ -15,9 +15,10 @@ class SignInWorker(QThread):
 
     CODE_WAIT_SECONDS = 240.0
 
-    def __init__(self, url: str, username: str, password: str, parent=None) -> None:
+    def __init__(self, url: str, username: str, password: str, parent=None, browser: str = "") -> None:
         super().__init__(parent)
         self._url = url
+        self._browser = browser
         self._username = username
         self._password = password
         self._cancel = threading.Event()
@@ -48,6 +49,7 @@ class SignInWorker(QThread):
                 ask_code=self._ask_code,
                 on_status=self.status_changed.emit,
                 cancelled=self._cancel.is_set,
+                browser=self._browser,
             )
         except Exception as exc:  # the card must always get an answer
             result = LoginResult(Outcome.ERROR, str(exc) or exc.__class__.__name__)

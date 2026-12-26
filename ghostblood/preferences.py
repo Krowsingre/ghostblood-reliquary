@@ -19,7 +19,14 @@ from PySide6.QtWidgets import (
     QPushButton, QRadioButton, QScrollArea, QWidget
 )
 
-from .future_features import FUTURE_FEATURES
+from .acceleration import ACCELERATION_CHOICES, ACCELERATION_LEVELS, DEFAULT_ACCELERATION_LEVEL
+from .audio_extraction import (
+    AUDIO_FORMAT_LABELS,
+    AUDIO_FORMATS,
+    DEFAULT_AUDIO_FORMAT,
+    normalize_audio_format,
+)
+from .future_features import FUNCTIONS
 from .profiles import is_probable_url
 from .unlocks import MUSIC_UNLOCK_BIT
 from .version import APP_VERSION, FOOTER_VERSION
@@ -769,6 +776,7 @@ class PreferencesPage(ScrollSidebarPage):
         cache_status_callback: Callable[[], tuple[int, int]] | None = None,
         motion_callback: Callable[[bool], None] | None = None,
         close_callback: Callable[[], None] | None = None,
+        sign_ins_callback: Callable[[], list[str]] | None = None,
     ) -> None:
         super().__init__(with_sidebar=False)
         self.setProperty("preferencesPage", True)
@@ -782,6 +790,7 @@ class PreferencesPage(ScrollSidebarPage):
         self.custom_redownload_callback = custom_redownload_callback or (lambda _record: None)
         self.cache_status_callback = cache_status_callback or (lambda: (0, 0))
         self.motion_callback = motion_callback or (lambda _enabled: None)
+        self.sign_ins_callback = sign_ins_callback or (lambda: [])
         self._unlock_mask = 0
         self._functional_secret_bits: tuple[int, ...] = (MUSIC_UNLOCK_BIT,)
         self._invalid_url_active = False
@@ -872,6 +881,24 @@ class PreferencesPage(ScrollSidebarPage):
         self.quality_behavior.set_alternate_control(
             self.default_quality_combo, always_visible=True
         )
+
+        # Directly under Download Quality, so the two download-shaping controls
+        # sit together. No description (General has none).
+        self.audio_format_row = MinimalPreferenceRow(
+            "Audio Format",
+            "",
+            self.general_container,
+        )
+        self.audio_format_combo = QComboBox(self.audio_format_row)
+        self.audio_format_combo.setObjectName("PreferenceAudioFormatControl")
+        for key in AUDIO_FORMATS:
+            self.audio_format_combo.addItem(AUDIO_FORMAT_LABELS[key], key)
+        self.audio_format_delegate = GuideTopicDelegate(self.audio_format_combo)
+        self.audio_format_combo.setItemDelegate(self.audio_format_delegate)
+        self.audio_format_combo.view().setMouseTracking(True)
+        self._set_audio_format_combo_from_settings()
+        self.audio_format_combo.currentIndexChanged.connect(self._audio_format_changed)
+        self.audio_format_row.set_alternate_control(self.audio_format_combo, always_visible=True)
 
         self.parallel_row = MinimalPreferenceRow(
             "Simultaneous Downloads",
@@ -979,16 +1006,25 @@ class PreferencesPage(ScrollSidebarPage):
             "",
             self.general_container,
         )
-        self.acceleration_toggle = self.acceleration_behavior.toggle
-        self.acceleration_toggle.setChecked(
-            self.settings.value("downloads/acceleration_enabled", True, type=bool)
+        # One dropdown instead of a switch plus a hidden level (decided 25 Dec).
+        self.acceleration_combo = QComboBox(self.acceleration_behavior)
+        self.acceleration_combo.setObjectName("PreferenceAccelerationControl")
+        self.acceleration_combo.addItems(list(ACCELERATION_CHOICES))
+        self.acceleration_combo.setToolTip(
+            "How many pieces of a download are fetched at once. Off fetches one at a time."
         )
-        self.acceleration_toggle.toggled.connect(self._acceleration_toggled)
+        self.acceleration_delegate = GuideTopicDelegate(self.acceleration_combo)
+        self.acceleration_combo.setItemDelegate(self.acceleration_delegate)
+        self.acceleration_combo.view().setMouseTracking(True)
+        self._set_acceleration_combo_from_settings()
+        self.acceleration_combo.currentTextChanged.connect(self._acceleration_level_changed)
+        self.acceleration_behavior.set_alternate_control(self.acceleration_combo, always_visible=True)
 
         self.general_rows = (
             self.background_motion_row,
             self.folder_behavior,
             self.quality_behavior,
+            self.audio_format_row,
             self.acceleration_behavior,
             self.parallel_row,
             self.start_minimized_row,
@@ -1013,6 +1049,17 @@ class PreferencesPage(ScrollSidebarPage):
             self.maintenance_container,
         )
         self.cache_maintenance.button.clicked.connect(self._request_cache_clear)
+        # Sign-ins are memory only; this row shows which sites have one this
+        # run and forgets them all at once (no confirmation, decided 25 Dec).
+        self.sign_ins_maintenance = MinimalActionRow(
+            "Sign-ins",
+            "None this session",
+            "Clear Sign-ins",
+            self.maintenance_container,
+        )
+        self.sign_ins_maintenance.button.clicked.connect(
+            lambda: self.history_action("clear_sign_ins")
+        )
         self.diagnostics_maintenance = MinimalActionRow(
             "Diagnostics Bundle",
             "Save the message log, startup report and tool versions in one zip for support. No cookies or passwords are included.",
@@ -1034,9 +1081,6 @@ class PreferencesPage(ScrollSidebarPage):
             row.button.setEnabled(False)
             row.button.clicked.connect(lambda _c=False, k=key: self._tool_button_clicked(k))
             self.tool_rows[key] = row
-
-        self.settings.setValue("history/enabled", True)
-        self.settings.setValue("preview/clear_on_close", True)
 
         # Compatibility aliases used by existing development and integration checks.
         self.interface_panel = self.general_container
@@ -1264,6 +1308,7 @@ class PreferencesPage(ScrollSidebarPage):
         self.show_guide_info_panel("whats_new")
 
         self.refresh_cache_status()
+        self.refresh_sign_ins_status()
         self.show_section("general")
 
     def begin_edit_session(self) -> None:
@@ -1349,9 +1394,8 @@ class PreferencesPage(ScrollSidebarPage):
             self.check_updates_toggle.setChecked(
                 self.settings.value(UPDATE_ON_STARTUP_KEY, True, type=bool)
             )
-            self.acceleration_toggle.setChecked(
-                self.settings.value("downloads/acceleration_enabled", True, type=bool)
-            )
+            self._set_acceleration_combo_from_settings()
+            self._set_audio_format_combo_from_settings()
             self._set_parallel_combo_from_settings()
             self._set_quality_combo_from_settings()
             self.folder_behavior._sync_state_surface()
@@ -1372,7 +1416,8 @@ class PreferencesPage(ScrollSidebarPage):
             "downloads/default_folder": "",
             "downloads/default_quality": "Highest",
             "downloads/validate_completed": True,
-            "downloads/acceleration_enabled": True,
+            "downloads/acceleration_level": DEFAULT_ACCELERATION_LEVEL,
+            "downloads/audio_format": DEFAULT_AUDIO_FORMAT,
             "downloads/parallel_count": 1,
             "startup/start_minimized": False,
             UPDATE_ON_STARTUP_KEY: True,
@@ -1415,6 +1460,32 @@ class PreferencesPage(ScrollSidebarPage):
                 "No Ghostblood temporary files or cached data are present."
             )
             self.cache_maintenance.button.setEnabled(False)
+
+    @staticmethod
+    def sign_ins_summary(sites: list[str]) -> str:
+        if not sites:
+            return "None this session"
+        count = len(sites)
+        shown = ", ".join(sites[:3])
+        noun = "site" if count == 1 else "sites"
+        more = f" and {count - 3} more" if count > 3 else ""
+        return f"{count} {noun} this session: {shown}{more}"
+
+    def refresh_sign_ins_status(self) -> None:
+        try:
+            sites = list(self.sign_ins_callback() or [])
+        except Exception:
+            sites = []
+        self.sign_ins_maintenance.description.setText(self.sign_ins_summary(sites))
+        self.sign_ins_maintenance.button.setEnabled(bool(sites))
+
+    def show_sign_ins_cleared(self, downloads_running: bool = False) -> None:
+        self.sign_ins_maintenance.description.setText(
+            "Cleared; downloads already running keep their access until they finish."
+            if downloads_running
+            else "Cleared"
+        )
+        self.sign_ins_maintenance.button.setEnabled(False)
 
     def set_tool_status(self, rows: list[dict]) -> None:
         """Show which tools are installed and offer Install for the missing ones."""
@@ -1586,8 +1657,32 @@ class PreferencesPage(ScrollSidebarPage):
         self._sync_default_folder_button()
         self._hide_preference_folder_picker()
 
-    def _acceleration_toggled(self, checked: bool) -> None:
-        self._set_bool_setting("downloads/acceleration_enabled", checked)
+    def _set_acceleration_combo_from_settings(self) -> None:
+        level = str(self.settings.value("downloads/acceleration_level", DEFAULT_ACCELERATION_LEVEL))
+        if level not in ACCELERATION_LEVELS:
+            level = DEFAULT_ACCELERATION_LEVEL
+        self.acceleration_combo.blockSignals(True)
+        self.acceleration_combo.setCurrentText(level)
+        self.acceleration_combo.blockSignals(False)
+
+    def _acceleration_level_changed(self, value: str) -> None:
+        if self._syncing_preferences or value not in ACCELERATION_LEVELS:
+            return
+        self.settings.setValue("downloads/acceleration_level", value)
+        self.settings.sync()
+
+    def _set_audio_format_combo_from_settings(self) -> None:
+        value = normalize_audio_format(self.settings.value("downloads/audio_format", DEFAULT_AUDIO_FORMAT))
+        self.audio_format_combo.blockSignals(True)
+        self.audio_format_combo.setCurrentIndex(max(0, AUDIO_FORMATS.index(value)))
+        self.audio_format_combo.blockSignals(False)
+
+    def _audio_format_changed(self, _index: int) -> None:
+        if self._syncing_preferences:
+            return
+        value = normalize_audio_format(self.audio_format_combo.currentData())
+        self.settings.setValue("downloads/audio_format", value)
+        self.settings.sync()
 
 
     def show_section(self, section_id: str) -> None:
@@ -1634,6 +1729,7 @@ class PreferencesPage(ScrollSidebarPage):
             self.refresh_history()
         elif section_id == "maintenance":
             self.refresh_cache_status()
+            self.refresh_sign_ins_status()
 
         self.scroll.verticalScrollBar().setValue(0)
         self.apply_scale(self.scale_factor)
@@ -1652,7 +1748,7 @@ class PreferencesPage(ScrollSidebarPage):
         entries.append(("preview", "Preview"))
         if self._unlock_mask & MUSIC_UNLOCK_BIT:
             entries.append(("media_player", "Media Player"))
-        for feature in FUTURE_FEATURES:
+        for feature in FUNCTIONS:
             if self._future_guide_visible(feature, self._unlock_mask):
                 entries.append((feature.id, feature.label))
         entries.append(("troubleshooting", "Troubleshooting"))
@@ -1984,6 +2080,7 @@ class PreferencesPage(ScrollSidebarPage):
             (
                 self.folder_behavior,
                 self.quality_behavior,
+                self.audio_format_row,
                 self.acceleration_behavior,
                 self.parallel_row,
             ),
@@ -2057,7 +2154,7 @@ class PreferencesPage(ScrollSidebarPage):
         content_heights = {
             "general": general_content_height,
             "downloads": self.BODY_HEIGHT,
-            "maintenance": 580,
+            "maintenance": 660,
             "info": self.BODY_HEIGHT,
         }
         content_height = content_heights[self.active_section]
@@ -2095,7 +2192,7 @@ class PreferencesPage(ScrollSidebarPage):
             )
         )
         self.maintenance_container.setGeometry(
-            scaled_rect(scale, self.COLUMN_LEFT - SCROLL_LEFT, 18, column_width, 540)
+            scaled_rect(scale, self.COLUMN_LEFT - SCROLL_LEFT, 18, column_width, 620)
         )
         self.behavior_container.hide()
         self.history_container.setGeometry(
@@ -2139,18 +2236,22 @@ class PreferencesPage(ScrollSidebarPage):
         if isinstance(self.default_quality_combo.itemDelegate(), GuideTopicDelegate):
             self.default_quality_combo.itemDelegate().set_visual_scale(scale)
         self.parallel_delegate.set_visual_scale(scale)
+        self.audio_format_delegate.set_visual_scale(scale)
+        self.acceleration_delegate.set_visual_scale(scale)
 
         # Maintenance actions.
         self.history_maintenance.setGeometry(scaled_rect(scale, 0, 12, column_width, 70))
         self.cache_maintenance.setGeometry(scaled_rect(scale, 0, 91, column_width, 70))
-        self.diagnostics_maintenance.setGeometry(scaled_rect(scale, 0, 170, column_width, 70))
-        self.tools_heading.setGeometry(scaled_rect(scale, 0, 254, 150, 20))
+        self.sign_ins_maintenance.setGeometry(scaled_rect(scale, 0, 170, column_width, 70))
+        self.diagnostics_maintenance.setGeometry(scaled_rect(scale, 0, 249, column_width, 70))
+        self.tools_heading.setGeometry(scaled_rect(scale, 0, 333, 150, 20))
         self.tools_heading.set_visual_scale(scale)
         for index, row in enumerate(self.tool_rows.values()):
-            row.setGeometry(scaled_rect(scale, 0, 280 + index * 66, column_width, 62))
+            row.setGeometry(scaled_rect(scale, 0, 359 + index * 66, column_width, 62))
             row.set_visual_scale(scale)
         self.history_maintenance.set_visual_scale(scale)
         self.cache_maintenance.set_visual_scale(scale)
+        self.sign_ins_maintenance.set_visual_scale(scale)
         self.diagnostics_maintenance.set_visual_scale(scale)
 
         # Downloads history toolbar.
@@ -2250,7 +2351,10 @@ class PreferencesPage(ScrollSidebarPage):
 
     def _titled_rows(self) -> list[QWidget]:
         rows: list[QWidget] = list(self.general_rows)
-        rows += [self.history_maintenance, self.cache_maintenance, self.diagnostics_maintenance]
+        rows += [
+            self.history_maintenance, self.cache_maintenance,
+            self.sign_ins_maintenance, self.diagnostics_maintenance,
+        ]
         rows += list(self.tool_rows.values())
         return rows
 

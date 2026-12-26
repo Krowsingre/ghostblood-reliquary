@@ -11,7 +11,8 @@ from PySide6.QtCore import QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QFileDialog, QInputDialog, QMessageBox
 
-from .acceleration import ACCELERATION_LEVELS
+from .acceleration import DEFAULT_ACCELERATION_LEVEL, acceleration_connections
+from .audio_extraction import DEFAULT_AUDIO_FORMAT, normalize_audio_format
 from .config import APP_NAME
 from .diagnostics import attempt_started, failure_line, resolution_lines
 from .dialogs import CustomRedownloadDialog
@@ -29,7 +30,8 @@ from .maintenance import clear_disposable_cache, disposable_cache_usage
 from .profiles import is_probable_url
 from .signin_worker import SignInWorker
 from .site_login import Outcome, installed_cookie_browsers
-from .site_sessions import browser_cookie_source, set_browser_cookie_source
+from .hidden_browser import find_browser
+from .site_sessions import CookieImportError, browser_cookie_source, set_browser_cookie_source
 from .preview_stream import PreviewInput, PreviewResolution
 from .source_resolver import ResolutionState, ResolvedSource
 from .media_capabilities import compatibility_error, media_capability_decision
@@ -179,6 +181,12 @@ def snatch_preview_resolution(variant: ResolvedSource, mode: str, title: str) ->
         title=title,
         source_url=variant.original_url,
     )
+
+
+def _display_site(url: str) -> str:
+    host = (urlparse(str(url or "")).hostname or "").casefold()
+    host = host[4:] if host.startswith("www.") else host
+    return host or "this site"
 
 
 class DownloadWorkflowMixin(CoordinationMixin):
@@ -809,9 +817,13 @@ class DownloadWorkflowMixin(CoordinationMixin):
         home = self.pages["home"]
         home.end_progress("Ready")  # type: ignore[attr-defined]
         browsers = installed_cookie_browsers()
+        # 5a: ask once whether typing details can work here (needs a
+        # Chromium-based browser) so the card never asks for a password it
+        # cannot use.
+        can_type = find_browser() is not None
         home.show_sign_in(  # type: ignore[attr-defined]
             host or "this site", getattr(self, "_signin_card_message", ""), browsers,
-            browsers[0] if browsers else "",
+            browsers[0] if browsers else "", can_type,
         )
         self._signin_card_message = ""
         return True
@@ -821,7 +833,11 @@ class DownloadWorkflowMixin(CoordinationMixin):
         if worker is not None and worker.isRunning():
             return
         home = self.pages["home"]
-        worker = SignInWorker(self._signin_url, username, password, self)
+        # 4.4: the browser picked in the card drives the hidden browser when it can.
+        worker = SignInWorker(
+            self._signin_url, username, password, self,
+            browser=home.sign_in.selected_browser(),  # type: ignore[attr-defined]
+        )
         worker.status_changed.connect(lambda text: home.sign_in.show_busy(text))  # type: ignore[attr-defined]
         worker.code_needed.connect(lambda prompt: home.sign_in.ask_code(prompt))  # type: ignore[attr-defined]
         worker.finished_result.connect(self._sign_in_finished)
@@ -897,6 +913,90 @@ class DownloadWorkflowMixin(CoordinationMixin):
         )
         urls = list(self._signin_urls)
         home.hide_sign_in(on_finished=lambda: self._inspect_download_sources(urls))  # type: ignore[attr-defined]
+
+    # ----- a cookies.txt file instead of a sign-in -----
+
+    def _ask_cookie_file_path(self) -> str:
+        """The file picker for "Use a cookies file…" (patched in tests)."""
+        start = str(Path.home() / "Downloads") if (Path.home() / "Downloads").is_dir() else str(Path.home())
+        selected, _filter = QFileDialog.getOpenFileName(
+            self,
+            "Choose a cookies file",
+            start,
+            "Cookies files (*.txt);;All files (*)",
+        )
+        return str(selected or "")
+
+    def _sign_in_choose_cookie_file(self) -> None:
+        worker = getattr(self, "_signin_worker", None)
+        if worker is not None and worker.isRunning():
+            return
+        path = self._ask_cookie_file_path()
+        if path:
+            self._sign_in_use_cookie_file(path)
+
+    def _sign_in_use_cookie_file(self, path: str) -> None:
+        home = self.pages["home"]
+        source_url = getattr(self, "_signin_url", "")
+        urls = [source_url, *getattr(self, "_signin_urls", [])]
+        host = _display_site(source_url)
+        try:
+            result = self.site_session_store.import_cookie_file(Path(path), [u for u in urls if u])
+        except CookieImportError as exc:
+            messages = {
+                "format": "That file isn't a cookies.txt file.",
+                "no_match": f"That file has no cookies for {host}.",
+                "expired": f"Every cookie for {host} in that file has expired. Export a fresh one.",
+            }
+            home.sign_in.show_error(  # type: ignore[attr-defined]
+                messages.get(exc.reason, f"{APP_NAME} couldn't read that file.")
+            )
+            return
+        if not hasattr(self, "_signin_tried"):
+            self._signin_tried = set()
+        self._signin_tried.add(source_url)
+        attempt = getattr(self, "_attempt_id", "d0")
+        # Never the file's contents: only the site and the counts.
+        log = f"[{attempt}] Using a cookies file for {host}"
+        if result.ignored_other_sites:
+            log += f"; ignored {result.ignored_other_sites} cookies for other sites"
+        self._append_message_log(log + ".")
+        notice = f"Loaded sign-in for {host} from {Path(path).name}."
+        if result.ignored_other_sites:
+            count = result.ignored_other_sites
+            notice += f" Ignored {count} cookie{'s' if count != 1 else ''} for other sites."
+        home.sign_in.show_loaded(notice)  # type: ignore[attr-defined]
+        retry_urls = list(getattr(self, "_signin_urls", []))
+        QTimer.singleShot(
+            self.COOKIE_NOTICE_MS,
+            lambda: home.hide_sign_in(  # type: ignore[attr-defined]
+                on_finished=lambda: self._inspect_download_sources(retry_urls)
+            ) if home.sign_in_active() else None,  # type: ignore[attr-defined]
+        )
+
+    COOKIE_NOTICE_MS = 1200
+
+    def clear_sign_ins(self) -> None:
+        """Settings > Maintenance > Clear Sign-ins: forget every sign-in now."""
+        worker = getattr(self, "_signin_worker", None)
+        if worker is not None:
+            worker.cancel()
+            worker.wait(4000)
+            self._signin_worker = None
+        if self.pages["home"].sign_in_active():  # type: ignore[attr-defined]
+            self._sign_in_cancelled()
+        self.site_session_store.sign_out()
+        getattr(self, "_signin_tried", set()).clear()
+        downloads_running = (
+            self.download_worker is not None and self.download_worker.isRunning()
+        ) or any(
+            worker is not None and worker.isRunning()
+            for worker in getattr(self, "_parallel_workers", {}).values()
+        )
+        self._append_message_log("Sign-ins cleared.")
+        preferences = self.pages.get("preferences")
+        if preferences is not None:
+            preferences.show_sign_ins_cleared(downloads_running)  # type: ignore[attr-defined]
 
     def _sign_in_cancelled(self) -> None:
         worker = getattr(self, "_signin_worker", None)
@@ -1054,7 +1154,14 @@ class DownloadWorkflowMixin(CoordinationMixin):
             "downloads/ask_quality", False, type=bool
         )
         if ask_quality:
-            home.begin_download_quality_step(default_quality)  # type: ignore[attr-defined]
+            audio_format = (
+                normalize_audio_format(
+                    self.settings.value("downloads/audio_format", DEFAULT_AUDIO_FORMAT)
+                )
+                if self._pending_download_mode == "audio"
+                else ""
+            )
+            home.begin_download_quality_step(default_quality, audio_format)  # type: ignore[attr-defined]
             return
         self._download_quality_selected(default_quality)
 
@@ -1159,9 +1266,11 @@ class DownloadWorkflowMixin(CoordinationMixin):
             )
         return plans
 
-    def _download_quality_selected(self, quality: str) -> None:
+    def _download_quality_selected(self, quality: str, audio_format: str = "") -> None:
         if not self._pending_queue_items:
             return
+        # Set only when the quality card offered Audio Format (Ask every time).
+        self._pending_audio_format = normalize_audio_format(audio_format) if audio_format else ""
         choices = ["Lowest", "Low", "Medium", "High", "Highest"]
         selected = str(quality).strip()
         if selected not in choices:
@@ -1335,7 +1444,9 @@ class DownloadWorkflowMixin(CoordinationMixin):
             name=name,
             quality=quality,
             media_mode=mode,
+            audio_format=getattr(self, "_pending_audio_format", "") if mode == "audio" else "",
         )
+        self._pending_audio_format = ""
         self._set_download_controls(False)
         home = self.pages["home"]
         if self._parallel_limit() > 1 and self.queue_run.total > 1:
@@ -1762,6 +1873,7 @@ class DownloadWorkflowMixin(CoordinationMixin):
         item = run.items[index]
         home = self.pages["home"]
         result = self._validated_download_result(result)
+        self._log_download_note(result)
 
         if result.cancelled and stop == "return" and not run.cancel_requested:
             item.set_status("waiting")
@@ -1816,16 +1928,28 @@ class DownloadWorkflowMixin(CoordinationMixin):
         self._schedule_parallel()
 
     def _configured_download_request(self, request: DownloadRequest) -> DownloadRequest:
-        enabled = self.settings.value(
-            "downloads/acceleration_enabled", True, type=bool
-        )
-        level = str(self.settings.value("downloads/acceleration_level", "Balanced"))
-        connections = ACCELERATION_LEVELS.get(level, ACCELERATION_LEVELS["Balanced"])
+        level = str(self.settings.value("downloads/acceleration_level", DEFAULT_ACCELERATION_LEVEL))
+        connections = acceleration_connections(level)
+        enabled = connections > 1
+        # The quality card's Audio Format applies to its own queue only;
+        # everything else uses the setting.
+        run = getattr(self, "queue_run", None)
+        audio_format = str(getattr(run, "audio_format", "") or "") if run is not None else ""
+        if not audio_format:
+            audio_format = normalize_audio_format(
+                self.settings.value("downloads/audio_format", DEFAULT_AUDIO_FORMAT)
+            )
         return replace(
             request,
             acceleration_enabled=enabled,
             acceleration_connections=connections if enabled else 1,
+            audio_format=normalize_audio_format(audio_format),
         )
+
+    def _log_download_note(self, result: DownloadResult) -> None:
+        note = str(getattr(result, "note", "") or "").strip()
+        if note:
+            self._append_message_log(f"[{getattr(self, '_attempt_id', 'd0')}] {note}")
 
     def _launch_download_worker(self, request: DownloadRequest) -> None:
         request = self._configured_download_request(request)
@@ -1971,6 +2095,7 @@ class DownloadWorkflowMixin(CoordinationMixin):
             return
 
         result = self._validated_download_result(result)
+        self._log_download_note(result)
         history_file = self.paths.history / "download-history.json"
         try:
             if self._history_enabled():
@@ -2286,6 +2411,9 @@ class DownloadWorkflowMixin(CoordinationMixin):
             return
         if action.startswith("install_tool:"):
             self._install_single_tool(action.partition(":")[2])
+            return
+        if action == "clear_sign_ins":
+            self.clear_sign_ins()
             return
         if action == "clear_cache":
             if self._operation_active() or not self._own("clear-cache", CACHE_CLEAR_SET):

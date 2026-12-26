@@ -358,7 +358,7 @@ class StreamingResolverTests(unittest.TestCase):
                 encoding="utf-8",
             )
             store = SiteSessionStore(root / "site-sessions")
-            self.assertEqual(store.import_cookie_file(source), 1)
+            self.assertEqual(store.import_cookie_file(source).kept, 1)
             # Cookies live in memory; engines get a short-lived private file.
             self.assertFalse((root / "site-sessions" / "cookies.txt").exists())
             usable = store.usable_cookie_file("https://www.example.test/video")

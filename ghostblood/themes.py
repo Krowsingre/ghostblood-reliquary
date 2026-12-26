@@ -692,6 +692,9 @@ def build_stylesheet(tokens: ThemeTokens, scale: float) -> str:
         }}
 
         QWidget[preferencesPage="true"] QPushButton#PreferenceDefaultFolderControl,
+        QWidget[preferencesPage="true"] QComboBox#PreferenceAudioFormatControl,
+        QWidget[preferencesPage="true"] QComboBox#PreferenceAccelerationControl,
+        QWidget[preferencesPage="true"] QComboBox#PreferenceParallelControl,
         QWidget[preferencesPage="true"] QComboBox#PreferenceDefaultQualityControl {{
             background: rgba(255, 255, 255, 95);
             color: #514B47;
@@ -704,13 +707,22 @@ def build_stylesheet(tokens: ThemeTokens, scale: float) -> str:
         }}
 
         QWidget[preferencesPage="true"] QPushButton#PreferenceDefaultFolderControl:hover,
+        QWidget[preferencesPage="true"] QComboBox#PreferenceAudioFormatControl:hover,
+        QWidget[preferencesPage="true"] QComboBox#PreferenceAccelerationControl:hover,
+        QWidget[preferencesPage="true"] QComboBox#PreferenceParallelControl:hover,
         QWidget[preferencesPage="true"] QComboBox#PreferenceDefaultQualityControl:hover,
+        QWidget[preferencesPage="true"] QComboBox#PreferenceAudioFormatControl:focus,
+        QWidget[preferencesPage="true"] QComboBox#PreferenceAccelerationControl:focus,
+        QWidget[preferencesPage="true"] QComboBox#PreferenceParallelControl:focus,
         QWidget[preferencesPage="true"] QComboBox#PreferenceDefaultQualityControl:focus {{
             border-color: #9A4B48;
             color: #8F3D39;
             background: #2D2423;
         }}
 
+        QWidget[preferencesPage="true"] QComboBox#PreferenceAudioFormatControl QAbstractItemView,
+        QWidget[preferencesPage="true"] QComboBox#PreferenceAccelerationControl QAbstractItemView,
+        QWidget[preferencesPage="true"] QComboBox#PreferenceParallelControl QAbstractItemView,
         QWidget[preferencesPage="true"] QComboBox#PreferenceDefaultQualityControl QAbstractItemView {{
             background: #F2EFEB;
             color: #514B47;
@@ -895,12 +907,18 @@ def build_stylesheet(tokens: ThemeTokens, scale: float) -> str:
         QWidget[preferencesPage="true"] QLineEdit#QuickRedownloadInput:focus {{
             border-color: #9A4B48;
         }}
+        QWidget[preferencesPage="true"] QComboBox#PreferenceAudioFormatControl::drop-down,
+        QWidget[preferencesPage="true"] QComboBox#PreferenceAccelerationControl::drop-down,
+        QWidget[preferencesPage="true"] QComboBox#PreferenceParallelControl::drop-down,
         QWidget[preferencesPage="true"] QComboBox#PreferenceDefaultQualityControl::drop-down {{
             border: none;
             border-left: {px(1)}px solid #4E4845;
             width: {px(22)}px;
         }}
 
+        QWidget[preferencesPage="true"] QComboBox#PreferenceAudioFormatControl::down-arrow,
+        QWidget[preferencesPage="true"] QComboBox#PreferenceAccelerationControl::down-arrow,
+        QWidget[preferencesPage="true"] QComboBox#PreferenceParallelControl::down-arrow,
         QWidget[preferencesPage="true"] QComboBox#PreferenceDefaultQualityControl::down-arrow {{
             image: none;
             width: 0;

@@ -415,7 +415,8 @@ class GuiRuntimeTests(unittest.TestCase):
         # GB-017: the card depends on which browsers this computer has; with none
         # it opens in typed mode, so this test pins that and does not depend on
         # the machine it runs on.
-        with _patch("ghostblood.download_controller.installed_cookie_browsers", return_value=[]):
+        with _patch("ghostblood.download_controller.installed_cookie_browsers", return_value=[]), \
+                _patch("ghostblood.download_controller.find_browser", return_value="/fake/msedge"):
             window._source_inspection_finished(
                 "https://www.example.test/private/1",
                 self._auth_required("https://www.example.test/private/1"),
@@ -451,13 +452,15 @@ class GuiRuntimeTests(unittest.TestCase):
         self.assertFalse(home.sign_in.password_edit.isVisible())
         window._signin_worker = None
 
-    def _sign_in_card(self, browsers):
+    def _sign_in_card(self, browsers, can_type=True):
         window = self.build_window()
         home = window.pages["home"]
         window._inspection_urls = ["https://www.example.test/private/1"]
         from unittest.mock import patch as _patch
 
-        with _patch("ghostblood.download_controller.installed_cookie_browsers", return_value=list(browsers)):
+        with _patch("ghostblood.download_controller.installed_cookie_browsers", return_value=list(browsers)), \
+                _patch("ghostblood.download_controller.find_browser",
+                       return_value="/fake/msedge" if can_type else None):
             window._source_inspection_finished(
                 "https://www.example.test/private/1",
                 self._auth_required("https://www.example.test/private/1"),
@@ -511,6 +514,278 @@ class GuiRuntimeTests(unittest.TestCase):
         self.assertIn("Firefox did not give access", card.status.text())
         self.assertTrue(card.sign_in_button.isEnabled())
         window._signin_worker = None
+
+    # ----- Partly-built plan: cookies file, Firefox steering, Clear Sign-ins -----
+
+    def _cookie_file(self, *lines: str, name: str = "exported-cookies.txt") -> Path:
+        path = Path(self.temporary.name) / name
+        path.write_text("# Netscape HTTP Cookie File\n" + "\n".join(lines) + "\n", encoding="utf-8")
+        return path
+
+    def test_sign_in_card_offers_a_cookies_file_in_both_views(self) -> None:
+        window, card = self._sign_in_card(["chrome"])
+        self.assertTrue(card.cookie_file_button.isVisible())
+        asked = []
+        card.cookie_file_requested.connect(lambda: asked.append(True))
+        with patch.object(window, "_ask_cookie_file_path", return_value="") as picker:
+            card.cookie_file_button.click()
+        picker.assert_called_once()
+        self.assertEqual(asked, [True])
+        card.browser_button.click()  # typed view
+        self.assertTrue(card.user_edit.isVisible())
+        self.assertTrue(card.cookie_file_button.isVisible())
+        card.ask_code("Enter the code")
+        self.assertFalse(card.cookie_file_button.isVisible())
+        window._signin_worker = None
+
+    def test_sign_in_card_fits_every_control(self) -> None:
+        for browsers, can_type, typed in (
+            (["chrome", "firefox"], True, False),
+            (["chrome"], True, True),
+            (["firefox"], False, False),
+            ([], False, False),
+        ):
+            with self.subTest(browsers=browsers, can_type=can_type, typed=typed):
+                window, card = self._sign_in_card(browsers, can_type)
+                if typed:
+                    card.browser_button.click()
+                for _ in range(20):
+                    self.app.processEvents()
+                    QTest.qWait(10)
+                if not typed:  # switching views keeps the card's opening height
+                    self.assertEqual(card.height(), round(card.preferred_height() * window.pages["home"]._scale_factor))
+                visible = [
+                    w for w in (
+                        card.heading, card.message, card.browser_combo, card.note, card.user_edit,
+                        card.password_edit, card.typing_note, card.cookie_file_button, card.status,
+                        card.sign_in_button, card.browser_button, card.cancel_button,
+                    ) if w.isVisible()
+                ]
+                for widget in visible:
+                    self.assertTrue(
+                        card.rect().contains(widget.geometry()),
+                        f"{widget.objectName() or widget.text()} {widget.geometry()} outside {card.rect()}",
+                    )
+                link = card.cookie_file_button.geometry()
+                for widget in visible:
+                    if widget in (card.cookie_file_button, card.heading, card.message):
+                        continue
+                    self.assertFalse(link.intersects(widget.geometry()), widget.objectName())
+                window.close()
+                self.window = None
+
+    def test_firefox_only_never_offers_to_type_details(self) -> None:
+        window, card = self._sign_in_card(["firefox"], can_type=False)
+        self.assertTrue(card.browser_combo.isVisible())
+        self.assertEqual(card.selected_browser(), "firefox")
+        self.assertTrue(card.browser_button.isHidden())
+        self.assertTrue(card.typing_note.isVisible())
+        self.assertIn("Typing your details needs Edge or Chrome", card.typing_note.text())
+        self.assertTrue(card.cookie_file_button.isVisible())
+        card._toggle_view()
+        self.assertTrue(card.user_edit.isHidden())
+        window._signin_worker = None
+
+    def test_no_browser_at_all_leaves_the_cookies_file(self) -> None:
+        window, card = self._sign_in_card([], can_type=False)
+        self.assertTrue(card.browser_combo.isHidden())
+        self.assertTrue(card.user_edit.isHidden())
+        self.assertTrue(card.sign_in_button.isHidden())
+        self.assertTrue(card.browser_button.isHidden())
+        self.assertTrue(card.cookie_file_button.isVisible())
+        self.assertIn("cookies file", card.message.text())
+        window._signin_worker = None
+
+    def test_a_cookies_file_loads_the_sign_in_and_retries_the_link(self) -> None:
+        window, card = self._sign_in_card(["chrome"])
+        home = window.pages["home"]
+        path = self._cookie_file(
+            ".example.test\tTRUE\t/\tTRUE\t2147483647\tsessionid\tsecret-value-1",
+            ".bank.test\tTRUE\t/\tTRUE\t2147483647\tbanksid\tsecret-value-2",
+        )
+        retried = []
+        window.COOKIE_NOTICE_MS = 10
+        with patch.object(window, "_ask_cookie_file_path", return_value=str(path)), \
+                patch.object(window, "_inspect_download_sources", side_effect=lambda urls: retried.append(urls)):
+            card.cookie_file_button.click()
+            self.assertIn("Loaded sign-in for example.test from exported-cookies.txt", card.message.text())
+            self.assertIn("Ignored 1 cookie for other sites", card.message.text())
+            for _ in range(60):
+                self.app.processEvents()
+                QTest.qWait(10)
+                if retried:
+                    break
+        self.assertEqual(retried, [["https://www.example.test/private/1"]])
+        self.assertIn("https://www.example.test/private/1", window._signin_tried)
+        self.assertTrue(window.site_session_store.has_session_for("https://www.example.test/x"))
+        self.assertFalse(window.site_session_store.has_session_for("https://bank.test/"))
+        self.assertFalse(home.sign_in_active())
+        log = window.message_log_file.read_text(encoding="utf-8")
+        self.assertIn("Using a cookies file for example.test", log)
+        for secret in ("secret-value-1", "secret-value-2", "sessionid", "banksid", str(path)):
+            self.assertNotIn(secret, log)
+        window.site_session_store.sign_out()
+
+    def test_a_cookies_file_that_does_not_fit_says_why(self) -> None:
+        window, card = self._sign_in_card(["chrome"])
+        wrong = Path(self.temporary.name) / "notes.txt"
+        wrong.write_text("hello\n", encoding="utf-8")
+        cases = (
+            (wrong, "That file isn't a cookies.txt file."),
+            (self._cookie_file(".other.test\tTRUE\t/\tFALSE\t2147483647\tx\ty", name="other.txt"),
+             "That file has no cookies for example.test."),
+            (self._cookie_file(".example.test\tTRUE\t/\tFALSE\t1000\tx\ty", name="old.txt"),
+             "Every cookie for example.test in that file has expired. Export a fresh one."),
+        )
+        for path, message in cases:
+            with self.subTest(message=message):
+                with patch.object(window, "_ask_cookie_file_path", return_value=str(path)), \
+                        patch.object(window, "_inspect_download_sources") as inspect:
+                    card.cookie_file_button.click()
+                self.assertEqual(card.status.text(), message)
+                inspect.assert_not_called()
+                self.assertTrue(window.pages["home"].sign_in_active())
+        self.assertEqual(window.site_session_store.signed_in_sites(), [])
+        window._signin_worker = None
+
+    def test_typed_sign_in_uses_the_browser_picked_in_the_card(self) -> None:
+        window, card = self._sign_in_card(["brave", "firefox"])
+        from ghostblood.signin_worker import SignInWorker
+
+        card.browser_button.click()
+        card.user_edit.setText("me@example.test")
+        card.password_edit.setText("pw")
+        with patch.object(SignInWorker, "start"):
+            card.sign_in_button.click()
+        self.assertEqual(window._signin_worker._browser, "brave")
+        window._signin_worker = None
+
+    def test_maintenance_lists_sign_ins_and_clear_forgets_them(self) -> None:
+        from ghostblood.site_sessions import browser_cookie_source, set_browser_cookie_source
+
+        window = self.build_window()
+        preferences = window.pages["preferences"]
+        window.show_page("preferences")
+        preferences.show_section("maintenance")
+        self.app.processEvents()
+        row = preferences.sign_ins_maintenance
+        self.assertEqual(row.title.property("fullText") or row.title.text(), "Sign-ins")
+        self.assertEqual(row.description.text(), "None this session")
+        self.assertFalse(row.button.isEnabled())
+        self.assertTrue(preferences.maintenance_container.rect().contains(row.geometry()))
+        for tool_row in preferences.tool_rows.values():
+            self.assertTrue(preferences.maintenance_container.rect().contains(tool_row.geometry()))
+            self.assertFalse(tool_row.geometry().intersects(row.geometry()))
+
+        store = window.site_session_store
+        store.import_cookie_file(self._cookie_file(
+            ".a.test\tTRUE\t/\tFALSE\t0\tx\t1", ".b.test\tTRUE\t/\tFALSE\t0\tx\t1",
+            ".c.test\tTRUE\t/\tFALSE\t0\tx\t1", ".d.test\tTRUE\t/\tFALSE\t0\tx\t1",
+        ))
+        set_browser_cookie_source("firefox", ["https://e.test/"])
+        preferences.show_section("maintenance")
+        self.app.processEvents()
+        self.assertEqual(row.description.text(), "5 sites this session: a.test, b.test, c.test and 2 more")
+        self.assertTrue(row.button.isEnabled())
+        row.button.click()
+        self.app.processEvents()
+        self.assertEqual(row.description.text(), "Cleared")
+        self.assertFalse(row.button.isEnabled())
+        self.assertEqual(store.signed_in_sites(), [])
+        self.assertEqual(browser_cookie_source("https://e.test/"), "")
+        self.assertEqual(preferences.sign_ins_summary(["a.test"]), "1 site this session: a.test")
+
+    # ----- Partly-built plan: Audio Format, acceleration, retired settings -----
+
+    def test_quality_card_offers_audio_format_only_when_asked(self) -> None:
+        window = self.build_window()
+        home = window.pages["home"]
+        bar = home.download_step_bar
+        window._pending_queue_items = [QueueItem(url="https://example.test/a", title="A")]
+        self.settings.setValue("downloads/ask_quality", True)
+        self.settings.setValue("downloads/audio_format", "m4a")
+        home.audio_radio.setChecked(True)
+        selected = []
+        with patch.object(window, "_download_quality_selected", side_effect=lambda q, f="": selected.append((q, f))):
+            window._continue_queue_setup([{"url": "https://example.test/a", "title": "A"}], "Q")
+            for _ in range(30):
+                self.app.processEvents()
+                QTest.qWait(10)
+            self.assertTrue(bar.audio_format_combo.isVisible())
+            self.assertEqual(bar.audio_format_combo.currentData(), "m4a")
+            self.assertTrue(bar.rect().contains(bar.audio_format_combo.geometry()))
+            for button in (bar.cancel_button, bar.confirm_button, bar.preview_button):
+                self.assertFalse(bar.audio_format_combo.geometry().intersects(button.geometry()))
+            bar.audio_format_combo.setCurrentIndex(bar.audio_format_combo.findData("opus"))
+            bar.confirm_button.click()
+            self.app.processEvents()
+        self.assertEqual(selected, [("Highest", "opus")])
+        # The setting is unchanged by the per-download choice.
+        self.assertEqual(self.settings.value("downloads/audio_format"), "m4a")
+
+        # Video downloads never show it.
+        home.finish_download_step()
+        for _ in range(30):
+            self.app.processEvents()
+            QTest.qWait(10)
+        home.begin_download_quality_step("High", "")
+        self.app.processEvents()
+        self.assertTrue(bar.audio_format_combo.isHidden())
+        self.assertEqual(bar.selected_audio_format(), "")
+
+    def test_per_download_audio_format_beats_the_setting_for_that_queue_only(self) -> None:
+        from ghostblood.download_queue import QueueRun
+        from ghostblood.downloader import DownloadRequest
+
+        window = self.build_window()
+        self.settings.setValue("downloads/audio_format", "mp3")
+        self.settings.setValue("downloads/acceleration_level", "Fast")
+        request = DownloadRequest(url="https://example.test/a", mode="audio", quality="High", destination=Path(self.temporary.name))
+        configured = window._configured_download_request(request)
+        self.assertEqual(configured.audio_format, "mp3")
+        self.assertEqual(configured.acceleration_connections, 8)
+        self.assertTrue(configured.acceleration_enabled)
+        window.queue_run = QueueRun(
+            items=[QueueItem(url="https://example.test/a")], destination=Path(self.temporary.name),
+            name="Q", quality="High", media_mode="audio", audio_format="opus",
+        )
+        self.assertEqual(window._configured_download_request(request).audio_format, "opus")
+        window.queue_run = None
+        self.settings.setValue("downloads/acceleration_level", "Off")
+        off = window._configured_download_request(request)
+        self.assertFalse(off.acceleration_enabled)
+        self.assertEqual(off.acceleration_connections, 1)
+
+    def test_a_download_note_reaches_the_message_log(self) -> None:
+        window = self.build_window()
+        window._log_download_note(DownloadResult(success=True, note="Site limited parallel pieces; retried at Balanced."))
+        self.assertIn("retried at Balanced", window.message_log_file.read_text(encoding="utf-8"))
+
+    def test_retired_settings_are_removed_and_the_old_switch_becomes_off(self) -> None:
+        for key, value in (
+            ("downloads/ask_overwrite", True),
+            ("downloads/default_type", "Audio"),
+            ("history/enabled", True),
+            ("preview/clear_on_close", True),
+            ("downloads/acceleration_enabled", False),
+            ("downloads/acceleration_level", "Maximum"),
+        ):
+            self.settings.setValue(key, value)
+        window = self.build_window()
+        for key in (
+            "downloads/ask_overwrite", "downloads/default_type", "history/enabled",
+            "preview/clear_on_close", "downloads/acceleration_enabled",
+        ):
+            self.assertFalse(self.settings.contains(key), key)
+        self.assertEqual(self.settings.value("downloads/acceleration_level"), "Off")
+        self.assertEqual(window.pages["preferences"].acceleration_combo.currentText(), "Off")
+
+    def test_switch_left_on_keeps_the_saved_level(self) -> None:
+        self.settings.setValue("downloads/acceleration_enabled", True)
+        self.settings.setValue("downloads/acceleration_level", "Fast")
+        self.build_window()
+        self.assertFalse(self.settings.contains("downloads/acceleration_enabled"))
+        self.assertEqual(self.settings.value("downloads/acceleration_level"), "Fast")
 
     def test_sign_in_card_closes_on_escape_and_restores_home(self) -> None:
         window = self.build_window()
@@ -1257,6 +1532,7 @@ class GuiRuntimeTests(unittest.TestCase):
             "Background Motion",
             "Default Download Folder",
             "Download Quality",
+            "Audio Format",
             "Accelerate Compatible Downloads",
             "Simultaneous Downloads",
             "Start in Minimized Mode",
@@ -1440,11 +1716,13 @@ class GuiRuntimeTests(unittest.TestCase):
 
         preferences.background_motion_toggle.setChecked(False)
         preferences.start_minimized_toggle.setChecked(True)
-        preferences.acceleration_toggle.setChecked(False)
+        preferences.acceleration_combo.setCurrentText("Off")
+        preferences.audio_format_combo.setCurrentIndex(preferences.audio_format_combo.findData("mp3"))
         self.app.processEvents()
         self.assertFalse(window.body.motion_enabled())
         self.assertTrue(self.settings.value("startup/start_minimized", False, type=bool))
-        self.assertFalse(self.settings.value("downloads/acceleration_enabled", True, type=bool))
+        self.assertEqual(self.settings.value("downloads/acceleration_level"), "Off")
+        self.assertEqual(self.settings.value("downloads/audio_format"), "mp3")
 
         window.show_home()
         self.app.processEvents()
@@ -1457,7 +1735,10 @@ class GuiRuntimeTests(unittest.TestCase):
         self.app.processEvents()
         self.assertTrue(preferences.background_motion_toggle.isChecked())
         self.assertFalse(preferences.start_minimized_toggle.isChecked())
-        self.assertTrue(preferences.acceleration_toggle.isChecked())
+        self.assertEqual(preferences.acceleration_combo.currentText(), "Balanced")
+        self.assertEqual(preferences.audio_format_combo.currentData(), "original")
+        self.assertEqual(self.settings.value("downloads/acceleration_level"), "Balanced")
+        self.assertEqual(self.settings.value("downloads/audio_format"), "original")
         self.assertEqual(preferences.default_quality_combo.currentText(), "Ask every time")
         self.assertTrue(preferences.check_updates_toggle.isChecked())
         self.assertTrue(preferences.check_updates_toggle.isEnabled())

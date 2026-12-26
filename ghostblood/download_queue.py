@@ -127,6 +127,8 @@ class QueueRun:
     media_mode: str
     index: int = 0
     cancel_requested: bool = False
+    # The quality card's Audio Format for this queue ("" = use the setting).
+    audio_format: str = ""
     counts: dict[str, int] = field(
         default_factory=lambda: {"completed": 0, "failed": 0, "cancelled": 0}
     )

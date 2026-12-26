@@ -22,7 +22,18 @@ from urllib.parse import unquote, urlparse
 
 from PySide6.QtCore import QThread, Signal
 
-from .audio_extraction import AUDIO_EXTRACTION_PROGRAMS, extract_audio
+from .acceleration import ACCELERATION_LEVELS
+from .parallel_queue import looks_throttled
+from .audio_extraction import (
+    AUDIO_EXTRACTION_PROGRAMS,
+    AUDIO_FORMAT_LABELS,
+    AUDIO_FORMAT_TARGETS,
+    audio_bitrate,
+    audio_format_supported,
+    available_encoders,
+    extract_audio,
+    normalize_audio_format,
+)
 from .console_signals import (
     POSIX as POSIX_MODE,
     SHARED_CONSOLE,
@@ -110,6 +121,8 @@ class DownloadRequest:
     filename_override: str = ""
     # A stable key lets a returned queue item continue from its partial file.
     partial_key: str = ""
+    # Settings > Audio Format (or the quality card's choice for this download).
+    audio_format: str = "original"
 
     @property
     def output_contract(self) -> OutputContract:
@@ -154,6 +167,8 @@ class DownloadResult:
     output_verified: bool = False
     produced_output: dict[str, object] | None = None
     live_stopped: bool = False
+    # A short line for the message log, e.g. why Audio Format was not applied.
+    note: str = ""
 
 
 @dataclass(frozen=True)
@@ -1850,8 +1865,20 @@ class DownloadWorker(QThread):
             processing = tuple(
                 step for step in processing if step not in {"extract_audio", "merge_mp4"}
             )
+        audio_format = self._effective_audio_format(has_ffmpeg) if self.request.mode == "audio" else "original"
         if "extract_audio" in processing:
-            args.extend(["-x", "--audio-format", "best"])
+            if audio_format in AUDIO_FORMAT_TARGETS:
+                # yt-dlp copies instead of re-encoding when the source already
+                # is this codec (AAC for M4A), so nothing is lost twice.
+                args.extend([
+                    "-x", "--audio-format", audio_format,
+                    "--audio-quality", audio_bitrate(self.request.quality).upper(),
+                    "--embed-metadata",
+                ])
+                if audio_format == "mp3":
+                    args.extend(["--postprocessor-args", "Metadata+ffmpeg_o:-id3v2_version 3"])
+            else:
+                args.extend(["-x", "--audio-format", "best"])
         if "merge_mp4" in processing:
             args.extend(["--merge-output-format", "mp4"])
 
@@ -1897,6 +1924,27 @@ class DownloadWorker(QThread):
                 idle_timeout=_PROCESS_IDLE_TIMEOUT,
                 idle_callback=lambda _seconds: self._emit_progress("Waiting for media response"),
             )
+            balanced = ACCELERATION_LEVELS["Balanced"]
+            if (
+                code != 0
+                and not self.request.is_live
+                and not self._cancel_requested
+                and "--concurrent-fragments" in args
+                and self.request.acceleration_connections > balanced
+                and looks_throttled("\n".join(lines[-40:]))
+            ):
+                # Fast or Maximum was refused (HTTP 429 or resets): try this
+                # item once more at Balanced so a strict site still works.
+                position = args.index("--concurrent-fragments") + 1
+                args[position] = str(balanced)
+                self._retry_note = "Site limited parallel pieces; retried at Balanced."
+                self._emit_progress("Retrying at Balanced")
+                code, lines = self._run_process(
+                    args,
+                    line_callback=lambda line: self._parse_ytdlp_line(line, state),
+                    idle_timeout=_PROCESS_IDLE_TIMEOUT,
+                    idle_callback=lambda _seconds: self._emit_progress("Waiting for media response"),
+                )
         finally:
             self._live_recording_active = False
             clock_stop.set()
@@ -1916,21 +1964,76 @@ class DownloadWorker(QThread):
                     filename=output.name,
                     elapsed_seconds=max(0, int(time.monotonic() - started)),
                 )
+                note = self._audio_format_note
+                if self.request.mode == "audio" and audio_format in AUDIO_FORMAT_TARGETS:
+                    output, note = self._convert_live_audio(output, audio_format)
                 return DownloadResult(
                     success=True,
                     title=state["title"] or output.stem or "Live recording",
                     output_path=str(output),
                     live_stopped=bool(self._stop_requested),
+                    note=note,
                 )
+        notes = " ".join(n for n in (self._retry_note, self._audio_format_note) if n)
         if code != 0:
             last = primary_error(lines, "yt-dlp failed")
-            return DownloadResult(success=False, error=last)
+            return DownloadResult(success=False, error=last, note=notes)
 
         return DownloadResult(
             success=True,
             title=state["title"] or Path(state["output_path"]).stem or "Downloaded media",
             output_path=state["output_path"],
+            note=notes,
         )
+
+    _audio_format_note = ""
+    _retry_note = ""
+
+    def _effective_audio_format(self, has_ffmpeg: bool) -> str:
+        """The Audio Format to produce, or "original" when it cannot be made."""
+        target = normalize_audio_format(self.request.audio_format)
+        self._audio_format_note = ""
+        if target not in AUDIO_FORMAT_TARGETS:
+            return "original"
+        label = AUDIO_FORMAT_LABELS.get(target, target)
+        ffmpeg = sandbox_which("ffmpeg") if has_ffmpeg else None
+        if not ffmpeg:
+            self._audio_format_note = "Audio Format needs FFmpeg; saved in the original format."
+            return "original"
+        if not audio_format_supported(target, available_encoders(ffmpeg)):
+            self._audio_format_note = (
+                f"This FFmpeg cannot make {label}; saved in the original format."
+            )
+            return "original"
+        return target
+
+    def _convert_live_audio(self, recording: Path, target: str) -> tuple[Path, str]:
+        """Convert a finished live audio recording; keep it if that fails."""
+        result = extract_audio(
+            recording,
+            recording.parent,
+            run_process=self._run_process,
+            is_cancelled=lambda: self._cancel_requested,
+            progress_callback=lambda stage, percent, filename: self._emit_progress(
+                stage, percent=percent, filename=filename,
+            ),
+            target=target,
+            quality=self.request.quality,
+        )
+        converted = Path(result.output_path) if result.success and result.output_path else None
+        if converted is None or not converted.is_file() or converted.stat().st_size <= 0:
+            if converted is not None:
+                try:
+                    converted.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            label = AUDIO_FORMAT_LABELS.get(target, target)
+            return recording, f"The recording could not be converted to {label}; kept the original."
+        try:
+            recording.unlink()
+        except OSError:
+            pass
+        return converted, ""
 
     def _parse_generic_progress(self, line: str, stage: str) -> None:
         """Compatibility parser for human-oriented downloader output."""
@@ -2154,6 +2257,8 @@ class DownloadWorker(QThread):
                 percent=percent,
                 filename=filename,
             ),
+            target=self._effective_audio_format(True),
+            quality=self.request.quality,
         )
         if result.cancelled:
             return self._cancelled_result()
@@ -2165,6 +2270,7 @@ class DownloadWorker(QThread):
             success=True,
             title=output.stem,
             output_path=str(output),
+            note=self._audio_format_note,
         )
 
     def _download_gallery_dl_standard(self, profile: DownloadProfile) -> DownloadResult:

@@ -1,22 +1,36 @@
 from __future__ import annotations
 
+import hashlib
 import http.cookiejar
 import os
 import threading
 import time
 import uuid
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import urlparse
 
-# Sign-ins live in memory only. The cookies a site hands back after a sign-in
-# are kept for this run of the application and forgotten when it closes. The
-# engines (yt-dlp, gallery-dl) can only read cookies from a file, so a private
-# short-lived file is written for them inside the temporary folder; those files
-# are deleted when the application closes and again at the next start.
+# Sign-ins live in memory only. The cookies a site hands back after a sign-in,
+# or that the person imports from a cookies.txt file, are kept for this run of
+# the application and forgotten when it closes or when Clear Sign-ins is
+# pressed. The engines (yt-dlp, gallery-dl) can only read cookies from a file,
+# so a short-lived file is written for them in the "site-sessions" folder under
+# the per-user app data folder (``paths.py``). On Windows that folder sits under
+# %LOCALAPPDATA%, whose default permissions already let only this user, SYSTEM
+# and administrators in; the 0o600 mode below only matters on other systems.
+# One file is kept per site and rewritten when its cookies change. The files
+# are deleted at Clear Sign-ins, when the application closes and again at the
+# next start.
 _LOCK = threading.RLock()
 _COOKIES: dict[tuple[str, str, str], http.cookiejar.Cookie] = {}
 _RUN_FILES: list[Path] = []
+# Host the file was written for ("" = every cookie) -> (file, fingerprint).
+_HOST_FILES: dict[str, tuple[Path, str]] = {}
+
+# A cookies.txt larger than this is not read (a full browser export is far
+# smaller; anything bigger is almost certainly the wrong file).
+COOKIE_FILE_MAX_BYTES = 5 * 1024 * 1024
 # GB-016: a browser's sign-in is used only for the sites it was chosen for,
 # never for every later download. Host (without "www.") -> browser name.
 _BROWSER_SOURCES: dict[str, str] = {}
@@ -89,6 +103,109 @@ def _cookie_from_cdp(item: dict[str, Any]) -> http.cookiejar.Cookie | None:
     )
 
 
+class CookieImportError(ValueError):
+    """A cookies file could not be used. ``reason`` is one of:
+
+    ``format`` (not a cookies.txt), ``no_match`` (nothing for the site),
+    ``expired`` (everything for the site has expired), ``unreadable``.
+    """
+
+    def __init__(self, reason: str, result: "CookieImportResult | None" = None) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.result = result or CookieImportResult()
+
+
+@dataclass
+class CookieImportResult:
+    kept: int = 0
+    ignored_other_sites: int = 0
+    expired: int = 0
+    sites: list[str] = field(default_factory=list)
+
+
+@dataclass
+class _ParsedCookies:
+    cookies: list[http.cookiejar.Cookie]
+    expired: list[http.cookiejar.Cookie]
+    header_missing: bool
+    malformed: int
+
+
+_NETSCAPE_HEADERS = ("# netscape http cookie file", "# http cookie file")
+_HTTPONLY_PREFIX = "#HttpOnly_"
+
+
+def _decode_cookie_bytes(raw: bytes) -> str:
+    for encoding in ("utf-8-sig", "cp1252"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("latin-1")
+
+
+def _display_host(domain: str) -> str:
+    host = str(domain or "").casefold().lstrip(".")
+    return host[4:] if host.startswith("www.") else host
+
+
+def parse_cookie_text(text: str, *, now: float | None = None) -> _ParsedCookies:
+    """Read Netscape cookies.txt text, forgiving what exporters get wrong.
+
+    The header line may be missing, malformed lines are skipped, a UTF-8 BOM is
+    ignored, expired cookies are set aside, and the HttpOnly mark is kept.
+    """
+    now = time.time() if now is None else now
+    text = text.lstrip("\ufeff")
+    lines = text.splitlines()
+    first = next((line.strip() for line in lines if line.strip()), "")
+    header_missing = not first.casefold().startswith(_NETSCAPE_HEADERS)
+    cookies: list[http.cookiejar.Cookie] = []
+    expired: list[http.cookiejar.Cookie] = []
+    malformed = 0
+    for line in lines:
+        line = line.rstrip("\r\n")
+        if not line.strip():
+            continue
+        http_only = False
+        if line.startswith(_HTTPONLY_PREFIX):
+            http_only = True
+            line = line[len(_HTTPONLY_PREFIX):]
+        elif line.lstrip().startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) == 6:
+            parts.append("")  # an empty value with its tab trimmed
+        if len(parts) != 7:
+            malformed += 1
+            continue
+        domain, flag, path, secure, expires, name, value = parts
+        domain = domain.strip()
+        name = name.strip()
+        if not domain or not name or flag.strip().upper() not in ("TRUE", "FALSE") \
+                or secure.strip().upper() not in ("TRUE", "FALSE"):
+            malformed += 1
+            continue
+        try:
+            expires_value = int(float(expires.strip() or "0"))
+        except ValueError:
+            malformed += 1
+            continue
+        session = expires_value <= 0
+        cookie = http.cookiejar.Cookie(
+            0, name, value, None, False, domain, True, domain.startswith("."),
+            path.strip() or "/", True, secure.strip().upper() == "TRUE",
+            None if session else expires_value, session, None, None,
+            {"HttpOnly": ""} if http_only else {},
+        )
+        if not session and expires_value < now:
+            expired.append(cookie)
+        else:
+            cookies.append(cookie)
+    return _ParsedCookies(cookies, expired, header_missing, malformed)
+
+
 class SiteSessionStore:
     """Per-run sign-in cookies shared by Ghostblood's resolver engines."""
 
@@ -126,8 +243,10 @@ class SiteSessionStore:
             return any(_host_matches(host, c.domain) for c in _COOKIES.values()) if host else False
 
     def sign_out(self) -> None:
+        """Forget every sign-in: cookies, browser choices and the engine files."""
         with _LOCK:
             _COOKIES.clear()
+            _BROWSER_SOURCES.clear()
         self.remove_run_files()
 
     # -- files for the command-line engines ------------------------------
@@ -141,41 +260,107 @@ class SiteSessionStore:
             return None
         far = int(time.time()) + 86400
         lines = ["# Netscape HTTP Cookie File"]
-        for c in cookies:
+        for c in sorted(cookies, key=lambda c: (c.domain, c.path or "/", c.name)):
             domain = ("#HttpOnly_" if c.has_nonstandard_attr("HttpOnly") else "") + c.domain
             lines.append("\t".join((
                 domain, "TRUE" if c.domain.startswith(".") else "FALSE", c.path or "/",
                 "TRUE" if c.secure else "FALSE", str(c.expires or far), c.name, c.value or "",
             )))
-        target = self.root / f"session-{uuid.uuid4().hex}.txt"
-        descriptor = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write("\n".join(lines) + "\n")
+        # The far expiry for session cookies changes every second; leave it out
+        # of the fingerprint so the same cookies keep the same file.
+        fingerprint = hashlib.sha256(
+            "\n".join(
+                f"{c.domain}\t{c.path}\t{c.name}\t{c.value}\t{c.expires}\t{c.secure}"
+                for c in sorted(cookies, key=lambda c: (c.domain, c.path or "/", c.name))
+            ).encode("utf-8")
+        ).hexdigest()
+        text = "\n".join(lines) + "\n"
         with _LOCK:
-            _RUN_FILES.append(target)
+            existing = _HOST_FILES.get(host)
+            if existing is not None and existing[1] == fingerprint and existing[0].is_file():
+                return existing[0]
+            target = existing[0] if existing is not None else self.root / f"session-{uuid.uuid4().hex}.txt"
+            try:
+                self._write_private(target, text)
+            except OSError:
+                # An engine may still hold the old file open (Windows); use a new one.
+                target = self.root / f"session-{uuid.uuid4().hex}.txt"
+                self._write_private(target, text)
+            if target not in _RUN_FILES:
+                _RUN_FILES.append(target)
+            _HOST_FILES[host] = (target, fingerprint)
         return target
 
-    def import_cookie_file(self, source: Path) -> int:
-        """Load a Netscape cookie file into this run's memory (not copied to disk)."""
+    @staticmethod
+    def _write_private(target: Path, text: str) -> None:
+        temporary = target.with_name(target.name + f".{uuid.uuid4().hex[:8]}.tmp")
+        descriptor = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(text)
+            os.replace(temporary, target)
+        except OSError:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+    def import_cookie_file(self, source: Path, urls: Iterable[str] = ()) -> CookieImportResult:
+        """Load a Netscape cookies.txt into this run's memory (never copied to disk).
+
+        With ``urls``, only cookies for those sites are kept; everything else in
+        the file is dropped at once. Expired cookies are skipped. Raises
+        ``CookieImportError`` with a reason code the card turns into a sentence.
+        """
         source = Path(source)
-        if not source.is_file():
-            raise FileNotFoundError(source)
-        jar = http.cookiejar.MozillaCookieJar(str(source))
-        jar.load(ignore_discard=True, ignore_expires=True)
-        count = 0
+        try:
+            if source.stat().st_size > COOKIE_FILE_MAX_BYTES:
+                raise CookieImportError("unreadable")
+            with source.open("rb") as handle:
+                raw = handle.read(COOKIE_FILE_MAX_BYTES + 1)
+        except CookieImportError:
+            raise
+        except OSError as exc:
+            raise CookieImportError("unreadable") from exc
+        if len(raw) > COOKIE_FILE_MAX_BYTES:
+            raise CookieImportError("unreadable")
+        parsed = parse_cookie_text(_decode_cookie_bytes(raw))
+        if parsed.header_missing and not parsed.cookies and not parsed.expired:
+            raise CookieImportError("format")
+        hosts = {h for h in ((urlparse(str(u or "")).hostname or "").casefold() for u in urls) if h}
+        result = CookieImportResult()
+
+        def in_scope(cookie: http.cookiejar.Cookie) -> bool:
+            return not hosts or any(_host_matches(host, cookie.domain) for host in hosts)
+
+        kept = [c for c in parsed.cookies if in_scope(c)]
+        result.ignored_other_sites = len(parsed.cookies) - len(kept)
+        expired_in_scope = [c for c in parsed.expired if in_scope(c)]
+        result.ignored_other_sites += len(parsed.expired) - len(expired_in_scope)
+        result.expired = len(expired_in_scope)
+        if not kept:
+            raise CookieImportError("expired" if expired_in_scope else "no_match", result)
         with _LOCK:
-            for cookie in jar:
+            for cookie in kept:
                 _COOKIES[(cookie.domain, cookie.path, cookie.name)] = cookie
-                count += 1
-        if not count:
-            raise ValueError("The cookie file does not contain any cookies.")
-        return count
+        result.kept = len(kept)
+        result.sites = sorted({_display_host(c.domain) for c in kept})
+        return result
+
+    def signed_in_sites(self) -> list[str]:
+        """Sites that have cookies or a chosen browser sign-in this run."""
+        with _LOCK:
+            sites = {_display_host(c.domain) for c in _COOKIES.values()}
+            sites.update(_display_host(host) for host in _BROWSER_SOURCES)
+        return sorted(site for site in sites if site)
 
     # -- cleanup ---------------------------------------------------------
     def remove_run_files(self) -> None:
         with _LOCK:
             files = list(_RUN_FILES)
             _RUN_FILES.clear()
+            _HOST_FILES.clear()
         for path in files:
             try:
                 path.unlink(missing_ok=True)
@@ -184,7 +369,7 @@ class SiteSessionStore:
 
     def purge_stored_files(self) -> None:
         """Delete anything an earlier run or an older version left on disk."""
-        for pattern in ("session-*.txt", "cookies.txt"):
+        for pattern in ("session-*.txt", "session-*.tmp", "cookies.txt"):
             for path in self.root.glob(pattern):
                 try:
                     path.unlink()

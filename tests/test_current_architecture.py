@@ -25,7 +25,11 @@ class CurrentArchitectureTests(unittest.TestCase):
                 ("search", "Search", SEARCH_UNLOCK_BIT),
             ],
         )
-        self.assertTrue(all(not feature.functional for feature in FUTURE_FEATURES))
+        # Transfer is built; Convert and Search are placeholders.
+        self.assertEqual(
+            {feature.id: feature.functional for feature in FUTURE_FEATURES},
+            {"convert": False, "transfer": True, "search": False},
+        )
         source = (PRODUCTION / "future_features.py").read_text(encoding="utf-8")
         self.assertNotIn("QWidget", source)
         self.assertNotIn("QThread", source)
@@ -33,7 +37,7 @@ class CurrentArchitectureTests(unittest.TestCase):
     def test_home_keeps_only_current_mode_controls_and_no_hidden_mirrors(self) -> None:
         source = (PRODUCTION / "pages.py").read_text(encoding="utf-8")
         self.assertIn("self.mode_tabs", source)
-        self.assertIn("FUTURE_FEATURE_BY_ID", source)
+        self.assertIn("FUNCTION_BY_ID", source)
         self.assertIn("FutureFunctionLabel", source)
         self.assertIn("class FolderPickerExtender", source)
         self.assertNotIn("QFileDialog", source)
