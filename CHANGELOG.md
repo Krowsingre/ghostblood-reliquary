@@ -1,4 +1,6 @@
-## Unreleased - Sign-ins, Audio Format and acceleration
+## v1.2.13 Alpha - Sign-ins, Audio Format, acceleration and resizable window
+
+### Sign-ins, Audio Format and acceleration
 
 - The sign-in card has a third, smaller choice: **Use a cookies file…**. Pick a cookies.txt exported from your browser. Only the cookies for the site that asked are kept (the card says how many others were ignored), in memory for this run; your file is never copied or changed. If the file is wrong, has nothing for the site, or has only expired cookies, the card says so in one sentence.
 - Settings › Maintenance has a **Sign-ins** row: it lists the sites with a sign-in this run, and **Clear Sign-ins** forgets all of them at once (cookies, the browser chosen per site, and the short-lived files the engines read). Downloads already running keep their access until they finish.
@@ -8,7 +10,7 @@
 - **Accelerate Compatible Downloads** is a dropdown: Off, Balanced (default), Fast or Maximum. If you had the switch off, it becomes Off. On Fast or Maximum, a site that refuses with HTTP 429 or connection resets is retried once at Balanced, and the message log says so.
 - Four settings that were written on every start but never used are removed from the settings file. Transfer is no longer listed as a future feature internally (nothing visible changes).
 
-## Unreleased - Resizable window
+### Resizable window
 
 - The window can be resized like any other app: drag any edge or corner. The smallest size is the old default (720 x 450). A Maximize button sits between Minimize and Close, in the same style; it shows a Restore icon while maximized. Double-clicking the title bar also maximizes or restores. A maximized window has square corners.
 - Interface Scale is removed. It worked by stretching a screenshot of the window and then redrawing, which is what made the window blur and then snap. Text and controls now stay at their normal size, and a bigger window gives more room. Windows display scaling still applies. The old saved scale is deleted on start.
