@@ -138,6 +138,9 @@ class ResolvedSource:
     candidates: tuple["ResolvedSource", ...] = ()
     # Players that were found but can't be offered: (state value, host).
     restrictions: tuple[tuple[str, str], ...] = ()
+    # The same players with the address to check again after signing in to
+    # their own site: (state value, player URL), one per player.
+    restricted_players: tuple[tuple[str, str], ...] = ()
     # Discovery stopped at a limit or the deadline before every player was checked.
     discovery_incomplete: bool = False
     # False for page-level (generic) extractor results, which must not end
@@ -1040,6 +1043,8 @@ MAX_RAW_CANDIDATE_INSPECTIONS = 24
 RAW_INSPECTIONS_RESERVED_FOR_PARENT = 12
 MAX_BROWSER_OBSERVATIONS = MAX_DYNAMIC_DISCOVERY_PAGES  # one kept for the parent page
 MAX_INSPECTIONS_PER_PLAYER = 3
+# Player addresses found by the hidden browser that the engines try, per page.
+MAX_BROWSER_PLAYERS = 8
 MAX_SELECTABLE_CANDIDATES = MAX_DYNAMIC_TARGETS
 # Time kept back for the parent page's browser observation and the files it
 # finds, so slow engines on iframes can't use all of the deadline first.
@@ -1128,6 +1133,7 @@ class _Found:
 class _DiscoveryCollection:
     found: list[_Found] = field(default_factory=list)
     restrictions: list[tuple[str, str]] = field(default_factory=list)
+    restricted_players: list[tuple[str, str]] = field(default_factory=list)
     restriction_diagnostics: list[ResolverDiagnostic] = field(default_factory=list)
     diagnostics: list[ResolverDiagnostic] = field(default_factory=list)
     page_failure: ResolverDiagnostic | None = None
@@ -1152,7 +1158,9 @@ class _DiscoveryCollection:
     def note(self, diagnostic: ResolverDiagnostic) -> None:
         self.diagnostics.append(diagnostic)
 
-    def refuse(self, state: ResolutionState, host: str, depth: int, detail: str = "") -> None:
+    def refuse(
+        self, state: ResolutionState, host: str, depth: int, detail: str = "", *, url: str = "",
+    ) -> None:
         diagnostic = ResolverDiagnostic("embedded-media", state, detail or state.value)
         if depth <= 0:
             # The page itself refused: nothing on it can be reached.
@@ -1160,15 +1168,18 @@ class _DiscoveryCollection:
                 self.page_failure = diagnostic
             return
         self.restrictions.append((state.value, host))
+        self.restricted_players.append((state.value, url))
         self.restriction_diagnostics.append(diagnostic)
 
     def page_problem(self, diagnostic: ResolverDiagnostic, depth: int) -> None:
         if depth <= 0 and self.page_failure is None:
             self.page_failure = diagnostic
 
-    def refuse_or_note(self, diagnostic: ResolverDiagnostic, host: str, depth: int) -> None:
+    def refuse_or_note(
+        self, diagnostic: ResolverDiagnostic, host: str, depth: int, *, url: str = "",
+    ) -> None:
         if diagnostic.state in _RESTRICTED_STATES:
-            self.refuse(diagnostic.state, host, depth, diagnostic.detail)
+            self.refuse(diagnostic.state, host, depth, diagnostic.detail, url=url)
 
 
 def _host(url: str) -> str:
@@ -1364,6 +1375,55 @@ class SourceResolver:
         self._dynamic_pages_observed.clear()
         self._pages_fetched = 0
         result = self._resolve(profiles, url, mode)
+        return self._finish_resolution(result, url)
+
+    def resolve_player(
+        self,
+        profiles: Iterable[DownloadProfile],
+        page_url: str,
+        player_url: str,
+        mode: str,
+    ) -> ResolvedSource:
+        """Check one embedded player of ``page_url`` again, and nothing else.
+
+        Used after signing in to the player's own site from the picker. Its
+        files come back as candidates of ``page_url``, keyed exactly as page
+        discovery keys them, so a later refresh of the page finds the same file.
+        """
+        self._dynamic_pages_observed.clear()
+        self._pages_fetched = 0
+        page_url = str(page_url or "").strip()
+        player_url = str(player_url or "").strip()
+        if not is_probable_url(page_url) or not is_probable_url(player_url):
+            return self._failure_result(page_url, [], [], ResolutionState.INVALID_URL)
+        profile_list = [
+            profile for profile in profiles if profile.enabled and profile.supports_mode(mode)
+        ]
+        budget = self._new_budget()
+        budget.parent_observed = True  # there is no parent page to hold time for
+        collection = _DiscoveryCollection()
+        self._budget = budget
+        self._discovery_notes = collection.diagnostics
+        checked = tuple(profile.name for profile in profile_list)
+        try:
+            self._collect_frame(
+                collection, budget, profile_list, page_url, player_url,
+                depth=0, visited=set(), checked=checked, diagnostics=(), referer=page_url,
+            )
+        except _DiscoveryCancelled:
+            return self._failure_result(page_url, list(checked), [], ResolutionState.CANCELLED)
+        finally:
+            self._budget = None
+            self._budget_parent_phase = False
+        outcome = self._discovery_result(collection, budget, page_url, checked, ())
+        if not isinstance(outcome, ResolvedSource):
+            diagnostic = outcome or ResolverDiagnostic(
+                "embedded-media", ResolutionState.UNSUPPORTED, "the player had no file"
+            )
+            return self._failure_result(page_url, list(checked), [diagnostic], diagnostic.state)
+        return self._finish_resolution(outcome, page_url)
+
+    def _finish_resolution(self, result: ResolvedSource, url: str) -> ResolvedSource:
         if not result.success:
             return result
         if not result.candidates:
@@ -1383,6 +1443,7 @@ class SourceResolver:
             target_candidates=result.target_candidates,
             requires_target_selection=len(finished) > 1,
             restrictions=result.restrictions,
+            restricted_players=result.restricted_players,
             discovery_incomplete=result.discovery_incomplete,
         )
 
@@ -2035,7 +2096,7 @@ class SourceResolver:
                     if _is_temporary_url(page_url)
                     else ResolutionState.AUTHENTICATION_REQUIRED
                 )
-                collection.refuse(state, host, depth, detail)
+                collection.refuse(state, host, depth, detail, url=page_url)
             elif exc.code in {404, 410}:
                 collection.page_problem(ResolverDiagnostic("embedded-media", ResolutionState.MEDIA_UNAVAILABLE, detail), depth)
             else:
@@ -2055,7 +2116,7 @@ class SourceResolver:
             if isinstance(result, ResolvedSource):
                 collection.add(result, _ORIGIN_FRAME if depth else _ORIGIN_TAG)
             else:
-                collection.refuse_or_note(result, host, depth)
+                collection.refuse_or_note(result, host, depth, url=page_url)
             return
         if kind != "html":
             return
@@ -2063,7 +2124,8 @@ class SourceResolver:
         text = response.text
         if _looks_like_auth_page(text):
             collection.refuse(
-                ResolutionState.AUTHENTICATION_REQUIRED, host, depth, "page requires authentication"
+                ResolutionState.AUTHENTICATION_REQUIRED, host, depth, "page requires authentication",
+                url=page_url,
             )
             return
 
@@ -2106,7 +2168,7 @@ class SourceResolver:
             if isinstance(result, ResolvedSource):
                 collection.add(result, _ORIGIN_FRAME if depth else origin)
             else:
-                collection.refuse_or_note(result, _host(candidate), depth=1)
+                collection.refuse_or_note(result, _host(candidate), depth=1, url=candidate)
 
         if run_generic and depth == 0:
             self._collect_generic_pass(
@@ -2127,12 +2189,12 @@ class SourceResolver:
         if depth == 0:
             self._resolve_dynamic_media(
                 collection, budget, profiles, original_url, response.url,
-                checked, diagnostics, referer=referer, parent=True,
+                checked, diagnostics, referer=referer, parent=True, visited=visited,
             )
         elif collection.count == found_before:
             self._resolve_dynamic_media(
                 collection, budget, profiles, original_url, response.url,
-                checked, diagnostics, referer=referer, parent=False,
+                checked, diagnostics, referer=referer, parent=False, visited=visited,
             )
 
     def _collect_generic_pass(
@@ -2193,7 +2255,9 @@ class SourceResolver:
             return
         if isinstance(engine_result, ResolverDiagnostic) and engine_result.state in _RESTRICTED_STATES:
             # Recorded for this player only; the rest of the page is still searched.
-            collection.refuse(engine_result.state, _host(frame), depth + 1, engine_result.detail)
+            collection.refuse(
+                engine_result.state, _host(frame), depth + 1, engine_result.detail, url=frame,
+            )
             return
         self._collect_page(
             collection, budget, profiles, original_url, frame,
@@ -2213,8 +2277,46 @@ class SourceResolver:
         *,
         referer: str = "",
         parent: bool = False,
+        visited: set[str] | None = None,
     ) -> None:
-        """Observe a page in the hidden browser and collect every file it loads."""
+        """Observe a page in the hidden browser and collect every file it loads.
+
+        Player addresses the browser saw (iframes added by the page's scripts,
+        or players on other sites) are tried with the engines afterwards, like
+        the iframes in the page's own HTML.
+        """
+        players: list[tuple[str, str]] = []
+        try:
+            self._observe_dynamic_media(
+                collection, budget, profiles, original_url, page_url, checked, diagnostics,
+                referer=referer, parent=parent, players=players,
+            )
+        finally:
+            self._budget_parent_phase = False
+            if parent:
+                budget.parent_observed = True
+        seen_visits = visited if visited is not None else set()
+        for frame, frame_referer in players[:MAX_BROWSER_PLAYERS]:
+            self._collect_frame(
+                collection, budget, profiles, original_url, frame,
+                depth=1, visited=seen_visits, checked=checked,
+                diagnostics=diagnostics, referer=frame_referer,
+            )
+
+    def _observe_dynamic_media(
+        self,
+        collection: "_DiscoveryCollection",
+        budget: "_DiscoveryBudget",
+        profiles: list[DownloadProfile],
+        original_url: str,
+        page_url: str,
+        checked: tuple[str, ...],
+        diagnostics: tuple[ResolverDiagnostic, ...],
+        *,
+        referer: str,
+        parent: bool,
+        players: list[tuple[str, str]],
+    ) -> None:
         callback = self._dynamic_discover_callback
         canonical = page_url.split("#", 1)[0]
         if callback is None or canonical in self._dynamic_pages_observed:
@@ -2272,6 +2374,13 @@ class SourceResolver:
                 if not is_probable_url(target) or target in seen:
                     continue
                 seen.add(target)
+                if str(candidate.source or "") == "frame":
+                    if target.split("#", 1)[0] not in collection.frames_tried:
+                        frame_referer = str(candidate.referer or page_url).strip()
+                        players.append(
+                            (target, frame_referer if is_probable_url(frame_referer) else page_url)
+                        )
+                    continue
                 if collection.known_variant(target) or _variant_of_resolved(target, resolved_targets):
                     continue
                 player = str(candidate.group_key or "").strip()
@@ -2301,7 +2410,7 @@ class SourceResolver:
                     resolved_targets.append((result, descriptor))
                     continue
                 if result.state in _RESTRICTED_STATES:
-                    collection.refuse(result.state, _host(target), 1, result.detail)
+                    collection.refuse(result.state, _host(target), 1, result.detail, url=target)
 
             if not resolved_targets:
                 collection.note(
@@ -2446,7 +2555,11 @@ class SourceResolver:
             selectable = selectable[:MAX_SELECTABLE_CANDIDATES]
             budget.incomplete = True
 
-        restrictions = tuple(dict.fromkeys(collection.restrictions))
+        paired = dict.fromkeys(zip(collection.restrictions, collection.restricted_players))
+        restrictions = tuple(dict.fromkeys(pair for pair, _player in paired))
+        restricted_players = tuple(
+            dict.fromkeys(player for _pair, player in paired)
+        )
         if not selectable:
             if collection.page_failure is not None:
                 return collection.page_failure
@@ -2466,6 +2579,7 @@ class SourceResolver:
             target_candidates=descriptors,
             requires_target_selection=len(sources) > 1,
             restrictions=restrictions,
+            restricted_players=restricted_players,
             discovery_incomplete=budget.incomplete,
         )
 

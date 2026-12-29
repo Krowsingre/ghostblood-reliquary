@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl, Signal
@@ -248,6 +249,8 @@ class PreviewPage(QWidget):
     quality_requested = Signal(int, str)
     expand_requested = Signal()
     diagnostic = Signal(str)
+    # "Sign in" on the picker's restriction line: sign in to that player's site.
+    snatch_sign_in_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -343,6 +346,8 @@ class PreviewPage(QWidget):
         self.prompt_label = QLabel("", self.controls)
         self.prompt_label.setObjectName("PreviewPrompt")
         self.prompt_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.prompt_label.setTextFormat(Qt.TextFormat.RichText)
+        self.prompt_label.linkActivated.connect(self._prompt_link)
         self.prompt_label.hide()
 
         self.all_button = self._text_button("Download all")
@@ -603,26 +608,50 @@ class PreviewPage(QWidget):
     def download_all(self) -> bool:
         return self._snatch_mode and self.all_button.isChecked() and len(self._items) > 1
 
-    def set_snatch_mode(self, active: bool, notes: list[str] | tuple[str, ...] = ()) -> None:
+    def set_snatch_mode(
+        self,
+        active: bool,
+        notes: list[str] | tuple[str, ...] = (),
+        *,
+        sign_in_line: int = -1,
+    ) -> None:
         """Confirm-and-pick mode for media found on a page: no quality menu.
 
         ``notes`` are short information lines shown under the prompt, such as
-        how many files were found and which players couldn't be offered.
+        how many files were found and which players couldn't be offered. The
+        note at ``sign_in_line`` gets a "Sign in" link, which only ever acts
+        when the user clicks it.
         """
         self._snatch_mode = bool(active)
         self.all_button.blockSignals(True)
         self.all_button.setChecked(False)
         self.all_button.blockSignals(False)
-        lines = ["Is this the file you want? Download confirms it."] if active else []
+        lines = [html.escape("Is this the file you want? Download confirms it.")] if active else []
+        has_link = False
         if active:
-            lines.extend(str(line) for line in notes if str(line).strip())
+            for index, line in enumerate(notes):
+                text = str(line).strip()
+                if not text:
+                    continue
+                text = html.escape(text)
+                if index == sign_in_line:
+                    text += ' <a href="sign-in" style="color:#E9C77B;">Sign in</a>'
+                    has_link = True
+                lines.append(text)
         self._prompt_lines = max(1, len(lines))
-        self.prompt_label.setText("\n".join(lines))
+        self._prompt_has_link = has_link
+        self.prompt_label.setText("<br>".join(lines))
+        # Only a label with a link takes clicks; otherwise the video stays clickable.
+        self.prompt_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, not has_link)
         self.prompt_label.setVisible(active)
         self.download_button.setEnabled(True if active else not self._download_active)
         self._sync_time_controls()
         self._sync_nav()
         self._layout_chrome()
+
+    def _prompt_link(self, target: str) -> None:
+        if target == "sign-in" and self._snatch_mode:
+            self.snatch_sign_in_requested.emit()
 
     def _all_toggled(self, checked: bool) -> None:
         self.download_button.setText(

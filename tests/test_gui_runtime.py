@@ -1395,6 +1395,165 @@ class GuiRuntimeTests(unittest.TestCase):
         self.app.processEvents()
         return window, played
 
+    PLAYER = "https://player.locked.test/embed/3"
+
+    def _restricted_window(self, state: str = "authentication_required"):
+        from dataclasses import replace
+
+        window = self.build_window(0)
+        played: list[str] = []
+        window._preview_resolved = lambda res, token=None: played.append(res.inputs[0].url)  # type: ignore[method-assign]
+        window._inspect_next_download_source = lambda: None  # type: ignore[method-assign]
+        page_url = "https://page.example.test/f/clip.mp4"
+        window._inspection_urls = [page_url]
+        window._inspection_index = 0
+        result = replace(
+            self._snatch_result(2),
+            restrictions=((state, "player.locked.test"),),
+            restricted_players=((state, self.PLAYER),),
+        )
+        window._source_inspection_finished(page_url, result)
+        self.app.processEvents()
+        return window, played
+
+    def _settle(self, rounds: int = 40) -> None:
+        for _ in range(rounds):
+            self.app.processEvents()
+            QTest.qWait(20)
+
+    def test_picker_offers_sign_in_only_for_a_player_a_sign_in_can_open(self) -> None:
+        window, _played = self._restricted_window()
+        label = window.preview_page.prompt_label
+        self.assertIn('href="sign-in"', label.text())
+        self.assertIn("1 additional player requires sign-in.", label.text())
+        self.assertFalse(label.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents))
+        window._decline_snatch()
+        drm_window, _played = self._restricted_window("drm_protected")
+        drm_label = drm_window.preview_page.prompt_label
+        self.assertIn("1 additional player is DRM protected.", drm_label.text())
+        self.assertNotIn("href=", drm_label.text())
+
+    def test_cancelling_a_player_sign_in_returns_to_the_same_picker(self) -> None:
+        window, played = self._restricted_window()
+        page = window.preview_page
+        page.cycle(1)
+        self.assertEqual(page.current_index, 1)
+        with patch("ghostblood.download_controller.installed_cookie_browsers", return_value=["edge"]):
+            page.snatch_sign_in_requested.emit()
+            self._settle(30)
+        home = window.pages["home"]
+        self.assertEqual(window._current_page_id, "home")
+        self.assertTrue(home.sign_in_active())
+        self.assertEqual(window._signin_url, self.PLAYER)
+        self.assertEqual(home.sign_in.heading.text(), "Sign in to player.locked.test")
+        window._sign_in_cancelled()
+        self._settle()
+        self.assertEqual(window._current_page_id, "preview")
+        self.assertEqual(page.item_count, 2)
+        self.assertEqual(page.current_index, 1)
+        self.assertEqual(played[-1], "https://cdn.example.test/file2.mp4")
+        # The inspection that found these files is still waiting for the choice.
+        self.assertEqual(window._inspection_urls, ["https://page.example.test/f/clip.mp4"])
+        page.download_button.click()
+        self.assertEqual(
+            [item.resolved_url for item in window._inspection_items], ["https://cdn.example.test/file2.mp4"]
+        )
+
+    def _player_found(self, success: bool):
+        from dataclasses import replace
+
+        from ghostblood.source_resolver import ResolutionState, ResolvedSource
+
+        if not success:
+            return ResolvedSource(
+                success=False, state=ResolutionState.AUTHENTICATION_REQUIRED,
+                original_url="https://page.example.test/f/clip.mp4", error="still locked",
+            )
+        base = self._snatch_result(1)
+        return replace(
+            base,
+            resolved_url="https://cdn.locked.test/v3.mp4",
+            media_title="Locked video",
+            media_items=({"url": "https://cdn.locked.test/v3.mp4", "direct": True, "metadata": {}},),
+            selection_key="v3:lockedvideo",
+        )
+
+    def _sign_in_to_player(self, window, found):
+        from PySide6.QtCore import QObject, QTimer, Signal
+
+        from ghostblood.site_login import LoginResult, Outcome
+
+        started: list[tuple[str, str]] = []
+
+        class FakePlayerInspector(QObject):
+            status_changed = Signal(str)
+            finished_result = Signal(object)
+            finished = Signal()
+
+            def __init__(self, _store, page_url, player_url, _mode, parent=None, session_store=None):
+                super().__init__(parent)
+                started.append((page_url, player_url))
+
+            def isRunning(self) -> bool:
+                return False
+
+            def cancel(self) -> None:
+                pass
+
+            def start(self) -> None:
+                QTimer.singleShot(0, lambda: (self.finished_result.emit(found), self.finished.emit()))
+
+        cookies = [
+            {"name": "sid", "value": "PLAYER", "domain": ".locked.test", "path": "/", "expires": -1},
+            {"name": "page", "value": "PAGE", "domain": "page.example.test", "path": "/", "expires": -1},
+        ]
+        with patch("ghostblood.download_controller.installed_cookie_browsers", return_value=["edge"]), \
+                patch("ghostblood.download_controller.PlayerInspector", FakePlayerInspector):
+            window.preview_page.snatch_sign_in_requested.emit()
+            self._settle(30)
+            window._sign_in_finished(LoginResult(Outcome.SIGNED_IN, cookies=cookies))
+            self._settle()
+        return started
+
+    def test_signing_in_to_a_player_checks_only_that_player_and_adds_its_file(self) -> None:
+        window, played = self._restricted_window()
+        page = window.preview_page
+        page.cycle(1)
+        try:
+            started = self._sign_in_to_player(window, self._player_found(True))
+            self.assertEqual(started, [("https://page.example.test/f/clip.mp4", self.PLAYER)])
+            store = window.site_session_store
+            self.assertTrue(store.has_session_for(self.PLAYER))
+            # The page's own site gets nothing from the player's sign-in.
+            self.assertFalse(store.has_session_for("https://page.example.test/f/clip.mp4"))
+            self.assertEqual(window._current_page_id, "preview")
+            self.assertEqual(page.item_count, 3)
+            self.assertEqual(page.current_index, 1)
+            self.assertNotIn("sign-in", page.prompt_label.text())
+            self.assertIn("3 videos available", page.prompt_label.text())
+            page.all_button.click()
+            page.download_button.click()
+            self.assertEqual(
+                [item.resolved_url for item in window._inspection_items],
+                ["https://cdn.example.test/file1.mp4", "https://cdn.example.test/file2.mp4",
+                 "https://cdn.locked.test/v3.mp4"],
+            )
+            # Download All takes each distinct file exactly once.
+            self.assertEqual(len({item.resolved_url for item in window._inspection_items}), 3)
+        finally:
+            window.site_session_store.sign_out()
+
+    def test_a_player_that_still_refuses_after_sign_in_says_so_in_the_picker(self) -> None:
+        window, _played = self._restricted_window()
+        try:
+            self._sign_in_to_player(window, self._player_found(False))
+            page = window.preview_page
+            self.assertEqual(window._current_page_id, "preview")
+            self.assertEqual(page.item_count, 2)
+            self.assertIn("Signed in, but player.locked.test still would not give access.", page.prompt_label.text())
+        finally:
+            window.site_session_store.sign_out()
+
     def test_found_file_is_confirmed_in_preview_even_when_preview_is_locked(self) -> None:
         window, played = self._snatch_window(1)
         self.assertEqual(window._current_page_id, "preview")

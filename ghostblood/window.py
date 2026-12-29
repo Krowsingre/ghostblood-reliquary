@@ -443,6 +443,7 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         self.preview_page.prepare_requested.connect(self.prepare_preview)  # type: ignore[attr-defined]
         self.preview_page.download_requested.connect(self._download_from_preview)  # type: ignore[attr-defined]
         self.preview_page.item_requested.connect(self._preview_item_requested)  # type: ignore[attr-defined]
+        self.preview_page.snatch_sign_in_requested.connect(self._snatch_sign_in)  # type: ignore[attr-defined]
         self.preview_page.quality_requested.connect(self._preview_quality_requested)  # type: ignore[attr-defined]
         self.preview_page.close_requested.connect(self._close_preview_page)  # type: ignore[attr-defined]
         self.preview_page.expand_requested.connect(lambda: self.show_page("preview"))

@@ -718,5 +718,217 @@ class PreviewRoutingTests(unittest.TestCase):
         self.assertEqual(seen[0].headers, {"Referer": "https://gallery.test/"})
 
 
+class EmbeddedPlayerTests(unittest.TestCase):
+    """Update 2: players the hidden browser finds, frame identity, one-player checks."""
+
+    def test_a_player_address_the_browser_saw_is_tried_with_the_engines(self) -> None:
+        late = "https://p3.test/embed/3"
+        web = FakeWeb({PAGE: html(PAGE, "<html>a player is added by a script</html>")})
+        engines = FakeEngines()
+        engines.ytdlp[late] = video_payload("Vidhost", "v3", "https://cdn.p3.test/v3.mp4", title="Video three")
+
+        def discover(_url, _headers, _timeout_ms):
+            return (DynamicMediaCandidate(late, referer=PAGE, source="frame", group_key="top.f0"),)
+
+        result = resolver(web, engines, dynamic_discover_callback=discover).resolve(default_profiles(), PAGE, "video")
+        self.assertTrue(result.success, result.error)
+        self.assertEqual(result.media_title, "Video three")
+        self.assertEqual(result.original_url, PAGE)
+        self.assertEqual(parse_item_key(result.selection_key).kind, "verified")
+
+    def test_a_player_already_tried_from_the_html_is_not_tried_twice(self) -> None:
+        web, engines = two_players_and_an_ad()
+
+        def discover(_url, _headers, _timeout_ms):
+            return (DynamicMediaCandidate("https://p1.test/embed/1", referer=PAGE, source="frame"),)
+
+        resolver(web, engines, dynamic_discover_callback=discover).resolve(default_profiles(), PAGE, "video")
+        tries = [call for call in engines.calls if call[0] == "yt-dlp" and call[-1] == "https://p1.test/embed/1"]
+        self.assertEqual(len(tries), 1)
+
+    def test_the_first_video_of_two_different_frames_stays_two_files(self) -> None:
+        a, b = "https://cdn.test/a.mp4", "https://cdn.test/b.mp4"
+        web = FakeWeb({PAGE: html(PAGE, "<html>players</html>"), a: media(a), b: media(b)})
+
+        def discover(_url, _headers, _timeout_ms):
+            return (
+                DynamicMediaCandidate(a, referer=PAGE, source="dom-media", group_key="t1/media-0"),
+                DynamicMediaCandidate(b, referer=PAGE, source="dom-media", group_key="t2/media-0"),
+            )
+
+        result = resolver(web, FakeEngines(), dynamic_discover_callback=discover).resolve(default_profiles(), PAGE, "video")
+        self.assertTrue(result.success, result.error)
+        self.assertEqual(sorted(item.resolved_url for item in result.candidates), [a, b])
+
+    def test_restricted_players_keep_their_address_for_a_later_sign_in(self) -> None:
+        web, engines = two_players_and_an_ad()
+        web.pages[PAGE] = html(PAGE, (
+            '<iframe src="https://p1.test/embed/1"></iframe>'
+            '<iframe src="https://locked.test/embed/3"></iframe>'
+        ))
+        engines.ytdlp["https://locked.test/embed/3"] = ("error", "ERROR: Sign in to confirm you are allowed to watch")
+        result = resolver(web, engines).resolve(default_profiles(), PAGE, "video")
+        self.assertEqual(result.restricted_players, (("authentication_required", "https://locked.test/embed/3"),))
+        from ghostblood.download_controller import snatch_sign_in_player
+
+        self.assertEqual(snatch_sign_in_player(result), "https://locked.test/embed/3")
+        drm = replace(result, restricted_players=(("drm_protected", "https://locked.test/embed/3"),))
+        self.assertEqual(snatch_sign_in_player(drm), "")
+
+    def test_checking_one_player_again_gives_page_files_keyed_like_the_page(self) -> None:
+        locked = "https://locked.test/embed/3"
+        web, engines = two_players_and_an_ad()
+        web.pages[PAGE] = html(PAGE, f'<iframe src="https://p1.test/embed/1"></iframe><iframe src="{locked}"></iframe>')
+        engines.ytdlp[locked] = video_payload("Vidhost", "v3", "https://cdn.locked.test/v3.mp4", title="Locked video")
+        only = resolver(web, engines).resolve_player(default_profiles(), PAGE, locked, "video")
+        self.assertTrue(only.success, only.error)
+        self.assertEqual(only.original_url, PAGE)
+        self.assertEqual(only.media_title, "Locked video")
+        # Only the player was asked; the page and its other player were not.
+        self.assertNotIn(PAGE, web.requests)
+        self.assertFalse([c for c in engines.calls if c[-1] == "https://p1.test/embed/1"])
+        # The whole page, checked later (a refresh), keys that file the same way.
+        page = resolver(web, engines).resolve(default_profiles(), PAGE, "video")
+        keys = {item.selection_key for item in page.candidates}
+        self.assertIn(only.selection_key, keys)
+        chosen = queue_items_from_source(only)[0]
+        self.assertEqual(select_source_item(page, chosen.item_key).url, chosen.url)
+
+    def test_checking_a_player_that_still_refuses_says_so(self) -> None:
+        locked = "https://locked.test/embed/3"
+        engines = FakeEngines()
+        engines.ytdlp[locked] = ("error", "ERROR: Sign in to confirm you are allowed to watch")
+        result = resolver(FakeWeb({}), engines).resolve_player(default_profiles(), PAGE, locked, "video")
+        self.assertFalse(result.success)
+        self.assertEqual(result.state, ResolutionState.AUTHENTICATION_REQUIRED)
+
+    def test_merging_a_players_files_keeps_every_file_and_drops_its_restriction(self) -> None:
+        from ghostblood.download_controller import merge_player_files, snatch_notes
+
+        locked = "https://locked.test/embed/3"
+        web, engines = two_players_and_an_ad()
+        web.pages[PAGE] = html(PAGE, (
+            f'<script>var creative = "{AD}";</script>'
+            f'<iframe src="https://p1.test/embed/1"></iframe><iframe src="{locked}"></iframe>'
+        ))
+        engines.ytdlp[locked] = ("error", "ERROR: Sign in to confirm you are allowed to watch")
+        saved = resolver(web, engines).resolve(default_profiles(), PAGE, "video")
+        engines.ytdlp[locked] = video_payload("Vidhost", "v3", "https://cdn.locked.test/v3.mp4", title="Locked video")
+        found = resolver(web, engines).resolve_player(default_profiles(), PAGE, locked, "video")
+        merged = merge_player_files(saved, locked, found)
+        self.assertEqual(
+            [item.resolved_url for item in merged.candidates],
+            [*(item.resolved_url for item in saved.candidates), "https://cdn.locked.test/v3.mp4"],
+        )
+        self.assertEqual(merged.restrictions, ())
+        self.assertEqual(merged.restricted_players, ())
+        self.assertEqual(snatch_notes(merged, 3), ["3 videos available"])
+        # Merging the same player twice adds nothing.
+        again = merge_player_files(merged, locked, found)
+        self.assertEqual(len(again.candidates), 3)
+
+
+class PlayerSignInCookieTests(unittest.TestCase):
+    def test_a_player_sign_in_keeps_only_that_sites_cookies(self) -> None:
+        from ghostblood.site_sessions import SiteSessionStore
+
+        with __import__("tempfile").TemporaryDirectory() as folder:
+            store = SiteSessionStore(Path(folder))
+            try:
+                added = store.add_browser_cookies(
+                    [
+                        {"name": "sid", "value": "P", "domain": ".locked.test", "path": "/"},
+                        {"name": "sso", "value": "X", "domain": "login.other.test", "path": "/"},
+                        {"name": "page", "value": "Y", "domain": "page.test", "path": "/"},
+                    ],
+                    only_for=["https://player.locked.test/embed/3"],
+                )
+                self.assertEqual(added, 1)
+                self.assertTrue(store.has_session_for("https://player.locked.test/embed/3"))
+                self.assertFalse(store.has_session_for(PAGE))
+                self.assertFalse(store.has_session_for("https://login.other.test/"))
+            finally:
+                store.sign_out()
+
+
+class _TwoSiteHandler:
+    """Pages for the real-browser test: a page with players on another site."""
+
+    ports: dict[str, int] = {}
+
+    @classmethod
+    def make(cls):
+        from http.server import BaseHTTPRequestHandler
+
+        ports = cls.ports
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                from urllib.parse import urlparse
+
+                path = urlparse(self.path).path
+                other = ports.get("players", 0)
+                pages = {
+                    "/page": (
+                        "<html><head><title>P</title></head><body>"
+                        "<video src='/ad.mp4' autoplay muted></video>"
+                        f"<iframe src='http://localhost:{other}/player1'></iframe>"
+                        "<script>setTimeout(()=>{const f=document.createElement('iframe');"
+                        f"f.src='http://localhost:{other}/player2';document.body.appendChild(f);}},200);</script>"
+                        "<iframe src='/same'></iframe></body></html>"
+                    ),
+                    "/same": "<html><body><video src='/same-clip.mp4'></video></body></html>",
+                    "/player1": "<html><body><video src='/movie1.mp4'></video></body></html>",
+                    "/player2": "<html><body><video src='/movie2.mp4'></video></body></html>",
+                }
+                body = pages.get(path, "").encode()
+                self.send_response(200 if body else 404)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(body)
+
+        return Handler
+
+
+def _browser_available() -> bool:
+    try:
+        from ghostblood.hidden_browser import find_browser
+
+        return bool(find_browser())
+    except Exception:
+        return False
+
+
+@unittest.skipUnless(_browser_available(), "needs Edge or Chrome")
+class HiddenBrowserFollowsPlayersTests(unittest.TestCase):
+    def test_players_on_another_site_and_added_by_scripts_are_seen(self) -> None:
+        import os
+        from http.server import ThreadingHTTPServer
+
+        from ghostblood.dynamic_media import discover_dynamic_media
+
+        handler = _TwoSiteHandler.make()
+        page_server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        player_server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        _TwoSiteHandler.ports["players"] = player_server.server_port
+        for server in (page_server, player_server):
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+        os.environ.setdefault("GHOSTBLOOD_BROWSER_NO_SANDBOX", "1")
+        found = discover_dynamic_media(f"http://127.0.0.1:{page_server.server_port}/page", {}, 12000)
+        by_name = {item.url.rsplit("/", 1)[-1]: item for item in found}
+        for name in ("ad.mp4", "same-clip.mp4", "movie1.mp4", "movie2.mp4"):
+            self.assertIn(name, by_name)
+        # Each player's first video carries its own frame, so none merge.
+        keys = [by_name[name].group_key for name in ("ad.mp4", "same-clip.mp4", "movie1.mp4", "movie2.mp4")]
+        self.assertEqual(len(set(keys)), 4, keys)
+        players = {item.url.rsplit("/", 1)[-1] for item in found if item.source == "frame"}
+        self.assertTrue({"player1", "player2", "same"} <= players, players)
+
+
 if __name__ == "__main__":
     unittest.main()

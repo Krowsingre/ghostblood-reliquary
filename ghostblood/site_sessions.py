@@ -226,12 +226,23 @@ class SiteSessionStore:
             for cookie in jar:
                 _COOKIES[(cookie.domain, cookie.path, cookie.name)] = cookie
 
-    def add_browser_cookies(self, cookies: Iterable[dict[str, Any]]) -> int:
-        """Remember the cookies a hidden-browser sign-in produced (memory only)."""
+    def add_browser_cookies(
+        self, cookies: Iterable[dict[str, Any]], *, only_for: Iterable[str] = (),
+    ) -> int:
+        """Remember the cookies a hidden-browser sign-in produced (memory only).
+
+        ``only_for`` keeps just the cookies those sites would be sent, so a
+        sign-in to an embedded player's site leaves every other site alone.
+        """
+        hosts = [h for h in ((urlparse(u).hostname or "").casefold() for u in only_for) if h]
         added = 0
         with _LOCK:
             for item in cookies:
                 cookie = _cookie_from_cdp(item)
+                if cookie is not None and hosts and not any(
+                    _host_matches(host, cookie.domain) for host in hosts
+                ):
+                    continue
                 if cookie is not None:
                     _COOKIES[(cookie.domain, cookie.path, cookie.name)] = cookie
                     added += 1
