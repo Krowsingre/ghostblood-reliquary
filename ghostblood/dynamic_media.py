@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlparse
 
 from .source_resolver import DynamicMediaCandidate
@@ -184,14 +184,31 @@ _COLLECT_SCRIPT = r"""
 """
 
 
+class _Cancelled(Exception):
+    pass
+
+
 def discover_dynamic_media(
     url: str,
     headers: dict[str, str],
     timeout_ms: int = DEFAULT_DISCOVERY_TIMEOUT_MS,
+    *,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> tuple[DynamicMediaCandidate, ...]:
+    """Observe ``url`` in a hidden browser and report the media it loads.
+
+    ``cancel_check`` is polled at least every half second; on Cancel the
+    browser is closed and nothing is returned.
+    """
     from .hidden_browser import BrowserUnavailable, CDPError, HiddenBrowser, find_browser
 
-    if not find_browser():
+    cancelled = cancel_check or (lambda: False)
+
+    def check() -> None:
+        if cancelled():
+            raise _Cancelled()
+
+    if not find_browser() or cancelled():
         return ()
     deadline = time.monotonic() + max(1_000, int(timeout_ms)) / 1000.0
     observed: dict[str, _ObservedCandidate] = {}
@@ -254,14 +271,31 @@ def discover_dynamic_media(
                 browser.call("Network.setCookies", {"cookies": cookies})
             if extra:
                 browser.call("Network.setExtraHTTPHeaders", {"headers": extra})
+            check()
             browser.call("Page.navigate", {"url": url})
             remaining = lambda: max(0.0, deadline - time.monotonic())  # noqa: E731
-            browser.wait_until_loaded(min(remaining(), 12.0))
+            load_deadline = time.monotonic() + min(remaining(), 12.0)
+            # Let the navigation commit before asking for readyState, so the
+            # blank start page can't answer "complete".
+            absorb(browser.drain_events(0.4))
+            while time.monotonic() < load_deadline:
+                check()
+                try:
+                    if browser.evaluate("document.readyState", timeout=2) == "complete":
+                        break
+                except CDPError:
+                    pass  # the page is changing under us
+                absorb(browser.drain_events(0.3))
+            check()
             try:
                 browser.evaluate(_PRIME_SCRIPT, timeout=5)
             except CDPError:
                 pass
-            absorb(browser.drain_events(min(SETTLE_DELAY_MS / 1000.0, remaining())))
+            settle_until = time.monotonic() + min(SETTLE_DELAY_MS / 1000.0, remaining())
+            while time.monotonic() < settle_until:
+                check()
+                absorb(browser.drain_events(min(0.5, max(0.01, settle_until - time.monotonic()))))
+            check()
             try:
                 values = browser.evaluate(_COLLECT_SCRIPT, timeout=min(8.0, max(1.0, remaining())))
             except CDPError:
@@ -281,7 +315,7 @@ def discover_dynamic_media(
                         height=item.get("height"),
                         group_key=item.get("group_key"),
                     )
-    except (BrowserUnavailable, CDPError, OSError):
+    except (BrowserUnavailable, CDPError, OSError, _Cancelled):
         return ()
 
     ordered = sorted(observed.values(), key=lambda item: (-item.score, item.order))

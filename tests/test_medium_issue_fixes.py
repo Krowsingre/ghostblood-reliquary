@@ -276,38 +276,6 @@ class ChecksumTests(unittest.TestCase):
         self.assertIn("SHA-256", result.message)
 
 
-class ChosenVideoNoteTests(unittest.TestCase):
-    def _source(self, **kwargs):
-        from ghostblood.source_resolver import ResolvedSource, ResolutionState
-
-        base = dict(
-            success=True, state=ResolutionState.DOWNLOADABLE, original_url="https://x.test/p",
-            resolved_url="https://cdn.test/long.mp4", media_title="Page",
-        )
-        base.update(kwargs)
-        return ResolvedSource(**base)
-
-    def test_names_the_chosen_video_when_a_page_has_several(self) -> None:
-        from ghostblood.download_controller import chosen_video_note
-
-        source = self._source(
-            requires_target_selection=True,
-            target_candidates=(
-                {"url": "https://cdn.test/short.mp4", "title": "Trailer", "duration_seconds": 30},
-                {"url": "https://cdn.test/long.mp4", "title": "Full Episode", "duration_seconds": 3725},
-            ),
-        )
-        self.assertEqual(
-            chosen_video_note(source),
-            "2 videos on this page. Downloading Full Episode (1:02:05).",
-        )
-
-    def test_no_note_for_a_single_video(self) -> None:
-        from ghostblood.download_controller import chosen_video_note
-
-        self.assertEqual(chosen_video_note(self._source()), "")
-
-
 class RecorderInterruptTests(unittest.TestCase):
     def test_hidden_console_recorders_get_ctrl_c_through_the_console(self) -> None:
         from ghostblood.console_signals import HIDDEN_CONSOLE, interrupt_recorder

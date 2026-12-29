@@ -80,12 +80,18 @@ from .source_resolver import (
 _PROCESS_IDLE_TIMEOUT = 900.0
 
 
-def _discover_dynamic_media(url: str, headers: dict[str, str], timeout_ms: int):
+def _discover_dynamic_media(
+    url: str,
+    headers: dict[str, str],
+    timeout_ms: int,
+    *,
+    cancel_check: Callable[[], bool] | None = None,
+):
     # Hidden-browser discovery is a late-stage capability. Import it only when
-    # SourceResolver has exhausted normal engines and static embed parsing.
+    # SourceResolver searches a page no site extractor recognises.
     from .dynamic_media import discover_dynamic_media
 
-    return discover_dynamic_media(url, headers, timeout_ms)
+    return discover_dynamic_media(url, headers, timeout_ms, cancel_check=cancel_check)
 
 
 @dataclass(frozen=True)
@@ -1371,7 +1377,7 @@ class DownloadWorker(QThread):
             return self._cancelled_result()
         self._emit_progress(stage)
         resolver = SourceResolver(
-            run_capture=lambda args: self._run_capture(args, timeout=90),
+            run_capture=lambda args, timeout=90: self._run_capture(args, timeout=timeout),
             run_capture_split=self._run_resolver_capture,
             cancel_check=lambda: self._cancel_requested,
             which_executable=sandbox_which,

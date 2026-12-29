@@ -12,6 +12,7 @@ ACTIVE_TEST_FILES = {
     "test_failure_evidence.py",
     "test_gallery_dl_isolation.py",
     "test_gallery_selection.py",
+    "test_multi_source_discovery.py",
     "test_medium_issue_fixes.py",
     "test_nearby_approval.py",
     "test_nearby_transfer.py",

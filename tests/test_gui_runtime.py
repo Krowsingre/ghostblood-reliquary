@@ -1337,6 +1337,8 @@ class GuiRuntimeTests(unittest.TestCase):
 
 
     def _snatch_result(self, count: int):
+        from dataclasses import replace
+
         from ghostblood.source_resolver import ResolutionState, ResolvedSource, ResolverDiagnostic
 
         def descriptor(index: int) -> dict:
@@ -1351,22 +1353,33 @@ class GuiRuntimeTests(unittest.TestCase):
                 "metadata": {},
             }
 
-        candidates = tuple(descriptor(i) for i in range(1, count + 1))
-        return ResolvedSource(
-            success=True,
-            state=ResolutionState.DOWNLOADABLE,
-            original_url="https://page.example.test/f/clip.mp4",
-            resolved_url=candidates[0]["url"],
-            method="direct-media",
-            profile_id="yt-dlp",
-            profile_name="yt-dlp",
-            protocol="http",
-            media_items=({"url": candidates[0]["url"], "direct": True, "metadata": {}},),
-            target_candidates=candidates if count > 1 else (),
+        descriptors = tuple(descriptor(i) for i in range(1, count + 1))
+
+        def source(item: dict) -> ResolvedSource:
+            return ResolvedSource(
+                success=True,
+                state=ResolutionState.DOWNLOADABLE,
+                original_url="https://page.example.test/f/clip.mp4",
+                resolved_url=item["url"],
+                method="direct-media",
+                profile_id="yt-dlp",
+                profile_name="yt-dlp",
+                protocol="http",
+                media_title=item["title"],
+                media_items=({"url": item["url"], "direct": True, "metadata": {}},),
+                request_headers=item["request_headers"],
+                has_audio=True,
+                has_video=True,
+                diagnostics=(ResolverDiagnostic("yt-dlp", ResolutionState.UNSUPPORTED, "Unsupported URL"),),
+            )
+
+        # Page discovery hands over every file as a complete source of its own.
+        candidates = tuple(source(item) for item in descriptors)
+        return replace(
+            candidates[0],
+            candidates=candidates if count > 1 else (),
+            target_candidates=descriptors if count > 1 else (),
             requires_target_selection=count > 1,
-            has_audio=True,
-            has_video=True,
-            diagnostics=(ResolverDiagnostic("yt-dlp", ResolutionState.UNSUPPORTED, "Unsupported URL"),),
         )
 
     def _snatch_window(self, count: int):
