@@ -150,3 +150,31 @@ each of its files keeps its `v2:` key inside it (`~i`).
   which uses the candidate's own engine and headers.
 - A gallery previews its first file.
 - A failed preview affects only that item.
+
+## Measurements (Update 3)
+
+Measured on Linux with the real yt-dlp, gallery-dl, ffprobe and headless
+Chrome. The test page is local: an autoplaying advertisement `<video>` and N
+iframes, each on another site with one video. Engine runs are counted per
+process. The inspection after discovery ran one file at a time here; the app
+runs 4 at a time.
+
+| Iframes | Time to the picker | Files offered | yt-dlp runs | gallery-dl runs | ffprobe runs |
+|---|---|---|---|---|---|
+| 1 | 7.1 s | 2 | 4 | 2 | 3 |
+| 5 | 12.7 s | 6 | 12 | 2 | 7 |
+| 20 | 21.4 s | 12, with "Some players could not be checked." | 24 | 2 | 10 |
+
+- Each player costs two yt-dlp runs. The first is the discovery attempt, which
+  counts towards the limit of 12. The second is the capability inspection that
+  every offered file gets after discovery. Those inspections stay inside the
+  45 s deadline too: each gets the time that is left, and once the time is gone
+  the rest are skipped. A skipped file's capabilities are checked when its
+  download starts.
+- One file that arrives two ways counts once: a site extractor's answer for a
+  player and a tag on the page pointing to the same file address.
+- On 20 iframes, the 12-file limit stopped the search well inside the 45 s
+  deadline.
+- The reported page itself was never loaded here, because its site isn't
+  reachable from the build environment. A check on Windows against that page
+  is still to be done by hand.

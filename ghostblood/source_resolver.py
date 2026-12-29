@@ -1255,6 +1255,21 @@ def _candidate_descriptor(source: "ResolvedSource") -> dict[str, Any]:
     }
 
 
+def _direct_file_urls(source: "ResolvedSource") -> list[str]:
+    """The address of the file itself, when the source says what it is."""
+    if source.is_grouped:
+        return []
+    first = dict((source.media_items or source.entries or ({},))[0] or {})
+    metadata = dict(first.get("metadata") or {})
+    urls: list[str] = []
+    if source.method in {"direct-media", "hls", "dash"}:
+        urls.append(str(source.resolved_url or ""))
+    if first.get("direct"):
+        urls.append(str(first.get("url") or ""))
+    urls.append(str(metadata.get("url") or ""))
+    return [url for url in urls if is_probable_url(url)]
+
+
 def _selection_evidence_key(source: "ResolvedSource") -> str:
     """A ``v3:`` key from media-level evidence, or ``""`` when there is none."""
     first = dict((source.media_items or source.entries or ({},))[0] or {})
@@ -1339,6 +1354,7 @@ class SourceResolver:
         self._budget: _DiscoveryBudget | None = None
         self._budget_parent_phase = False
         self._discovery_notes: list[ResolverDiagnostic] = []
+        self._finalize_budget: _DiscoveryBudget | None = None
 
     def _capture(self, args: list[str]) -> tuple[int, str | list[str], str | list[str]]:
         """Run a resolver command while keeping structured stdout separate from diagnostics.
@@ -1374,6 +1390,7 @@ class SourceResolver:
     def resolve(self, profiles: Iterable[DownloadProfile], url: str, mode: str) -> ResolvedSource:
         self._dynamic_pages_observed.clear()
         self._pages_fetched = 0
+        self._finalize_budget = None
         result = self._resolve(profiles, url, mode)
         return self._finish_resolution(result, url)
 
@@ -1415,6 +1432,7 @@ class SourceResolver:
         finally:
             self._budget = None
             self._budget_parent_phase = False
+        self._finalize_budget = budget
         outcome = self._discovery_result(collection, budget, page_url, checked, ())
         if not isinstance(outcome, ResolvedSource):
             diagnostic = outcome or ResolverDiagnostic(
@@ -1430,12 +1448,24 @@ class SourceResolver:
             return self._finalize(result, url)
         # Every file found on the page is completed on its own (capabilities,
         # headers, per-item identities), so whichever the user picks is whole.
-        finished: list[ResolvedSource] = []
-        for candidate in result.candidates:
-            done = self._finalize(replace(candidate, candidates=()), url)
-            if not done.success:
-                return done
-            finished.append(done)
+        # The discovery deadline still holds here: probes get the time that is
+        # left, and once it is gone the rest are skipped (their capabilities
+        # stay unknown and are checked again when the download starts).
+        budget = self._finalize_budget
+        self._finalize_budget = None
+        if budget is not None:
+            budget.parent_observed = True
+        self._budget = budget
+        try:
+            finished: list[ResolvedSource] = []
+            for candidate in result.candidates:
+                done = self._finalize(replace(candidate, candidates=()), url)
+                if not done.success:
+                    return done
+                finished.append(done)
+        finally:
+            self._budget = None
+        incomplete = result.discovery_incomplete or bool(budget is not None and budget.incomplete)
         primary = finished[0]
         return replace(
             primary,
@@ -1444,7 +1474,7 @@ class SourceResolver:
             requires_target_selection=len(finished) > 1,
             restrictions=result.restrictions,
             restricted_players=result.restricted_players,
-            discovery_incomplete=result.discovery_incomplete,
+            discovery_incomplete=incomplete,
         )
 
     def _finalize(self, result: ResolvedSource, url: str) -> ResolvedSource:
@@ -1604,6 +1634,9 @@ class SourceResolver:
         return outcomes
 
     def _inspect_capabilities(self, item: dict, result: ResolvedSource) -> tuple[dict, str]:
+        budget = self._budget
+        if budget is not None and not budget.has_time(minimum=1.0):
+            return {}, "discovery deadline reached"
         target = str(item.get("url") or result.resolved_url or result.original_url)
         if not is_probable_url(target):
             return {}, "no inspectable URL"
@@ -2022,6 +2055,7 @@ class SourceResolver:
         finally:
             self._budget = None
             self._budget_parent_phase = False
+        self._finalize_budget = budget
         return self._discovery_result(collection, budget, original_url, checked, diagnostics)
 
     def _collect_generic(
@@ -2371,10 +2405,13 @@ class SourceResolver:
             resolved_targets: list[tuple[ResolvedSource, dict[str, Any]]] = []
             for candidate in candidates:
                 target = str(candidate.url or "").strip()
-                if not is_probable_url(target) or target in seen:
+                is_player = str(candidate.source or "") == "frame"
+                # A player address that looks like a file is tried both ways.
+                seen_as = ("frame:" + target) if is_player else target
+                if not is_probable_url(target) or seen_as in seen:
                     continue
-                seen.add(target)
-                if str(candidate.source or "") == "frame":
+                seen.add(seen_as)
+                if is_player:
                     if target.split("#", 1)[0] not in collection.frames_tried:
                         frame_referer = str(candidate.referer or page_url).strip()
                         players.append(
@@ -2534,13 +2571,22 @@ class SourceResolver:
             source = replace(item.source, original_url=original_url)
             descriptor = dict(item.descriptor or _candidate_descriptor(source))
             key = _selection_evidence_key(source)
-            dedupe = key or "url:" + stable_url_identity(str(source.resolved_url or ""))
-            if dedupe in seen_keys:
+            # The same file can arrive as a site extractor's answer (keyed by
+            # its media id) and as a tag on the page (keyed by its address):
+            # its direct file address is compared too.
+            file_urls = {
+                "url:" + stable_url_identity(url)
+                for url in _direct_file_urls(source)
+                if url
+            }
+            dedupe = {key} if key else set()
+            dedupe |= file_urls or {"url:" + stable_url_identity(str(source.resolved_url or ""))}
+            if dedupe & seen_keys:
                 continue
             if stable_url_identity(str(source.resolved_url or "")) in variant_urls:
                 # One rendition of a master manifest that is already listed.
                 continue
-            seen_keys.add(dedupe)
+            seen_keys |= dedupe
             duration = _number(descriptor.get("duration_seconds"))
             source = replace(
                 source,

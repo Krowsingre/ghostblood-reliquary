@@ -263,7 +263,10 @@ def discover_dynamic_media(
     def observe(item_url: str, referer: str, resource_type: str, source: str, **hints: Any) -> None:
         nonlocal order
         if source == "frame":
-            if item_url not in frames and _candidate_score(item_url) <= 0 and _is_page_url(item_url):
+            # Every player address is kept for the engines, whatever it ends
+            # in: a page can be served from an address ending in .mp4. One that
+            # looks like a file is also offered as a file.
+            if item_url not in frames and _is_page_url(item_url):
                 order += 1
                 frames[item_url] = _ObservedCandidate(
                     url=item_url,
@@ -271,7 +274,6 @@ def discover_dynamic_media(
                     source="frame", score=0, order=order,
                     group_key=str(hints.get("group_key") or "").strip(),
                 )
-                return
             if _candidate_score(item_url) <= 0:
                 return
             source = "frame-media"
@@ -310,11 +312,15 @@ def discover_dynamic_media(
             # Player frames from other sites: session id -> frame tag.
             followed: dict[str, str] = {}
             pending: list[tuple[str, dict[str, Any]]] = []
+            # Tags are never reused, even after a frame goes away, so two
+            # players can't end up with the same group keys.
+            attached = [0]
 
             def follow(session: str, info: dict[str, Any]) -> None:
-                if session in followed or len(followed) >= MAX_FOLLOWED_FRAMES:
+                if session in followed or attached[0] >= MAX_FOLLOWED_FRAMES:
                     return
-                tag = f"t{len(followed) + 1}"
+                attached[0] += 1
+                tag = f"t{attached[0]}"
                 followed[session] = tag
                 frame_url = str(info.get("url") or "")
                 observe(frame_url, url, "", "frame", group_key=tag)
