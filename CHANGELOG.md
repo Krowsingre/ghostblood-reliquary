@@ -7,6 +7,8 @@
 - A player that needs sign-in or is DRM protected no longer hides the rest of the page; the picker names it in a short line. "Some players could not be checked." appears when the search stopped at a limit.
 - Searching a page has separate limits for page fetches, engine runs, inspected files and browser looks, and 45 seconds overall, with time kept for the page's own player. Cancel stops it within about a second.
 - Picker preview plays players and galleries through their own engine.
+- The hidden browser now looks inside embedded players, including players from another site and players a page adds with a script. Each player's videos are kept apart, so two players never merge into one choice.
+- When a player on another site needs a sign-in, its line in the picker has a **Sign in** link. The card names that player's site, and the sign-in is kept for that site only. Cancel goes back to the same picker. After signing in, only that player is checked again and its files are added to the picker; nothing already offered is lost. DRM-protected players never offer a sign-in.
 - See docs/MULTI_SOURCE_DISCOVERY.md.
 
 ## v1.2.13 Alpha - Sign-ins, Audio Format, acceleration and resizable window

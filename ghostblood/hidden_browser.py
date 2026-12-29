@@ -281,6 +281,7 @@ class HiddenBrowser:
         self._session = ""
         self._next_id = 0
         self._events: list[dict[str, Any]] = []
+        self.user_agent_override: dict[str, Any] = {}
 
     # -- lifecycle -----------------------------------------------------
     def start(self) -> "HiddenBrowser":
@@ -336,10 +337,10 @@ class HiddenBrowser:
             version = self.call("Browser.getVersion")
             agent = str(version.get("userAgent", ""))
             if agent:
-                self.call(
-                    "Network.setUserAgentOverride",
-                    {"userAgent": agent.replace(*_USER_AGENT_FIX), "acceptLanguage": self.language},
-                )
+                self.user_agent_override = {
+                    "userAgent": agent.replace(*_USER_AGENT_FIX), "acceptLanguage": self.language,
+                }
+                self.call("Network.setUserAgentOverride", self.user_agent_override)
         except Exception:
             self.close()
             raise
@@ -410,13 +411,28 @@ class HiddenBrowser:
         self.close()
 
     # -- protocol ------------------------------------------------------
-    def call(self, method: str, params: dict | None = None, timeout: float = 20.0) -> dict:
+    def call(
+        self,
+        method: str,
+        params: dict | None = None,
+        timeout: float = 20.0,
+        *,
+        session: str | None = None,
+    ) -> dict:
+        """Send one DevTools command.
+
+        ``session`` sends it to another attached target (an embedded player's
+        frame) instead of the page; ``""`` sends it to the browser itself.
+        """
         if self._ws is None:
             raise CDPError("The browser is not running.")
         self._next_id += 1
         ident = self._next_id
         message_out: dict[str, Any] = {"id": ident, "method": method, "params": params or {}}
-        if self._session and not method.startswith(("Target.", "Browser.")):
+        if session is not None:
+            if session:
+                message_out["sessionId"] = session
+        elif self._session and not method.startswith(("Target.", "Browser.")):
             message_out["sessionId"] = self._session
         self._ws.send_text(json.dumps(message_out))
         deadline = time.monotonic() + timeout
@@ -450,11 +466,16 @@ class HiddenBrowser:
         return events
 
     # -- helpers -------------------------------------------------------
-    def evaluate(self, expression: str, timeout: float = 20.0) -> Any:
+    @property
+    def page_session(self) -> str:
+        return self._session
+
+    def evaluate(self, expression: str, timeout: float = 20.0, *, session: str | None = None) -> Any:
         result = self.call(
             "Runtime.evaluate",
             {"expression": expression, "returnByValue": True, "awaitPromise": True},
             timeout=timeout,
+            session=session,
         )
         if "exceptionDetails" in result:
             raise CDPError(str(result["exceptionDetails"].get("text", "script error")))

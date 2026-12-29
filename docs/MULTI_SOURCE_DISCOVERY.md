@@ -76,8 +76,45 @@ only downloadable files plus information lines:
 > Some players could not be checked.
 
 If nothing is downloadable, the strongest restriction is returned as before.
-In this update the line has no Sign in action. Signing in to a player on
-another site comes in Update 2.
+
+### Signing in to a player on another site
+
+When a player refused because it needs a sign-in (not DRM), its line ends in a
+**Sign in** link. Nothing happens until the user clicks it.
+
+- The sign-in card names the player's own site, never the page's
+  (`_snatch_sign_in`). The player's address comes from
+  `ResolvedSource.restricted_players`.
+- Every way of signing in is limited to that site: a hidden-browser sign-in
+  keeps only the cookies that site would be sent
+  (`add_browser_cookies(only_for=...)`), "Use my browser's sign-in" is set for
+  that site only, and a cookies file keeps only that site's cookies.
+- Cancel returns to the picker with every file and the same one in view. The
+  inspection waiting for the choice is untouched.
+- After signing in, only that player is checked again
+  (`SourceResolver.resolve_player`, run by `PlayerInspector`). Its files are
+  added after the ones already offered, keyed exactly as page discovery keys
+  them, so a later refresh of the page finds the same file. If the player
+  still refuses, the picker says "Signed in, but SITE still would not give
+  access."
+- A DRM-protected player never gets a Sign in link.
+- A page that itself needs a sign-in uses the existing sign-in card, as before.
+
+## Embedded players in the hidden browser
+
+The hidden browser follows players too (`dynamic_media.py`):
+
+- Players from another site run as their own browser targets.
+  `Target.setAutoAttach` (flattened) attaches to each, up to 8; its network
+  traffic is watched and the play and collect scripts run inside it.
+- Players on the same site are walked from the page's document, 3 levels deep.
+- Every media element's group key starts with its frame (`top/media-0`,
+  `top.f1/media-0`, `t1/media-0`), so the first video of two players never
+  merges.
+- Every player address the browser saw (including iframes a script added) is
+  returned with source `frame` and tried with the engines afterwards, like the
+  iframes in the page's HTML, up to 8 per page. Addresses already tried are
+  skipped.
 
 ## Identity of a chosen file
 
