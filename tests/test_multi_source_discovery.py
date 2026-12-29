@@ -902,6 +902,25 @@ class ReviewFollowUpTests(unittest.TestCase):
         self.assertGreaterEqual(len(result.candidates), 1)
 
 
+    def test_probes_during_the_parent_observation_may_use_its_reserved_time(self) -> None:
+        clock = [1000.0]
+        runtime = "https://cdn.test/runtime.mp4"
+        web = FakeWeb({PAGE: html(PAGE, "<html>player</html>"), runtime: media(runtime)})
+        engines = FakeEngines()
+        engines.ffprobe[runtime] = 300.0
+
+        def discover(url, _headers, _timeout_ms):
+            clock[0] += 30.0  # 15 s left: less than the parent page's 18 s reserve
+            return (DynamicMediaCandidate(runtime, referer=url, source="network:Media"),)
+
+        result = resolver(web, engines, dynamic_discover_callback=discover, clock=lambda: clock[0]).resolve(
+            default_profiles(), PAGE, "video"
+        )
+        self.assertTrue(result.success, result.error)
+        self.assertFalse(result.discovery_incomplete)
+        self.assertTrue(any(call[0] == "ffprobe" and call[-1] == runtime for call in engines.calls))
+
+
 class _TwoSiteHandler:
     """Pages for the real-browser test: a page with players on another site."""
 

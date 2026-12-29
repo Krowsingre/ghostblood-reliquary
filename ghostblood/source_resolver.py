@@ -1635,7 +1635,7 @@ class SourceResolver:
 
     def _inspect_capabilities(self, item: dict, result: ResolvedSource) -> tuple[dict, str]:
         budget = self._budget
-        if budget is not None and not budget.has_time(minimum=1.0):
+        if budget is not None and not budget.has_time(parent=self._budget_parent_phase, minimum=1.0):
             return {}, "discovery deadline reached"
         target = str(item.get("url") or result.resolved_url or result.original_url)
         if not is_probable_url(target):
