@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import ast
 import html
+import inspect
+import threading
+import time
 import http.cookiejar
 import json
 import re
 from concurrent.futures import ThreadPoolExecutor
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from html.parser import HTMLParser
 from pathlib import Path, PurePosixPath
@@ -20,6 +23,12 @@ from .failure_evidence import http_status, primary_error
 from .profiles import DownloadProfile, is_probable_url
 from .media_capabilities import normalize_capabilities
 from .media_identity import TEMPORARY_QUERY_KEYS, source_item_key, stable_url_identity
+from .selection_identity import (
+    is_generic_extractor,
+    is_generic_gallery_category,
+    media_evidence_key,
+    new_unverified_key,
+)
 from .runtime_tools import sandbox_ready_which as sandbox_which, ytdlp_runtime_args
 from .site_sessions import SiteSessionStore, browser_cookie_args
 
@@ -123,6 +132,21 @@ class ResolvedSource:
     # an executor decision.
     target_candidates: tuple[dict[str, Any], ...] = ()
     requires_target_selection: bool = False
+    # Page discovery: every selectable file found on one page, each a complete
+    # source of its own (handler, entries, headers, cookies, formats). The first
+    # one is this result itself. Empty for ordinary single-source results.
+    candidates: tuple["ResolvedSource", ...] = ()
+    # Players that were found but can't be offered: (state value, host).
+    restrictions: tuple[tuple[str, str], ...] = ()
+    # Discovery stopped at a limit or the deadline before every player was checked.
+    discovery_incomplete: bool = False
+    # False for page-level (generic) extractor results, which must not end
+    # discovery the way a site-specific extractor does.
+    authoritative: bool = True
+    # Identity of this file when it came from page discovery (see
+    # selection_identity.py): "v3:..." verified, "v3u:..." unverified, "" none.
+    selection_key: str = ""
+    selection_duration: float | None = None
     has_audio: bool | None = None
     has_video: bool | None = None
     capability_evidence: tuple[str, ...] = ()
@@ -206,7 +230,9 @@ DynamicDiscoverCallback = Callable[
     [str, dict[str, str], int], tuple[DynamicMediaCandidate, ...]
 ]
 DYNAMIC_DISCOVERY_TIMEOUT_MS = 12_000
-MAX_DYNAMIC_DISCOVERY_PAGES = 2
+# Hidden-browser observations per resolution, one of them kept for the parent
+# page (see _DiscoveryBudget).
+MAX_DYNAMIC_DISCOVERY_PAGES = 3
 MAX_DYNAMIC_TARGETS = 12
 
 
@@ -317,7 +343,13 @@ def _metadata_title(metadata: dict[str, Any]) -> str:
 
 
 def _dynamic_target_identity(descriptor: dict[str, Any]) -> tuple[Any, ...]:
-    """Conservatively group alternate representations of one logical target."""
+    """Group alternate renditions of one logical target, conservatively.
+
+    Only direct evidence groups files: the same media element reporting several
+    sources (its ``group_key``). A shared poster and duration are supporting
+    evidence at most; two different videos often share both (a site-wide
+    thumbnail, a fixed clip length), so they never group files on their own.
+    """
 
     page = stable_url_identity(str(descriptor.get("page_url") or ""))
     group_key = str(descriptor.get("group_key") or "").strip()
@@ -326,22 +358,8 @@ def _dynamic_target_identity(descriptor: dict[str, Any]) -> tuple[Any, ...]:
 
     url = stable_url_identity(str(descriptor.get("url") or ""))
     if url:
-        exact = ("url", url)
-    else:
-        exact = ("url", str(descriptor.get("url") or ""))
-
-    duration = _number(descriptor.get("duration_seconds"))
-    thumbnail = str(descriptor.get("thumbnail") or "").strip()
-    if duration and thumbnail and is_probable_url(thumbnail):
-        # Same poster + effectively identical duration on the same player page is
-        # strong evidence of bitrate/resolution variants of one media item.
-        return (
-            "media-fingerprint",
-            page,
-            round(duration, 1),
-            stable_url_identity(thumbnail),
-        )
-    return exact
+        return ("url", url)
+    return ("url", str(descriptor.get("url") or ""))
 
 
 def _dynamic_variant_rank(descriptor: dict[str, Any]) -> tuple[int, int, int, float, int]:
@@ -663,6 +681,11 @@ def _ytdlp_result(
     media_title = str(payload.get("title") or "").strip()
     artist_name = str(payload.get("uploader") or "").strip()
     protocol = str(payload.get("protocol") or "").strip().lower()
+    # A page-level (generic) extractor found something on a page no site
+    # extractor recognises. That is one candidate, not the page's answer.
+    authoritative = not is_generic_extractor(
+        payload.get("extractor_key") or payload.get("extractor")
+    )
 
     has_entries_field = "entries" in payload
     raw_entries = payload.get("entries", [])
@@ -695,6 +718,7 @@ def _ytdlp_result(
             is_grouped=True,
             entries=tuple(entries),
             media_items=tuple(entries),
+            authoritative=authoritative,
             is_live=False,
             protocol=protocol,
             available_formats=_normalized_formats(payload),
@@ -721,6 +745,7 @@ def _ytdlp_result(
         artist_name=artist_name,
         media_items=({"url": original_url, "metadata": payload},),
         is_grouped=False,
+        authoritative=authoritative,
         is_live=is_live,
         protocol=protocol,
         available_formats=_normalized_formats(payload),
@@ -755,9 +780,21 @@ def _gallery_item_records(output: str | list[str]) -> list[dict[str, Any]]:
     """Collect gallery-dl file-message records, whether or not their URL is direct."""
 
     records: list[dict[str, Any]] = []
+    directory: dict[str, Any] = {}
 
     def walk(value: Any) -> None:
+        nonlocal directory
         if isinstance(value, list):
+            if (
+                len(value) >= 2
+                and isinstance(value[0], int)
+                and value[0] == 2
+                and isinstance(value[1], dict)
+            ):
+                # A directory message. Its extractor classification is kept for
+                # the file messages that follow, which may not repeat it.
+                directory = dict(value[1])
+                return
             if (
                 len(value) >= 3
                 and isinstance(value[0], int)
@@ -765,7 +802,11 @@ def _gallery_item_records(output: str | list[str]) -> list[dict[str, Any]]:
                 and isinstance(value[2], dict)
             ):
                 target = value[1] if isinstance(value[1], str) else ""
-                records.append({"url": target, "metadata": dict(value[2])})
+                metadata = dict(value[2])
+                for key in ("category", "subcategory"):
+                    if key not in metadata and directory.get(key):
+                        metadata[key] = directory[key]
+                records.append({"url": target, "metadata": metadata})
                 return
             for item in value:
                 walk(item)
@@ -776,6 +817,37 @@ def _gallery_item_records(output: str | list[str]) -> list[dict[str, Any]]:
     for payload in _gallery_json_payloads(output):
         walk(payload)
     return records
+
+
+def _gallery_category(output: str | list[str]) -> str:
+    """The gallery-dl extractor category of ``--resolve-json`` output, or ``""``.
+
+    Real gallery-dl output names it in every directory and file message; a
+    directory message alone is enough.
+    """
+
+    found = ""
+
+    def walk(value: Any) -> None:
+        nonlocal found
+        if found:
+            return
+        if isinstance(value, list):
+            if (
+                len(value) >= 2
+                and isinstance(value[0], int)
+                and value[0] in {2, 3}
+            ):
+                kwdict = value[1] if value[0] == 2 else (value[2] if len(value) >= 3 else None)
+                if isinstance(kwdict, dict) and str(kwdict.get("category") or "").strip():
+                    found = str(kwdict["category"]).strip()
+                    return
+            for item in value:
+                walk(item)
+
+    for payload in _gallery_json_payloads(output):
+        walk(payload)
+    return found
 
 
 def _gallery_metadata_records(output: str | list[str]) -> list[dict[str, Any]]:
@@ -958,6 +1030,267 @@ def _script_media_urls(text: str) -> list[str]:
     return candidates
 
 
+# ----- page discovery limits ------------------------------------------------
+# Starting values; see docs/MULTI_SOURCE_DISCOVERY.md. Each limit is separate.
+DISCOVERY_DEADLINE_S = 45.0
+FETCH_TIMEOUT_S = 20.0
+ENGINE_TIMEOUT_S = 90.0
+MAX_ENGINE_ATTEMPTS = 12
+MAX_RAW_CANDIDATE_INSPECTIONS = 24
+RAW_INSPECTIONS_RESERVED_FOR_PARENT = 12
+MAX_BROWSER_OBSERVATIONS = MAX_DYNAMIC_DISCOVERY_PAGES  # one kept for the parent page
+MAX_INSPECTIONS_PER_PLAYER = 3
+MAX_SELECTABLE_CANDIDATES = MAX_DYNAMIC_TARGETS
+# Time kept back for the parent page's browser observation and the files it
+# finds, so slow engines on iframes can't use all of the deadline first.
+PARENT_OBSERVATION_RESERVE_S = DYNAMIC_DISCOVERY_TIMEOUT_MS / 1000.0 + 6.0
+CANCEL_POLL_S = 0.2
+
+_ORIGIN_FRAME = 0
+_ORIGIN_TAG = 1
+_ORIGIN_SCRIPT = 2
+_ORIGIN_DYNAMIC = 3
+_ORIGIN_GENERIC = 4
+
+_RESTRICTED_STATES = frozenset(
+    {
+        ResolutionState.DRM_PROTECTED,
+        ResolutionState.AUTHENTICATION_REQUIRED,
+        ResolutionState.SESSION_EXPIRED,
+    }
+)
+
+
+class _DiscoveryCancelled(Exception):
+    """The user cancelled: unfinished discovery is discarded."""
+
+
+@dataclass
+class _DiscoveryBudget:
+    clock: Callable[[], float]
+    deadline: float
+    reserve_s: float = 0.0
+    engine_attempts: int = MAX_ENGINE_ATTEMPTS
+    raw_inspections: int = MAX_RAW_CANDIDATE_INSPECTIONS
+    raw_reserved: int = 0
+    observations: int = MAX_BROWSER_OBSERVATIONS
+    parent_observed: bool = False
+    incomplete: bool = False
+
+    def remaining(self, *, parent: bool = False) -> float:
+        left = self.deadline - self.clock()
+        if not parent and not self.parent_observed:
+            left -= self.reserve_s
+        return left
+
+    def has_time(self, *, parent: bool = False, minimum: float = 0.5) -> bool:
+        if self.remaining(parent=parent) < minimum:
+            self.incomplete = True
+            return False
+        return True
+
+    def timeout(self, cap: float, *, parent: bool = False) -> float:
+        return max(1.0, min(float(cap), self.remaining(parent=parent)))
+
+    def take_engine(self) -> bool:
+        if self.engine_attempts <= 0:
+            self.incomplete = True
+            return False
+        self.engine_attempts -= 1
+        return True
+
+    def take_raw(self, *, parent: bool = False) -> bool:
+        held = 0 if (parent or self.parent_observed) else self.raw_reserved
+        if self.raw_inspections - held <= 0:
+            self.incomplete = True
+            return False
+        self.raw_inspections -= 1
+        return True
+
+    def take_observation(self, *, parent: bool = False) -> bool:
+        held = 0 if (parent or self.parent_observed) else 1
+        if self.observations - held <= 0:
+            self.incomplete = True
+            return False
+        self.observations -= 1
+        return True
+
+
+@dataclass
+class _Found:
+    source: "ResolvedSource"
+    origin: int
+    order: int
+    descriptor: dict[str, Any] | None = None
+
+
+@dataclass
+class _DiscoveryCollection:
+    found: list[_Found] = field(default_factory=list)
+    restrictions: list[tuple[str, str]] = field(default_factory=list)
+    restriction_diagnostics: list[ResolverDiagnostic] = field(default_factory=list)
+    diagnostics: list[ResolverDiagnostic] = field(default_factory=list)
+    page_failure: ResolverDiagnostic | None = None
+    frames_tried: set[str] = field(default_factory=set)
+    variants: set[str] = field(default_factory=set)
+
+    @property
+    def count(self) -> int:
+        return len(self.found)
+
+    def add(self, source: "ResolvedSource", origin: int, descriptor: dict[str, Any] | None = None) -> None:
+        self.found.append(_Found(source, origin, len(self.found), descriptor))
+        for variant in _manifest_variants(source):
+            self.variants.add(stable_url_identity(variant))
+
+    def known_variant(self, url: str) -> bool:
+        return stable_url_identity(url) in self.variants
+
+    def ordered(self) -> list[_Found]:
+        return sorted(self.found, key=lambda item: (item.origin, item.order))
+
+    def note(self, diagnostic: ResolverDiagnostic) -> None:
+        self.diagnostics.append(diagnostic)
+
+    def refuse(self, state: ResolutionState, host: str, depth: int, detail: str = "") -> None:
+        diagnostic = ResolverDiagnostic("embedded-media", state, detail or state.value)
+        if depth <= 0:
+            # The page itself refused: nothing on it can be reached.
+            if self.page_failure is None:
+                self.page_failure = diagnostic
+            return
+        self.restrictions.append((state.value, host))
+        self.restriction_diagnostics.append(diagnostic)
+
+    def page_problem(self, diagnostic: ResolverDiagnostic, depth: int) -> None:
+        if depth <= 0 and self.page_failure is None:
+            self.page_failure = diagnostic
+
+    def refuse_or_note(self, diagnostic: ResolverDiagnostic, host: str, depth: int) -> None:
+        if diagnostic.state in _RESTRICTED_STATES:
+            self.refuse(diagnostic.state, host, depth, diagnostic.detail)
+
+
+def _host(url: str) -> str:
+    host = (urlparse(str(url or "")).hostname or "").casefold()
+    return host[4:] if host.startswith("www.") else host
+
+
+def _manifest_variants(source: "ResolvedSource") -> tuple[str, ...]:
+    variants: list[str] = []
+    for item in source.media_items or ():
+        metadata = item.get("metadata") if isinstance(item, dict) else None
+        if isinstance(metadata, dict):
+            variants.extend(str(url) for url in metadata.get("manifest_variants") or () if url)
+    return tuple(variants)
+
+
+def _variant_of_resolved(
+    url: str, resolved: list[tuple["ResolvedSource", dict[str, Any]]]
+) -> bool:
+    stable = stable_url_identity(url)
+    return any(
+        stable == stable_url_identity(variant)
+        for source, _descriptor in resolved
+        for variant in _manifest_variants(source)
+    )
+
+
+def _with_descriptor_metadata(source: "ResolvedSource", descriptor: dict[str, Any]) -> "ResolvedSource":
+    """Keep what discovery learned (duration, size, probe results) on the source itself."""
+    metadata = dict(descriptor.get("metadata") or {})
+    items = list(source.media_items or ())
+    if items:
+        first = dict(items[0])
+        merged = dict(first.get("metadata") or {})
+        for key, value in metadata.items():
+            merged.setdefault(key, value)
+        first["metadata"] = merged
+        title = str(descriptor.get("title") or "").strip()
+        if title:
+            first.setdefault("title", title)
+        items[0] = first
+    title = str(descriptor.get("title") or source.media_title or "").strip()
+    return replace(
+        source,
+        media_items=tuple(items),
+        media_title=title or source.media_title,
+        source_title=source.source_title or title,
+    )
+
+
+def _candidate_descriptor(source: "ResolvedSource") -> dict[str, Any]:
+    first = dict((source.media_items or source.entries or ({},))[0] or {})
+    metadata = dict(first.get("metadata") or {})
+    width, height = _metadata_dimensions(metadata)
+    title = (
+        str(source.source_title if source.is_grouped else "").strip()
+        or str(first.get("title") or "").strip()
+        or _metadata_title(metadata)
+        or str(source.media_title or "").strip()
+    )
+    return {
+        "url": str(source.resolved_url or first.get("url") or ""),
+        "title": title,
+        "thumbnail": _metadata_thumbnail(metadata),
+        "duration_seconds": None if source.is_grouped else _metadata_duration(metadata),
+        "width": width,
+        "height": height,
+        "resolution": f"{width}x{height}" if width and height else "",
+        "method": source.method,
+        "profile_id": source.profile_id,
+        "is_grouped": source.is_grouped,
+        "item_count": len(source.media_items or source.entries or ()) if source.is_grouped else 1,
+    }
+
+
+def _selection_evidence_key(source: "ResolvedSource") -> str:
+    """A ``v3:`` key from media-level evidence, or ``""`` when there is none."""
+    first = dict((source.media_items or source.entries or ({},))[0] or {})
+    metadata = dict(first.get("metadata") or {})
+    gallery = (
+        source.method == "gallery-dl"
+        or source.profile_id == "gallery-dl"
+        or str(first.get("execution_profile_id") or "") == "gallery-dl"
+    )
+    if gallery and source.is_grouped:
+        handler_source = str(first.get("handler_source_url") or source.resolved_url or "")
+        return media_evidence_key(
+            method="gallery-dl",
+            resolved_url=handler_source,
+            metadata={"category": metadata.get("category")},
+            authoritative_extractor=source.authoritative,
+        )
+    media_url = ""
+    if source.method in {"direct-media", "hls", "dash"}:
+        media_url = str(source.resolved_url or first.get("url") or "")
+    elif first.get("direct"):
+        media_url = str(first.get("url") or "")
+    else:
+        # A yt-dlp single video: its direct file address, when it has one.
+        media_url = str(metadata.get("url") or "")
+    return media_evidence_key(
+        method=source.method if source.method in {"direct-media", "hls", "dash"} else (
+            "direct-media" if media_url and not first.get("handler_backed") else source.method
+        ),
+        resolved_url=str(source.resolved_url or ""),
+        metadata=metadata if not gallery else {},
+        authoritative_extractor=source.authoritative and not gallery,
+        media_url=media_url,
+    )
+
+
+def _accepts_keyword(function: Callable[..., Any], name: str) -> bool:
+    try:
+        parameters = inspect.signature(function).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in parameters or any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
+    )
+
+
+
 class SourceResolver:
     """Source-neutral resolver shared by inspection, download, and Preview."""
 
@@ -973,6 +1306,7 @@ class SourceResolver:
         fetch_callback: FetchCallback | None = None,
         dynamic_discover_callback: DynamicDiscoverCallback | None = None,
         max_parallel_inspections: int = 1,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         # More than one only when the caller's run_capture can run concurrently
         # and cancel every process it started (SourceInspector can).
@@ -989,12 +1323,33 @@ class SourceResolver:
         self._dynamic_pages_observed: set[str] = set()
         self._opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self._cookie_jar))
         self._pages_fetched = 0
+        self._clock = clock or time.monotonic
+        # Set only while a page is being searched (see _discover_page).
+        self._budget: _DiscoveryBudget | None = None
+        self._budget_parent_phase = False
+        self._discovery_notes: list[ResolverDiagnostic] = []
 
     def _capture(self, args: list[str]) -> tuple[int, str | list[str], str | list[str]]:
-        """Run a resolver command while keeping structured stdout separate from diagnostics."""
+        """Run a resolver command while keeping structured stdout separate from diagnostics.
+
+        During page discovery every command gets the time left before the
+        deadline (at most its usual limit), so one slow engine can't hold the
+        whole search; Cancel still terminates it through the worker.
+        """
+        budget = self._budget
+        timeout = (
+            int(max(1.0, budget.timeout(ENGINE_TIMEOUT_S, parent=self._budget_parent_phase)))
+            if budget is not None
+            else None
+        )
         if self._run_capture_split is not None:
+            if timeout is not None and _accepts_keyword(self._run_capture_split, "timeout"):
+                return self._run_capture_split(args, timeout=timeout)  # type: ignore[call-arg]
             return self._run_capture_split(args)
-        code, output = self._run_capture(args)
+        if timeout is not None and _accepts_keyword(self._run_capture, "timeout"):
+            code, output = self._run_capture(args, timeout=timeout)  # type: ignore[call-arg]
+        else:
+            code, output = self._run_capture(args)
         return code, output, ""
 
     @staticmethod
@@ -1007,9 +1362,31 @@ class SourceResolver:
 
     def resolve(self, profiles: Iterable[DownloadProfile], url: str, mode: str) -> ResolvedSource:
         self._dynamic_pages_observed.clear()
+        self._pages_fetched = 0
         result = self._resolve(profiles, url, mode)
         if not result.success:
             return result
+        if not result.candidates:
+            return self._finalize(result, url)
+        # Every file found on the page is completed on its own (capabilities,
+        # headers, per-item identities), so whichever the user picks is whole.
+        finished: list[ResolvedSource] = []
+        for candidate in result.candidates:
+            done = self._finalize(replace(candidate, candidates=()), url)
+            if not done.success:
+                return done
+            finished.append(done)
+        primary = finished[0]
+        return replace(
+            primary,
+            candidates=tuple(finished),
+            target_candidates=result.target_candidates,
+            requires_target_selection=len(finished) > 1,
+            restrictions=result.restrictions,
+            discovery_incomplete=result.discovery_incomplete,
+        )
+
+    def _finalize(self, result: ResolvedSource, url: str) -> ResolvedSource:
         self._status_callback("Tracing essence resonance")
         items = result.media_items or result.entries or ({"url": result.resolved_url or url, "metadata": {}},)
         normalized = []
@@ -1122,7 +1499,13 @@ class SourceResolver:
             values = [item[key] for item in normalized]
             return values[0] if all(value == values[0] for value in values) else None
         self._status_callback("Host signature confirmed")
+        selection_duration = result.selection_duration
+        if result.selection_key and selection_duration is None and len(identity_metadata) == 1:
+            # Probing may only now know the length: it is supporting evidence
+            # for matching this file again after a refresh.
+            selection_duration = _metadata_duration(identity_metadata[0])
         return replace(result, media_items=tuple(normalized),
+                       selection_duration=selection_duration,
                        entries=tuple(normalized) if result.is_grouped else result.entries,
                        has_audio=aggregate("has_audio"), has_video=aggregate("has_video"),
                        available_formats=normalized[0]["available_formats"] if len(normalized) == 1 else result.available_formats,
@@ -1239,6 +1622,9 @@ class SourceResolver:
                 return direct
             diagnostics.append(direct)
 
+        # Results from page-level (generic) extractors. They are candidates for
+        # page discovery, never the page's final answer (see selection_identity).
+        generic_results: list[ResolvedSource] = []
         for profile in profile_list:
             if self._cancel_check():
                 return self._failure_result(original_url, checked, diagnostics, ResolutionState.CANCELLED)
@@ -1260,14 +1646,22 @@ class SourceResolver:
             # JavaScript runtime the failure message says so (see capabilities).
 
             if profile.handler == "yt-dlp":
-                result = self._resolve_ytdlp(profile, executable, original_url, tuple(checked), tuple(diagnostics))
+                # Site extractors only: a generic page match is not authoritative
+                # and is collected later as one candidate among the page's files.
+                result = self._resolve_ytdlp(
+                    profile, executable, original_url, tuple(checked), tuple(diagnostics),
+                    site_only=True,
+                )
             elif profile.handler == "gallery-dl":
                 result = self._resolve_gallery_dl(profile, executable, original_url, tuple(checked), tuple(diagnostics))
             else:
                 result = ResolverDiagnostic(profile.handler, ResolutionState.SOURCE_FAILED, "unknown resolver method")
 
             if isinstance(result, ResolvedSource):
-                return result
+                if result.authoritative:
+                    return result
+                generic_results.append(result)
+                continue
             diagnostics.append(result)
             if result.state is ResolutionState.RUNTIME_FAILURE:
                 return self._failure_result(
@@ -1278,20 +1672,21 @@ class SourceResolver:
             return self._failure_result(original_url, checked, diagnostics, ResolutionState.CANCELLED)
 
         self._status_callback("Probing beyond the veil")
-        embedded = self._resolve_embedded(
+        discovered = self._discover_page(
             profile_list,
             original_url,
-            original_url,
-            depth=0,
-            visited=set(),
             checked=tuple(checked),
             diagnostics=tuple(diagnostics),
+            generic_results=tuple(generic_results),
         )
         self._persist_cookies()
-        if isinstance(embedded, ResolvedSource):
-            return embedded
-        if embedded is not None:
-            diagnostics.append(embedded)
+        if isinstance(discovered, ResolvedSource):
+            return discovered
+        diagnostics.extend(self._discovery_notes)
+        if discovered is not None:
+            diagnostics.append(discovered)
+            if discovered.state is ResolutionState.CANCELLED:
+                return self._failure_result(original_url, checked, diagnostics, ResolutionState.CANCELLED)
 
         state = self._strongest_failure(diagnostics)
         return self._failure_result(original_url, checked, diagnostics, state)
@@ -1304,6 +1699,8 @@ class SourceResolver:
         checked: tuple[str, ...],
         diagnostics: tuple[ResolverDiagnostic, ...],
         request_headers: dict[str, str] | None = None,
+        *,
+        site_only: bool = False,
     ) -> ResolvedSource | ResolverDiagnostic:
         cookie_path = self._session_store.usable_cookie_file(url) if self._session_store is not None else None
         args = [
@@ -1314,6 +1711,10 @@ class SourceResolver:
             "--no-warnings",
             "--no-colors",
         ]
+        if site_only:
+            # Every extractor except the generic page fallback, so a success here
+            # always means a site extractor recognised the address itself.
+            args.extend(["--use-extractors", "all,-generic"])
         args.extend(
             self._ytdlp_context_args(
                 url,
@@ -1424,6 +1825,12 @@ class SourceResolver:
                     profile.handler, classify_resolution_failure(detail), detail
                 )
 
+        # directlink (and the disabled-by-default generic extractor) are not
+        # tied to one site, so they never end page discovery. An unknown
+        # category only happens on the --simulate fallback, which needs a
+        # matching extractor; generic is off by default, so that is a site's.
+        category = _gallery_category(output) if code == 0 else ""
+        authoritative = not is_generic_gallery_category(category)
         metadata = records[0] if records else {}
         media_title = _gallery_metadata_text(
             metadata, "title", "filename", "file_name", "name"
@@ -1483,12 +1890,111 @@ class SourceResolver:
             artist_name=artist_name,
             media_items=media_items,
             is_grouped=len(media_items) > 1,
+            authoritative=authoritative,
             checked_methods=checked,
             diagnostics=diagnostics,
         )
 
-    def _resolve_embedded(
+    # ----- page discovery ---------------------------------------------------
+    #
+    # A page no site extractor recognises can hold several media files: players
+    # in iframes, <video> tags, links inside scripts, files a player loads at
+    # run time, and whatever a generic extractor finds. Every one of them is
+    # collected (advertisements included, nothing is filtered) and offered to
+    # the user, in this order: embedded players, page tags, script links,
+    # files seen by the hidden browser, generic extractor results.
+    #
+    # Work is bounded by separate limits (page fetches, engine runs, raw
+    # candidates inspected, browser observations) and one deadline. The parent
+    # page's browser observation keeps one observation slot, part of the raw
+    # inspection budget and enough time in reserve, so iframes can't use it up.
+    # Cancel discards everything; the deadline returns what was found.
+
+    def _new_budget(self) -> "_DiscoveryBudget":
+        observe = self._dynamic_discover_callback is not None
+        now = self._clock()
+        return _DiscoveryBudget(
+            clock=self._clock,
+            deadline=now + DISCOVERY_DEADLINE_S,
+            reserve_s=PARENT_OBSERVATION_RESERVE_S if observe else 0.0,
+            raw_reserved=RAW_INSPECTIONS_RESERVED_FOR_PARENT if observe else 0,
+            parent_observed=not observe,
+        )
+
+    def _check_discovery_cancel(self) -> None:
+        if self._cancel_check():
+            raise _DiscoveryCancelled()
+
+    def _discover_page(
         self,
+        profiles: list[DownloadProfile],
+        original_url: str,
+        *,
+        checked: tuple[str, ...],
+        diagnostics: tuple[ResolverDiagnostic, ...],
+        generic_results: tuple[ResolvedSource, ...] = (),
+    ) -> ResolvedSource | ResolverDiagnostic | None:
+        budget = self._new_budget()
+        collection = _DiscoveryCollection()
+        self._budget = budget
+        self._discovery_notes = collection.diagnostics
+        try:
+            for generic in generic_results:
+                self._collect_generic(
+                    collection, budget, profiles, original_url, generic,
+                    checked, diagnostics, visited=set(),
+                )
+            self._collect_page(
+                collection,
+                budget,
+                profiles,
+                original_url,
+                original_url,
+                depth=0,
+                visited=set(),
+                checked=checked,
+                diagnostics=diagnostics,
+                run_generic=not any(item.method == "yt-dlp" for item in generic_results),
+            )
+        except _DiscoveryCancelled:
+            return ResolverDiagnostic("embedded-media", ResolutionState.CANCELLED, "cancelled")
+        finally:
+            self._budget = None
+            self._budget_parent_phase = False
+        return self._discovery_result(collection, budget, original_url, checked, diagnostics)
+
+    def _collect_generic(
+        self,
+        collection: "_DiscoveryCollection",
+        budget: "_DiscoveryBudget",
+        profiles: list[DownloadProfile],
+        original_url: str,
+        result: ResolvedSource,
+        checked: tuple[str, ...],
+        diagnostics: tuple[ResolverDiagnostic, ...],
+        *,
+        visited: set[str],
+    ) -> None:
+        """A generic extractor's answer: one candidate, or a list of embeds."""
+        if result.is_grouped and result.method == "yt-dlp":
+            # A generic page listing several embedded players: each entry is a
+            # player address of its own, resolved like an iframe.
+            for entry in result.entries:
+                entry_url = str(entry.get("url") or "").strip()
+                if is_probable_url(entry_url):
+                    self._collect_frame(
+                        collection, budget, profiles, original_url, entry_url,
+                        depth=0, visited=visited, checked=checked,
+                        diagnostics=diagnostics, referer=original_url,
+                    )
+            return
+        origin = _ORIGIN_GENERIC if not result.authoritative else _ORIGIN_FRAME
+        collection.add(replace(result, original_url=original_url), origin)
+
+    def _collect_page(
+        self,
+        collection: "_DiscoveryCollection",
+        budget: "_DiscoveryBudget",
         profiles: list[DownloadProfile],
         original_url: str,
         page_url: str,
@@ -1498,18 +2004,29 @@ class SourceResolver:
         checked: tuple[str, ...],
         diagnostics: tuple[ResolverDiagnostic, ...],
         referer: str = "",
-    ) -> ResolvedSource | ResolverDiagnostic | None:
-        if depth > MAX_EMBED_DEPTH or self._pages_fetched >= MAX_EMBED_PAGES:
-            return None
+        run_generic: bool = False,
+    ) -> None:
+        if depth > MAX_EMBED_DEPTH:
+            return
+        if self._pages_fetched >= MAX_EMBED_PAGES:
+            budget.incomplete = True
+            return
         canonical = page_url.split("#", 1)[0]
         if canonical in visited:
-            return None
+            return
         visited.add(canonical)
-        if self._cancel_check():
-            return ResolverDiagnostic("embedded-media", ResolutionState.CANCELLED, "cancelled")
+        self._check_discovery_cancel()
+        if not budget.has_time():
+            return
 
+        host = _host(page_url)
         try:
-            response = self._fetch(page_url, _request_headers_for(page_url, referer), HTML_BYTES_LIMIT)
+            response = self._fetch(
+                page_url,
+                _request_headers_for(page_url, referer),
+                HTML_BYTES_LIMIT,
+                timeout=budget.timeout(FETCH_TIMEOUT_S),
+            )
         except urllib.error.HTTPError as exc:
             detail = f"HTTP Error {exc.code}"
             if exc.code in {401, 403}:
@@ -1518,32 +2035,37 @@ class SourceResolver:
                     if _is_temporary_url(page_url)
                     else ResolutionState.AUTHENTICATION_REQUIRED
                 )
-                return ResolverDiagnostic("embedded-media", state, detail)
-            if exc.code in {404, 410}:
-                return ResolverDiagnostic("embedded-media", ResolutionState.MEDIA_UNAVAILABLE, detail)
-            return ResolverDiagnostic("embedded-media", ResolutionState.NETWORK_FAILURE, detail)
+                collection.refuse(state, host, depth, detail)
+            elif exc.code in {404, 410}:
+                collection.page_problem(ResolverDiagnostic("embedded-media", ResolutionState.MEDIA_UNAVAILABLE, detail), depth)
+            else:
+                collection.page_problem(ResolverDiagnostic("embedded-media", ResolutionState.NETWORK_FAILURE, detail), depth)
+            return
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            return ResolverDiagnostic("embedded-media", ResolutionState.NETWORK_FAILURE, str(exc))
+            self._check_discovery_cancel()
+            collection.page_problem(ResolverDiagnostic("embedded-media", ResolutionState.NETWORK_FAILURE, str(exc)), depth)
+            return
 
         self._pages_fetched += 1
         kind = _classify_response(response)
         if kind in {"hls", "dash", "direct-media"}:
-            return self._resolved_http_source(
-                profiles,
-                original_url,
-                response.url,
-                kind,
-                referer,
-                response,
-                checked,
-                diagnostics,
+            result = self._resolved_http_source(
+                profiles, original_url, response.url, kind, referer, response, checked, diagnostics,
             )
+            if isinstance(result, ResolvedSource):
+                collection.add(result, _ORIGIN_FRAME if depth else _ORIGIN_TAG)
+            else:
+                collection.refuse_or_note(result, host, depth)
+            return
         if kind != "html":
-            return None
+            return
 
         text = response.text
         if _looks_like_auth_page(text):
-            return ResolverDiagnostic("embedded-media", ResolutionState.AUTHENTICATION_REQUIRED, "page requires authentication")
+            collection.refuse(
+                ResolutionState.AUTHENTICATION_REQUIRED, host, depth, "page requires authentication"
+            )
+            return
 
         parser = _MediaHTMLParser()
         try:
@@ -1551,81 +2073,138 @@ class SourceResolver:
         except Exception:
             pass
 
-        raw_media = [*parser.media]
+        found_before = collection.count
+        tag_media = list(parser.media)
+        script_media: list[str] = []
         for script in parser.scripts:
-            raw_media.extend(_script_media_urls(script))
-        raw_media.extend(_script_media_urls(text))
+            script_media.extend(_script_media_urls(script))
+        script_media.extend(_script_media_urls(text))
 
         seen_candidates: set[str] = set()
-        for raw in raw_media:
+        for raw, origin in [
+            *((item, _ORIGIN_TAG) for item in tag_media),
+            *((item, _ORIGIN_SCRIPT) for item in script_media),
+        ]:
             candidate = urljoin(response.url, html.unescape(raw.strip()))
             if not is_probable_url(candidate) or candidate in seen_candidates:
                 continue
             seen_candidates.add(candidate)
-            kind_hint = self._kind_from_url(candidate)
+            self._check_discovery_cancel()
+            if collection.known_variant(candidate):
+                continue
+            if not budget.has_time() or not budget.take_raw():
+                break
             result = self._resolve_direct_candidate(
                 profiles,
                 original_url,
                 candidate,
-                kind_hint,
+                self._kind_from_url(candidate),
                 checked,
                 diagnostics,
                 referer=response.url,
             )
             if isinstance(result, ResolvedSource):
-                return result
-            if result.state in {ResolutionState.DRM_PROTECTED, ResolutionState.AUTHENTICATION_REQUIRED}:
-                return result
+                collection.add(result, _ORIGIN_FRAME if depth else origin)
+            else:
+                collection.refuse_or_note(result, _host(candidate), depth=1)
+
+        if run_generic and depth == 0:
+            self._collect_generic_pass(
+                collection, budget, profiles, original_url, page_url,
+                checked, diagnostics, visited,
+            )
 
         for raw in parser.frames:
             frame = urljoin(response.url, html.unescape(raw.strip()))
             if not is_probable_url(frame):
                 continue
-
-            engine_result = self._resolve_embedded_frame_with_engines(
-                profiles, original_url, frame, checked, diagnostics, response.url
+            self._collect_frame(
+                collection, budget, profiles, original_url, frame,
+                depth=depth, visited=visited, checked=checked,
+                diagnostics=diagnostics, referer=response.url,
             )
-            if isinstance(engine_result, ResolvedSource):
-                return engine_result
-            if isinstance(engine_result, ResolverDiagnostic) and engine_result.state in {
-                ResolutionState.DRM_PROTECTED,
-                ResolutionState.AUTHENTICATION_REQUIRED,
-            }:
-                return engine_result
 
-            result = self._resolve_embedded(
-                profiles,
-                original_url,
-                frame,
-                depth=depth + 1,
-                visited=visited,
-                checked=checked,
-                diagnostics=diagnostics,
-                referer=response.url,
+        if depth == 0:
+            self._resolve_dynamic_media(
+                collection, budget, profiles, original_url, response.url,
+                checked, diagnostics, referer=referer, parent=True,
             )
-            if isinstance(result, ResolvedSource):
-                return result
-            if isinstance(result, ResolverDiagnostic) and result.state in {
-                ResolutionState.DRM_PROTECTED,
-                ResolutionState.AUTHENTICATION_REQUIRED,
-            }:
-                return result
+        elif collection.count == found_before:
+            self._resolve_dynamic_media(
+                collection, budget, profiles, original_url, response.url,
+                checked, diagnostics, referer=referer, parent=False,
+            )
 
-        dynamic_result = self._resolve_dynamic_media(
-            profiles,
-            original_url,
-            response.url,
-            checked,
-            diagnostics,
-            referer=referer,
+    def _collect_generic_pass(
+        self,
+        collection: "_DiscoveryCollection",
+        budget: "_DiscoveryBudget",
+        profiles: list[DownloadProfile],
+        original_url: str,
+        page_url: str,
+        checked: tuple[str, ...],
+        diagnostics: tuple[ResolverDiagnostic, ...],
+        visited: set[str],
+    ) -> None:
+        """Let yt-dlp's generic extractor look at the page, as one more source."""
+        profile = self._download_profile_for(profiles, "yt-dlp")
+        executable = self._which("yt-dlp") if profile is not None else None
+        if profile is None or executable is None:
+            return
+        self._check_discovery_cancel()
+        if not budget.has_time() or not budget.take_engine():
+            return
+        result = self._resolve_ytdlp(profile, str(executable), page_url, checked, diagnostics)
+        self._check_discovery_cancel()
+        if isinstance(result, ResolvedSource):
+            self._collect_generic(
+                collection, budget, profiles, original_url,
+                result,
+                checked, diagnostics, visited=visited,
+            )
+        else:
+            collection.refuse_or_note(result, _host(page_url), depth=0)
+
+    def _collect_frame(
+        self,
+        collection: "_DiscoveryCollection",
+        budget: "_DiscoveryBudget",
+        profiles: list[DownloadProfile],
+        original_url: str,
+        frame: str,
+        *,
+        depth: int,
+        visited: set[str],
+        checked: tuple[str, ...],
+        diagnostics: tuple[ResolverDiagnostic, ...],
+        referer: str,
+    ) -> None:
+        canonical = frame.split("#", 1)[0]
+        if canonical in collection.frames_tried:
+            return
+        collection.frames_tried.add(canonical)
+        self._check_discovery_cancel()
+        engine_result = self._resolve_embedded_frame_with_engines(
+            profiles, original_url, frame, checked, diagnostics, referer, budget=budget,
         )
-        if isinstance(dynamic_result, (ResolvedSource, ResolverDiagnostic)):
-            return dynamic_result
-
-        return ResolverDiagnostic("embedded-media", ResolutionState.UNSUPPORTED, "no embedded media source was found")
+        self._check_discovery_cancel()
+        if isinstance(engine_result, ResolvedSource):
+            collection.add(engine_result, _ORIGIN_FRAME)
+            return
+        if isinstance(engine_result, ResolverDiagnostic) and engine_result.state in _RESTRICTED_STATES:
+            # Recorded for this player only; the rest of the page is still searched.
+            collection.refuse(engine_result.state, _host(frame), depth + 1, engine_result.detail)
+            return
+        self._collect_page(
+            collection, budget, profiles, original_url, frame,
+            depth=depth + 1, visited=visited, checked=checked,
+            diagnostics=diagnostics, referer=referer,
+        )
 
     def _resolve_dynamic_media(
         self,
+        collection: "_DiscoveryCollection",
+        budget: "_DiscoveryBudget",
         profiles: list[DownloadProfile],
         original_url: str,
         page_url: str,
@@ -1633,16 +2212,16 @@ class SourceResolver:
         diagnostics: tuple[ResolverDiagnostic, ...],
         *,
         referer: str = "",
-    ) -> ResolvedSource | ResolverDiagnostic | None:
+        parent: bool = False,
+    ) -> None:
+        """Observe a page in the hidden browser and collect every file it loads."""
         callback = self._dynamic_discover_callback
         canonical = page_url.split("#", 1)[0]
         if callback is None or canonical in self._dynamic_pages_observed:
-            return None
-        if len(self._dynamic_pages_observed) >= MAX_DYNAMIC_DISCOVERY_PAGES:
-            return None
-        if self._cancel_check():
-            return ResolverDiagnostic("dynamic-media", ResolutionState.CANCELLED, "cancelled")
-
+            return
+        self._check_discovery_cancel()
+        if not budget.has_time(parent=parent, minimum=2.0) or not budget.take_observation(parent=parent):
+            return
         self._dynamic_pages_observed.add(canonical)
         headers = _request_headers_for(page_url, referer)
         cookie_request = urllib.request.Request(page_url)
@@ -1651,58 +2230,89 @@ class SourceResolver:
             headers.setdefault("Cookie", str(cookie_request.get_header("Cookie")))
 
         self._status_callback("Delving beyond the veil")
+        self._budget_parent_phase = parent
         try:
-            candidates = callback(page_url, headers, DYNAMIC_DISCOVERY_TIMEOUT_MS)
-        except Exception as exc:
-            detail = str(exc).strip() or exc.__class__.__name__
-            return ResolverDiagnostic(
-                "dynamic-media",
-                ResolutionState.SOURCE_FAILED,
-                f"dynamic media discovery failed: {detail[:180]}",
+            timeout_ms = int(
+                max(1_000, min(DYNAMIC_DISCOVERY_TIMEOUT_MS, budget.remaining(parent=parent) * 1000 - 500))
             )
+            try:
+                candidates = self._call_interruptibly(
+                    lambda: self._call_discover(callback, page_url, headers, timeout_ms),
+                    timeout_ms / 1000.0 + 15.0,
+                )
+            except _DiscoveryCancelled:
+                raise
+            except Exception as exc:
+                detail = str(exc).strip() or exc.__class__.__name__
+                collection.note(
+                    ResolverDiagnostic(
+                        "dynamic-media",
+                        ResolutionState.SOURCE_FAILED,
+                        f"dynamic media discovery failed: {detail[:180]}",
+                    )
+                )
+                return
 
-        if self._cancel_check():
-            return ResolverDiagnostic("dynamic-media", ResolutionState.CANCELLED, "cancelled")
-        if not candidates:
-            return ResolverDiagnostic(
-                "dynamic-media",
-                ResolutionState.UNSUPPORTED,
-                "runtime observation found no downloadable media request",
-            )
+            self._check_discovery_cancel()
+            if not candidates:
+                collection.note(
+                    ResolverDiagnostic(
+                        "dynamic-media",
+                        ResolutionState.UNSUPPORTED,
+                        "runtime observation found no downloadable media request",
+                    )
+                )
+                return
 
-        seen: set[str] = set()
-        resolved_targets: list[tuple[ResolvedSource, dict[str, Any]]] = []
-        protected_result: ResolverDiagnostic | None = None
-        for candidate in candidates[:MAX_DYNAMIC_TARGETS]:
-            target = str(candidate.url or "").strip()
-            if not is_probable_url(target) or target in seen:
-                continue
-            seen.add(target)
-            candidate_referer = str(candidate.referer or page_url).strip()
-            if not is_probable_url(candidate_referer):
-                candidate_referer = page_url
-            kind_hint = self._kind_from_url(target)
-            result = self._resolve_direct_candidate(
-                profiles,
-                original_url,
-                target,
-                kind_hint,
-                checked,
-                diagnostics,
-                referer=candidate_referer,
-            )
-            if isinstance(result, ResolvedSource):
-                descriptor = self._describe_dynamic_target(candidate, result, page_url)
-                resolved_targets.append((result, descriptor))
-                continue
-            if result.state in {
-                ResolutionState.DRM_PROTECTED,
-                ResolutionState.AUTHENTICATION_REQUIRED,
-                ResolutionState.SESSION_EXPIRED,
-            }:
-                protected_result = protected_result or result
+            seen: set[str] = set()
+            per_player: dict[str, int] = {}
+            resolved_targets: list[tuple[ResolvedSource, dict[str, Any]]] = []
+            for candidate in candidates:
+                target = str(candidate.url or "").strip()
+                if not is_probable_url(target) or target in seen:
+                    continue
+                seen.add(target)
+                if collection.known_variant(target) or _variant_of_resolved(target, resolved_targets):
+                    continue
+                player = str(candidate.group_key or "").strip()
+                if player and per_player.get(player, 0) >= MAX_INSPECTIONS_PER_PLAYER:
+                    # More renditions of a player already inspected; they can't
+                    # add a new file, so they don't use the inspection budget.
+                    continue
+                self._check_discovery_cancel()
+                if not budget.has_time(parent=parent) or not budget.take_raw(parent=parent):
+                    break
+                if player:
+                    per_player[player] = per_player.get(player, 0) + 1
+                candidate_referer = str(candidate.referer or page_url).strip()
+                if not is_probable_url(candidate_referer):
+                    candidate_referer = page_url
+                result = self._resolve_direct_candidate(
+                    profiles,
+                    original_url,
+                    target,
+                    self._kind_from_url(target),
+                    checked,
+                    diagnostics,
+                    referer=candidate_referer,
+                )
+                if isinstance(result, ResolvedSource):
+                    descriptor = self._describe_dynamic_target(candidate, result, page_url)
+                    resolved_targets.append((result, descriptor))
+                    continue
+                if result.state in _RESTRICTED_STATES:
+                    collection.refuse(result.state, _host(target), 1, result.detail)
 
-        if resolved_targets:
+            if not resolved_targets:
+                collection.note(
+                    ResolverDiagnostic(
+                        "dynamic-media",
+                        ResolutionState.UNSUPPORTED,
+                        "runtime-observed requests did not resolve to downloadable media",
+                    )
+                )
+                return
+
             grouped: dict[tuple[Any, ...], list[tuple[ResolvedSource, dict[str, Any]]]] = {}
             order: list[tuple[Any, ...]] = []
             for pair in resolved_targets:
@@ -1737,32 +2347,126 @@ class SourceResolver:
                 }
                 logical_targets.append((chosen_result, chosen_descriptor))
 
-            primary_result, _primary_descriptor = max(
-                logical_targets,
-                key=lambda pair: _dynamic_primary_rank(pair[1]),
+            # Longest, largest file first among what the browser saw.
+            logical_targets.sort(key=lambda pair: _dynamic_primary_rank(pair[1]), reverse=True)
+            for result, descriptor in logical_targets:
+                collection.add(_with_descriptor_metadata(result, descriptor), _ORIGIN_DYNAMIC, descriptor)
+            collection.note(
+                ResolverDiagnostic(
+                    "dynamic-media",
+                    ResolutionState.DOWNLOADABLE,
+                    (
+                        f"runtime observation resolved {len(logical_targets)} distinct "
+                        f"downloadable target(s) from {len(resolved_targets)} media candidate(s)"
+                    ),
+                )
             )
-            dynamic_diagnostic = ResolverDiagnostic(
-                "dynamic-media",
-                ResolutionState.DOWNLOADABLE,
-                (
-                    f"runtime observation resolved {len(logical_targets)} distinct "
-                    f"downloadable target(s) from {len(resolved_targets)} media candidate(s)"
-                ),
-            )
-            return replace(
-                primary_result,
-                target_candidates=tuple(descriptor for _result, descriptor in logical_targets),
-                requires_target_selection=len(logical_targets) > 1,
-                diagnostics=(*primary_result.diagnostics, dynamic_diagnostic),
-            )
+        finally:
+            self._budget_parent_phase = False
+            if parent:
+                budget.parent_observed = True
 
-        if protected_result is not None:
-            return protected_result
+    def _call_discover(
+        self,
+        callback: DynamicDiscoverCallback,
+        page_url: str,
+        headers: dict[str, str],
+        timeout_ms: int,
+    ) -> tuple[DynamicMediaCandidate, ...]:
+        if _accepts_keyword(callback, "cancel_check"):
+            return tuple(callback(page_url, headers, timeout_ms, cancel_check=self._cancel_check))  # type: ignore[call-arg]
+        return tuple(callback(page_url, headers, timeout_ms))
 
-        return ResolverDiagnostic(
-            "dynamic-media",
-            ResolutionState.UNSUPPORTED,
-            "runtime-observed requests did not resolve to downloadable media",
+    def _call_interruptibly(self, work: Callable[[], Any], timeout: float) -> Any:
+        """Run blocking work that Cancel must be able to abandon within a second."""
+        outcome: dict[str, Any] = {}
+        done = threading.Event()
+
+        def run() -> None:
+            try:
+                outcome["value"] = work()
+            except BaseException as exc:  # re-raised in the caller's thread
+                outcome["error"] = exc
+            finally:
+                done.set()
+
+        worker = threading.Thread(target=run, name="ghostblood-resolver-io", daemon=True)
+        worker.start()
+        give_up = time.monotonic() + max(1.0, float(timeout))
+        while not done.wait(CANCEL_POLL_S):
+            if self._cancel_check():
+                if self._budget is not None:
+                    raise _DiscoveryCancelled()
+                raise OSError("Inspection cancelled.")
+            if time.monotonic() > give_up:
+                raise TimeoutError("timed out")
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome.get("value")
+
+    def _discovery_result(
+        self,
+        collection: "_DiscoveryCollection",
+        budget: "_DiscoveryBudget",
+        original_url: str,
+        checked: tuple[str, ...],
+        diagnostics: tuple[ResolverDiagnostic, ...],
+    ) -> ResolvedSource | ResolverDiagnostic | None:
+        all_diagnostics = (*diagnostics, *collection.diagnostics)
+        found = collection.ordered()
+        selectable: list[tuple[ResolvedSource, dict[str, Any]]] = []
+        seen_keys: set[str] = set()
+        variant_urls = {
+            stable_url_identity(variant)
+            for item in found
+            for variant in _manifest_variants(item.source)
+        }
+        for item in found:
+            source = replace(item.source, original_url=original_url)
+            descriptor = dict(item.descriptor or _candidate_descriptor(source))
+            key = _selection_evidence_key(source)
+            dedupe = key or "url:" + stable_url_identity(str(source.resolved_url or ""))
+            if dedupe in seen_keys:
+                continue
+            if stable_url_identity(str(source.resolved_url or "")) in variant_urls:
+                # One rendition of a master manifest that is already listed.
+                continue
+            seen_keys.add(dedupe)
+            duration = _number(descriptor.get("duration_seconds"))
+            source = replace(
+                source,
+                selection_key=key or new_unverified_key(),
+                selection_duration=duration,
+                checked_methods=tuple(dict.fromkeys((*checked, *source.checked_methods))),
+                diagnostics=all_diagnostics,
+            )
+            selectable.append((source, descriptor))
+
+        if len(selectable) > MAX_SELECTABLE_CANDIDATES:
+            selectable = selectable[:MAX_SELECTABLE_CANDIDATES]
+            budget.incomplete = True
+
+        restrictions = tuple(dict.fromkeys(collection.restrictions))
+        if not selectable:
+            if collection.page_failure is not None:
+                return collection.page_failure
+            if collection.restriction_diagnostics:
+                return max(collection.restriction_diagnostics, key=lambda item: _failure_priority(item.state))
+            return ResolverDiagnostic("embedded-media", ResolutionState.UNSUPPORTED, "no embedded media source was found")
+
+        sources = tuple(source for source, _descriptor in selectable)
+        descriptors = tuple(
+            {**descriptor, "selection_key": source.selection_key}
+            for source, descriptor in selectable
+        )
+        primary = sources[0]
+        return replace(
+            primary,
+            candidates=sources,
+            target_candidates=descriptors,
+            requires_target_selection=len(sources) > 1,
+            restrictions=restrictions,
+            discovery_incomplete=budget.incomplete,
         )
 
     def _describe_dynamic_target(
@@ -1852,10 +2556,20 @@ class SourceResolver:
         checked: tuple[str, ...],
         diagnostics: tuple[ResolverDiagnostic, ...],
         referer: str,
+        *,
+        budget: "_DiscoveryBudget | None" = None,
     ) -> ResolvedSource | ResolverDiagnostic | None:
+        restricted: ResolverDiagnostic | None = None
         for profile in profiles:
             if not profile.enabled or self._which(profile.handler) is None:
                 continue
+            if profile.handler not in {"yt-dlp", "gallery-dl"}:
+                continue
+            if budget is not None:
+                if self._cancel_check():
+                    raise _DiscoveryCancelled()
+                if not budget.has_time() or not budget.take_engine():
+                    break
             if profile.handler == "yt-dlp":
                 result = self._resolve_ytdlp(
                     profile,
@@ -1885,8 +2599,11 @@ class SourceResolver:
                     ),
                 )
             if result.state in {ResolutionState.DRM_PROTECTED, ResolutionState.AUTHENTICATION_REQUIRED}:
-                return result
-        return None
+                if budget is None:
+                    return result
+                # Another engine may still reach this player.
+                restricted = restricted or result
+        return restricted
 
     def _resolve_direct_candidate(
         self,
@@ -1960,8 +2677,17 @@ class SourceResolver:
         cookie_path = self._session_store.usable_cookie_file(resolved_url) if self._session_store is not None else None
         protocol = {"hls": "m3u8", "dash": "dash", "direct-media": "http"}[kind]
         manifest_role = ""
+        manifest_variants: list[str] = []
         if kind == "hls":
             manifest_role = "master" if "#EXT-X-STREAM-INF" in body_text.upper() else "media"
+            if manifest_role == "master":
+                # The renditions a master lists are the same media, so they are
+                # never offered as files of their own.
+                manifest_variants = [
+                    urljoin(resolved_url, line.strip())
+                    for line in body_text.splitlines()
+                    if line.strip() and not line.strip().startswith("#")
+                ]
         return ResolvedSource(
             success=True,
             state=ResolutionState.DOWNLOADABLE,
@@ -1977,6 +2703,7 @@ class SourceResolver:
                 "metadata": {
                     "content_type": response.content_type,
                     "manifest_role": manifest_role,
+                    **({"manifest_variants": manifest_variants} if manifest_variants else {}),
                 },
             },),
             request_headers=tuple(sorted(headers.items(), key=lambda item: item[0].casefold())),
@@ -1986,7 +2713,30 @@ class SourceResolver:
             diagnostics=diagnostics,
         )
 
-    def _fetch(self, url: str, headers: dict[str, str], limit: int) -> FetchResponse:
+    def _fetch(
+        self,
+        url: str,
+        headers: dict[str, str],
+        limit: int,
+        *,
+        timeout: float | None = None,
+    ) -> FetchResponse:
+        if timeout is None:
+            budget = self._budget
+            timeout = (
+                budget.timeout(FETCH_TIMEOUT_S, parent=self._budget_parent_phase)
+                if budget is not None
+                else FETCH_TIMEOUT_S
+            )
+        # A blocking read can't be interrupted, so it runs aside while Cancel is
+        # watched; on Cancel the read is abandoned and ends at its own timeout.
+        return self._call_interruptibly(
+            lambda: self._fetch_now(url, headers, limit, timeout), float(timeout) + 2.0
+        )
+
+    def _fetch_now(
+        self, url: str, headers: dict[str, str], limit: int, timeout: float
+    ) -> FetchResponse:
         if self._fetch_callback is not None:
             return self._fetch_callback(url, headers, limit)
         request_headers = dict(headers)
@@ -1994,7 +2744,7 @@ class SourceResolver:
             request_headers.setdefault("Range", f"bytes=0-{max(0, limit - 1)}")
         request = urllib.request.Request(url, headers=request_headers, method="GET")
         try:
-            with self._opener.open(request, timeout=20) as response:
+            with self._opener.open(request, timeout=max(1.0, float(timeout))) as response:
                 body = response.read(limit)
                 response_headers = tuple((str(name), str(value)) for name, value in response.headers.items())
                 content_type = response.headers.get_content_type() if response.headers else ""

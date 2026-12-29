@@ -71,6 +71,7 @@ class ReleaseIntegrityTests(unittest.TestCase):
                 "test_execution_plan.py",
                 "test_function_bar_folder_browser.py",
                 "test_gallery_selection.py",
+                "test_multi_source_discovery.py",
                 "test_medium_issue_fixes.py",
                 "test_handler_routing.py",
                 "test_initial_setup.py",

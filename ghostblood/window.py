@@ -2280,14 +2280,20 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         page.clear_media()  # type: ignore[attr-defined]
         page.set_loading(True, "Resolving original source")  # type: ignore[attr-defined]
         _title, url = self._preview_items[index]
+        self._launch_preview_resolver(url, quality or self._preview_queue_quality)
+
+    def _launch_preview_resolver(self, url: str, quality: str, source=None) -> None:
+        """Start Preview's resolver; with ``source``, play that found file as is."""
+        page = self.preview_page
         token = self._preview_token
         resolver = PreviewResolver(
             self.profile_store,
             url,
             self._preview_media_mode,
-            quality or self._preview_queue_quality,
+            quality,
             self,
             session_store=self.site_session_store,
+            source=source,
         )
         resolver.status_changed.connect(page.set_progress_text)  # type: ignore[attr-defined]
         resolver.resolved.connect(lambda res, t=token: self._preview_resolved(res, t))

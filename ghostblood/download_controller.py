@@ -58,36 +58,6 @@ def _format_duration(seconds: object) -> str:
     return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes}:{secs:02d}"
 
 
-def chosen_video_note(result: ResolvedSource) -> str:
-    """Say which video was picked when a page holds several.
-
-    Until Ghostblood has a choose-a-video step, the longest known video is
-    downloaded; the user is told so instead of finding out afterward.
-    """
-    candidates = tuple(result.target_candidates or ())
-    if not result.requires_target_selection or len(candidates) < 2:
-        return ""
-    chosen_url = str(result.resolved_url or "")
-    chosen = next(
-        (item for item in candidates if str(item.get("url") or "") == chosen_url),
-        candidates[0],
-    )
-    title = " ".join(
-        str(
-            chosen.get("title")
-            or (chosen.get("metadata") or {}).get("title")
-            or result.media_title
-            or ""
-        ).split()
-    )
-    duration = _format_duration(chosen.get("duration_seconds"))
-    label = title or "the longest video"
-    if title and duration:
-        label = f"{title} ({duration})"
-    elif duration:
-        label = f"{label} ({duration})"
-    return f"{len(candidates)} videos on this page. Downloading {label}."
-
 _DIRECT_KINDS = {"direct-media", "hls", "dash"}
 
 
@@ -101,15 +71,30 @@ def snatch_needs_confirmation(result: ResolvedSource) -> bool:
     """
     if not result.success:
         return False
-    candidates = tuple(result.target_candidates or ())
-    if result.requires_target_selection and len(candidates) > 1:
+    if len(_page_candidates(result)) > 1:
+        return True
+    if result.restrictions or result.discovery_incomplete:
+        # Players were skipped or not checked: say so before downloading.
         return True
     return result.method in _DIRECT_KINDS and bool(result.diagnostics)
 
 
+def _page_candidates(result: ResolvedSource) -> tuple[ResolvedSource, ...]:
+    if result.candidates:
+        return tuple(result.candidates)
+    return ()
+
+
 def _snatch_title(result: ResolvedSource, descriptor: dict | None = None) -> str:
     descriptor = descriptor or {}
-    title = " ".join(str(descriptor.get("title") or result.media_title or "").split())
+    title = " ".join(
+        str(
+            descriptor.get("title")
+            or (result.source_title if result.is_grouped else "")
+            or result.media_title
+            or ""
+        ).split()
+    )
     if title:
         return title
     url = str(descriptor.get("url") or result.resolved_url or result.original_url)
@@ -117,48 +102,56 @@ def _snatch_title(result: ResolvedSource, descriptor: dict | None = None) -> str
 
 
 def snatch_variants(result: ResolvedSource) -> list[tuple[str, ResolvedSource]]:
-    """One (title, single-target ResolvedSource) per file found on the page."""
-    candidates = tuple(result.target_candidates or ())
-    single = replace(result, target_candidates=(), requires_target_selection=False)
-    if not (result.requires_target_selection and len(candidates) > 1):
+    """One (title, complete ResolvedSource) per file found on the page.
+
+    Each candidate is used exactly as discovery built it: its own handler,
+    entries, headers, cookie file and formats. Nothing is copied from the first
+    candidate to the others.
+    """
+    candidates = _page_candidates(result)
+    descriptors = tuple(result.target_candidates or ())
+    if len(candidates) <= 1:
+        single = replace(result, target_candidates=(), requires_target_selection=False)
         return [(_snatch_title(result), single)]
     variants: list[tuple[str, ResolvedSource]] = []
-    for descriptor in candidates:
-        descriptor = dict(descriptor)
-        url = str(descriptor.get("url") or "").strip()
-        if not url:
-            continue
-        title = _snatch_title(result, descriptor)
-        if url == str(result.resolved_url or ""):
-            variants.append((title, single))
-            continue
-        variants.append(
-            (
-                title,
-                replace(
-                    single,
-                    resolved_url=url,
-                    method=str(descriptor.get("method") or result.method),
-                    protocol=str(descriptor.get("protocol") or result.protocol),
-                    media_title=title,
-                    media_items=(
-                        {
-                            "url": url,
-                            "direct": True,
-                            "metadata": dict(descriptor.get("metadata") or {}),
-                        },
-                    ),
-                    entries=(),
-                    request_headers=tuple(descriptor.get("request_headers") or result.request_headers),
-                    cookie_file=str(descriptor.get("cookie_file") or result.cookie_file),
-                    temporary_source=bool(descriptor.get("temporary_source", result.temporary_source)),
-                    available_formats=tuple(descriptor.get("available_formats") or result.available_formats),
-                    has_audio=descriptor.get("has_audio", result.has_audio),
-                    has_video=descriptor.get("has_video", result.has_video),
-                ),
-            )
+    for index, candidate in enumerate(candidates):
+        descriptor = dict(descriptors[index]) if index < len(descriptors) else {}
+        title = _snatch_title(candidate, descriptor)
+        if candidate.is_grouped:
+            count = len(candidate.media_items or candidate.entries or ())
+            if count > 1:
+                title = f"{title} ({count} files)"
+        variants.append((title, candidate))
+    return variants
+
+
+def snatch_notes(result: ResolvedSource, count: int) -> list[str]:
+    """The informational lines under the picker (no actions in this update)."""
+    lines: list[str] = []
+    if count > 1:
+        lines.append(f"{count} videos available")
+    sign_in = sum(1 for state, _host in result.restrictions if state != ResolutionState.DRM_PROTECTED.value)
+    drm = sum(1 for state, _host in result.restrictions if state == ResolutionState.DRM_PROTECTED.value)
+    if sign_in:
+        lines.append(
+            "1 additional player requires sign-in."
+            if sign_in == 1
+            else f"{sign_in} additional players require sign-in."
         )
-    return variants or [(_snatch_title(result), single)]
+    if drm:
+        lines.append(
+            "1 additional player is DRM protected."
+            if drm == 1
+            else f"{drm} additional players are DRM protected."
+        )
+    if result.discovery_incomplete:
+        lines.append("Some players could not be checked.")
+    return lines
+
+
+def snatch_preview_direct(variant: ResolvedSource) -> bool:
+    """True when the found file itself can be played (no engine needed)."""
+    return variant.method in _DIRECT_KINDS and not variant.is_grouped
 
 
 def snatch_preview_resolution(variant: ResolvedSource, mode: str, title: str) -> PreviewResolution:
@@ -666,7 +659,7 @@ class DownloadWorkflowMixin(CoordinationMixin):
         self._sync_preview_preferences()  # type: ignore[attr-defined]
         if self._current_page_id != "preview":
             self.show_page("preview", remember=True)
-        page.set_snatch_mode(True)  # type: ignore[attr-defined]
+        page.set_snatch_mode(True, snatch_notes(result, len(variants)))  # type: ignore[attr-defined]
         page.set_queue([title for title, _v in variants], 0, "Highest")  # type: ignore[attr-defined]
         self._play_snatch_item(0)
 
@@ -681,8 +674,17 @@ class DownloadWorkflowMixin(CoordinationMixin):
         page = self.preview_page
         page.clear_media()  # type: ignore[attr-defined]
         title, variant = snatch["variants"][index]
-        resolution = snatch_preview_resolution(variant, snatch["mode"], title)
-        self._preview_resolved(resolution, self._preview_token)  # type: ignore[attr-defined]
+        if snatch_preview_direct(variant):
+            resolution = snatch_preview_resolution(variant, snatch["mode"], title)
+            self._preview_resolved(resolution, self._preview_token)  # type: ignore[attr-defined]
+            return
+        # A player or gallery found on the page: Preview goes through its own
+        # engine, exactly as normal Preview does. A failure shows on this file
+        # only; the other files stay available.
+        page.set_loading(True, "Resolving original source")  # type: ignore[attr-defined]
+        self._launch_preview_resolver(  # type: ignore[attr-defined]
+            str(variant.resolved_url or variant.original_url), "Highest", source=variant
+        )
 
     def _finish_snatch(self, download_all: bool, index: int) -> None:
         snatch = self._snatch
@@ -1031,9 +1033,6 @@ class DownloadWorkflowMixin(CoordinationMixin):
         source_title = str(result.source_title or result.media_title or "").strip()
         if len(resolved_items) > 1 and source_title:
             self._inspection_titles.append(source_title)
-        note = chosen_video_note(result)
-        if note:
-            self._inspection_notes.append(note)
         self._inspection_items.extend(resolved_items)
         home.set_live_source(
             source_url, any(item.is_live for item in resolved_items)

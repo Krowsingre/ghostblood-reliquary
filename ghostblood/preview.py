@@ -603,15 +603,21 @@ class PreviewPage(QWidget):
     def download_all(self) -> bool:
         return self._snatch_mode and self.all_button.isChecked() and len(self._items) > 1
 
-    def set_snatch_mode(self, active: bool) -> None:
-        """Confirm-and-pick mode for media found on a page: no quality menu."""
+    def set_snatch_mode(self, active: bool, notes: list[str] | tuple[str, ...] = ()) -> None:
+        """Confirm-and-pick mode for media found on a page: no quality menu.
+
+        ``notes`` are short information lines shown under the prompt, such as
+        how many files were found and which players couldn't be offered.
+        """
         self._snatch_mode = bool(active)
         self.all_button.blockSignals(True)
         self.all_button.setChecked(False)
         self.all_button.blockSignals(False)
-        self.prompt_label.setText(
-            "Is this the file you want? Download confirms it." if active else ""
-        )
+        lines = ["Is this the file you want? Download confirms it."] if active else []
+        if active:
+            lines.extend(str(line) for line in notes if str(line).strip())
+        self._prompt_lines = max(1, len(lines))
+        self.prompt_label.setText("\n".join(lines))
         self.prompt_label.setVisible(active)
         self.download_button.setEnabled(True if active else not self._download_active)
         self._sync_time_controls()
@@ -1282,7 +1288,13 @@ class PreviewPage(QWidget):
             self.all_button.setGeometry(all_x, pad, all_w, button_h)
             right_edge = all_x
         self.title_label.setGeometry(pad, pad, max(40, right_edge - gap - pad), button_h)
-        self.prompt_label.setGeometry(pad, pad + button_h + round(4 * s), max(40, width - pad * 2), max(16, round(22 * s)))
+        prompt_lines = getattr(self, "_prompt_lines", 1)
+        self.prompt_label.setGeometry(
+            pad,
+            pad + button_h + round(4 * s),
+            max(40, width - pad * 2),
+            max(16, round(22 * s)) * max(1, prompt_lines),
+        )
         self._elide_title()
 
         # Bottom bar: scrubber row, then transport (left) and tools (right).

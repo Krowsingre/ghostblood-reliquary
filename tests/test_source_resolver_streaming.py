@@ -243,21 +243,25 @@ class StreamingResolverTests(unittest.TestCase):
         self.assertEqual(target["thumbnail"], "https://img.test/one-video.jpg")
         self.assertEqual(target["resolution"], "1920x1080")
 
-    def test_static_embedded_media_does_not_invoke_dynamic_discovery(self) -> None:
+    def test_static_media_and_dynamic_discovery_both_reach_the_picker(self) -> None:
+        # Replaces the old rule that a static hit skips the hidden browser: on a
+        # page no site extractor recognises, the browser always looks too, and
+        # what each finds is offered.
         page = "https://page.test/watch"
         media = "https://cdn.test/file.mp4"
+        runtime = "https://cdn.test/runtime.mp4"
         calls: list[str] = []
 
         def fetch(url: str, _headers: dict[str, str], _limit: int) -> FetchResponse:
             if url == page:
                 return self._response(url, "text/html", f'<video src="{media}"></video>')
-            if url == media:
+            if url in {media, runtime}:
                 return self._response(url, "video/mp4", "media")
             raise AssertionError(url)
 
         def discover(url: str, _headers: dict[str, str], _timeout_ms: int):
             calls.append(url)
-            return ()
+            return (DynamicMediaCandidate(runtime, referer=url, source="network:Media"),)
 
         result = SourceResolver(
             run_capture=self._unsupported,
@@ -266,8 +270,11 @@ class StreamingResolverTests(unittest.TestCase):
             dynamic_discover_callback=discover,
         ).resolve(default_profiles(), page, "video")
         self.assertTrue(result.success, result.error)
-        self.assertEqual(result.method, "direct-media")
-        self.assertEqual(calls, [])
+        self.assertEqual(calls, [page])
+        self.assertTrue(result.requires_target_selection)
+        self.assertEqual(
+            [item.resolved_url for item in result.candidates], [media, runtime]
+        )
 
     def test_dynamic_discovery_is_source_neutral_and_bounded(self) -> None:
         page = "https://page.test/watch"
