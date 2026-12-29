@@ -9,6 +9,8 @@
 - Picker preview plays players and galleries through their own engine.
 - The hidden browser now looks inside embedded players, including players from another site and players a page adds with a script. Each player's videos are kept apart, so two players never merge into one choice.
 - When a player on another site needs a sign-in, its line in the picker has a **Sign in** link. The card names that player's site, and the sign-in is kept for that site only. Cancel goes back to the same picker. After signing in, only that player is checked again and its files are added to the picker; nothing already offered is lost. DRM-protected players never offer a sign-in.
+- The same file found both in a player and as a video tag is offered once, so Download all no longer downloads it twice.
+- Checking the files after the search also stays inside the 45 seconds, so a page with slow servers still opens the picker in time.
 - See docs/MULTI_SOURCE_DISCOVERY.md.
 
 ## v1.2.13 Alpha - Sign-ins, Audio Format, acceleration and resizable window

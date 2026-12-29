@@ -828,6 +828,23 @@ class EmbeddedPlayerTests(unittest.TestCase):
         self.assertEqual(len(again.candidates), 3)
 
 
+    def test_a_player_address_ending_in_mp4_is_still_tried_as_a_player(self) -> None:
+        player = "https://p4.test/watch/clip.mp4"
+        web = FakeWeb({PAGE: html(PAGE, "<html>a player</html>"), player: html(player, "<html>player page</html>")})
+        engines = FakeEngines()
+        engines.ytdlp[player] = video_payload("Vidhost", "v4", "https://cdn.p4.test/v4.mp4", title="Video four")
+
+        def discover(_url, _headers, _timeout_ms):
+            return (
+                DynamicMediaCandidate(player, referer=PAGE, source="frame-media", score=110),
+                DynamicMediaCandidate(player, referer=PAGE, source="frame", group_key="t1"),
+            )
+
+        result = resolver(web, engines, dynamic_discover_callback=discover).resolve(default_profiles(), PAGE, "video")
+        self.assertTrue(result.success, result.error)
+        self.assertEqual(result.media_title, "Video four")
+
+
 class PlayerSignInCookieTests(unittest.TestCase):
     def test_a_player_sign_in_keeps_only_that_sites_cookies(self) -> None:
         from ghostblood.site_sessions import SiteSessionStore
@@ -849,6 +866,59 @@ class PlayerSignInCookieTests(unittest.TestCase):
                 self.assertFalse(store.has_session_for("https://login.other.test/"))
             finally:
                 store.sign_out()
+
+
+class ReviewFollowUpTests(unittest.TestCase):
+    """Findings from the automated review of Update 1."""
+
+    def test_the_same_file_as_a_tag_and_through_a_player_is_offered_once(self) -> None:
+        movie = "https://cdn.test/movie.mp4"
+        web = FakeWeb({
+            PAGE: html(PAGE, f'<video src="{movie}"></video><iframe src="https://p1.test/embed/1"></iframe>'),
+            movie: media(movie),
+        })
+        engines = FakeEngines()
+        engines.ytdlp["https://p1.test/embed/1"] = video_payload("Vidhost", "v1", movie, title="Video one")
+        result = resolver(web, engines).resolve(default_profiles(), PAGE, "video")
+        self.assertTrue(result.success, result.error)
+        self.assertEqual(len(result.candidates), 1)
+        self.assertEqual(result.candidates[0].media_title, "Video one")
+
+    def test_probes_after_discovery_stay_within_the_deadline(self) -> None:
+        clock = [1000.0]
+        files = [f"https://cdn.test/f{index}.mp4" for index in range(6)]
+        pages: dict[str, FetchResponse] = {PAGE: html(PAGE, "".join(f'<video src="{url}"></video>' for url in files))}
+        pages.update({url: media(url) for url in files})
+        engines = FakeEngines()
+        engines.clock = clock
+        # Every probe takes 20 s and finds nothing.
+        engines.delay = lambda args: 20.0 if args[0] == "ffprobe" else 0.0
+        result = resolver(FakeWeb(pages), engines, clock=lambda: clock[0]).resolve(
+            default_profiles(), PAGE, "video"
+        )
+        self.assertTrue(result.success, result.error)
+        self.assertLessEqual(clock[0] - 1000.0, 46.0)
+        self.assertTrue(result.discovery_incomplete)
+        self.assertGreaterEqual(len(result.candidates), 1)
+
+
+    def test_probes_during_the_parent_observation_may_use_its_reserved_time(self) -> None:
+        clock = [1000.0]
+        runtime = "https://cdn.test/runtime.mp4"
+        web = FakeWeb({PAGE: html(PAGE, "<html>player</html>"), runtime: media(runtime)})
+        engines = FakeEngines()
+        engines.ffprobe[runtime] = 300.0
+
+        def discover(url, _headers, _timeout_ms):
+            clock[0] += 30.0  # 15 s left: less than the parent page's 18 s reserve
+            return (DynamicMediaCandidate(runtime, referer=url, source="network:Media"),)
+
+        result = resolver(web, engines, dynamic_discover_callback=discover, clock=lambda: clock[0]).resolve(
+            default_profiles(), PAGE, "video"
+        )
+        self.assertTrue(result.success, result.error)
+        self.assertFalse(result.discovery_incomplete)
+        self.assertTrue(any(call[0] == "ffprobe" and call[-1] == runtime for call in engines.calls))
 
 
 class _TwoSiteHandler:
