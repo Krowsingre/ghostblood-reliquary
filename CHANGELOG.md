@@ -1,4 +1,4 @@
-## Unreleased - Pages with several media files
+## v1.2.14 Alpha - Pages with several media files
 
 - A link to a page with several videos (players in frames, video tags, links in scripts, files a player loads, advertisements) now offers every one of them in the picker. Before, Ghostblood stopped at the first file it could play, which was often an advertisement, and never reached the real players. Nothing is filtered out; embedded players are shown first.
 - yt-dlp's generic page extractor no longer ends the search: its answer is one of the choices. A site yt-dlp or gallery-dl recognises is still downloaded directly.
