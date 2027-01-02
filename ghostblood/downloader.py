@@ -80,12 +80,18 @@ from .source_resolver import (
 _PROCESS_IDLE_TIMEOUT = 900.0
 
 
-def _discover_dynamic_media(url: str, headers: dict[str, str], timeout_ms: int):
+def _discover_dynamic_media(
+    url: str,
+    headers: dict[str, str],
+    timeout_ms: int,
+    *,
+    cancel_check: Callable[[], bool] | None = None,
+):
     # Hidden-browser discovery is a late-stage capability. Import it only when
-    # SourceResolver has exhausted normal engines and static embed parsing.
+    # SourceResolver searches a page no site extractor recognises.
     from .dynamic_media import discover_dynamic_media
 
-    return discover_dynamic_media(url, headers, timeout_ms)
+    return discover_dynamic_media(url, headers, timeout_ms, cancel_check=cancel_check)
 
 
 @dataclass(frozen=True)
@@ -1371,7 +1377,7 @@ class DownloadWorker(QThread):
             return self._cancelled_result()
         self._emit_progress(stage)
         resolver = SourceResolver(
-            run_capture=lambda args: self._run_capture(args, timeout=90),
+            run_capture=lambda args, timeout=90: self._run_capture(args, timeout=timeout),
             run_capture_split=self._run_resolver_capture,
             cancel_check=lambda: self._cancel_requested,
             which_executable=sandbox_which,
@@ -2511,8 +2517,8 @@ class SourceInspector(QThread):
         assert len(result) == 3
         return result
 
-    def _inspect(self) -> ResolvedSource:
-        resolver = SourceResolver(
+    def _resolver(self) -> SourceResolver:
+        return SourceResolver(
             run_capture=self._run_capture,
             run_capture_split=self._run_capture_split,
             status_callback=self.status_changed.emit,
@@ -2522,7 +2528,34 @@ class SourceInspector(QThread):
             dynamic_discover_callback=_discover_dynamic_media,
             max_parallel_inspections=self._PARALLEL_INSPECTIONS,
         )
-        return resolver.resolve(self.profile_store.load(), self.url, self.mode)
+
+    def _inspect(self) -> ResolvedSource:
+        return self._resolver().resolve(self.profile_store.load(), self.url, self.mode)
+
+
+class PlayerInspector(SourceInspector):
+    """Check one embedded player of a page again (after signing in to its site).
+
+    ``url`` stays the page, so the files found belong to the page and a later
+    refresh of the page finds them again; only ``player_url`` is inspected.
+    """
+
+    def __init__(
+        self,
+        profile_store: ProfileStore,
+        page_url: str,
+        player_url: str,
+        mode: str,
+        parent=None,
+        session_store: SiteSessionStore | None = None,
+    ) -> None:
+        super().__init__(profile_store, page_url, mode, parent, session_store=session_store)
+        self.player_url = player_url
+
+    def _inspect(self) -> ResolvedSource:
+        return self._resolver().resolve_player(
+            self.profile_store.load(), self.url, self.player_url, self.mode
+        )
 
 
 def _quarantine_corrupt_history(history_file: Path) -> None:

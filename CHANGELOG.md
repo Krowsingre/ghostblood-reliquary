@@ -1,3 +1,18 @@
+## Unreleased - Pages with several media files
+
+- A link to a page with several videos (players in frames, video tags, links in scripts, files a player loads, advertisements) now offers every one of them in the picker. Before, Ghostblood stopped at the first file it could play, which was often an advertisement, and never reached the real players. Nothing is filtered out; embedded players are shown first.
+- yt-dlp's generic page extractor no longer ends the search: its answer is one of the choices. A site yt-dlp or gallery-dl recognises is still downloaded directly.
+- Each choice keeps its own engine, files, headers and cookies, so picking the second file never borrows the first one's. Choosing a gallery queues all of its files.
+- The file you choose stays the file that downloads, through retries, source refreshes, restarts and history. If Ghostblood can't be sure it found that same file again, it asks you to choose again instead of guessing.
+- A player that needs sign-in or is DRM protected no longer hides the rest of the page; the picker names it in a short line. "Some players could not be checked." appears when the search stopped at a limit.
+- Searching a page has separate limits for page fetches, engine runs, inspected files and browser looks, and 45 seconds overall, with time kept for the page's own player. Cancel stops it within about a second.
+- Picker preview plays players and galleries through their own engine.
+- The hidden browser now looks inside embedded players, including players from another site and players a page adds with a script. Each player's videos are kept apart, so two players never merge into one choice.
+- When a player on another site needs a sign-in, its line in the picker has a **Sign in** link. The card names that player's site, and the sign-in is kept for that site only. Cancel goes back to the same picker. After signing in, only that player is checked again and its files are added to the picker; nothing already offered is lost. DRM-protected players never offer a sign-in.
+- The same file found both in a player and as a video tag is offered once, so Download all no longer downloads it twice.
+- Checking the files after the search also stays inside the 45 seconds, so a page with slow servers still opens the picker in time.
+- See docs/MULTI_SOURCE_DISCOVERY.md.
+
 ## v1.2.13 Alpha - Sign-ins, Audio Format, acceleration and resizable window
 
 ### Sign-ins, Audio Format and acceleration

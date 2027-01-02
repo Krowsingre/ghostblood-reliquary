@@ -9,6 +9,13 @@ from .download_location import avoid_reserved_name
 from .download_queue import QueueItem
 from .media_capabilities import compatibility_error
 from .media_identity import media_url_key, source_item_key
+from .selection_identity import (
+    RESELECT_MESSAGE,
+    compose_item_key,
+    duration_contradicts,
+    inner_item_key,
+    parse_item_key,
+)
 from .output_contract import OutputContract
 from .profiles import DownloadProfile
 from .source_resolver import ResolvedSource
@@ -150,7 +157,12 @@ def queue_items_from_source(source: ResolvedSource) -> list[QueueItem]:
             capability_evidence=tuple(
                 descriptor.get("capability_evidence") or source.capability_evidence
             ),
-            item_key=key if gallery and direct_gallery_item else "",
+            item_key=_planned_item_key(
+                source,
+                canonical,
+                key if gallery and direct_gallery_item else "",
+                grouped,
+            ),
             available_formats=available_formats,
             source_type="gallery_item" if gallery else ("group_item" if grouped else "download"),
         )
@@ -159,25 +171,93 @@ def queue_items_from_source(source: ResolvedSource) -> list[QueueItem]:
     return items
 
 
+def _planned_item_key(
+    source: ResolvedSource, canonical: str, entry_key: str, grouped: bool
+) -> str:
+    """The item_key a queue item keeps through retries, refreshes and history.
+
+    An item whose durable address is a discovery page (it was one of several
+    files found there) carries the chosen file's identity, so a refresh of the
+    page can find that same file again. Entry keys inside a chosen gallery stay
+    inside it. Other items keep their existing key.
+    """
+    if source.selection_key and canonical == source.original_url:
+        return compose_item_key(
+            source.selection_key,
+            None if grouped else source.selection_duration,
+            inner=entry_key,
+        )
+    return entry_key
+
+
+def _legacy_matches(items: list[QueueItem], stable_key: str) -> list[QueueItem]:
+    matches = [item for item in items if inner_item_key(item.item_key) == stable_key]
+    # Pass 33 introduces versioned extractor/source identities. History from
+    # earlier builds stored an unversioned hash of the direct gallery URL, so
+    # retain a bounded compatibility match for those records. This does not
+    # make the direct URL the new item's identity; a successful refresh is
+    # immediately rebound to the current v2 item key.
+    if not matches and not stable_key.startswith("v2:"):
+        matches = [
+            item
+            for item in items
+            if item.source_type == "gallery_item"
+            and item.resolved_url
+            and media_item_key(item.resolved_url) == stable_key
+        ]
+    return matches
+
+
 def select_source_item(source: ResolvedSource, item_key: str = "") -> QueueItem:
-    """Select the same planned item after a source refresh, or fail closed."""
-    items = queue_items_from_source(source)
-    stable_key = str(item_key or "").strip()
-    if stable_key:
-        matches = [item for item in items if item.item_key == stable_key]
-        # Pass 33 introduces versioned extractor/source identities. History from
-        # earlier builds stored an unversioned hash of the direct gallery URL, so
-        # retain a bounded compatibility match for those records. This does not
-        # make the direct URL the new item's identity; a successful refresh is
-        # immediately rebound to the current v2 item key.
-        if not matches and not stable_key.startswith("v2:"):
-            matches = [
+    """Select the same planned item after a source refresh, or fail closed.
+
+    Three identity states (see selection_identity.py):
+
+    * verified (``v3:``): the same file must be found again on the page, and its
+      duration must not contradict the stored one;
+    * unverified (``v3u:``): never guessed, the user chooses again;
+    * legacy (empty, ``v2:`` or older): the earlier rules, except that a page
+      that now offers several files asks for a new choice.
+    """
+    parsed = parse_item_key(item_key)
+    if parsed.kind == "unverified":
+        raise PlanningError(RESELECT_MESSAGE)
+    candidates = tuple(source.candidates) or (source,)
+
+    if parsed.kind == "verified":
+        matches = [
+            candidate
+            for candidate in candidates
+            if candidate.selection_key == parsed.key
+            and not duration_contradicts(parsed.duration, candidate.selection_duration)
+        ]
+        if len(matches) != 1:
+            raise PlanningError(RESELECT_MESSAGE)
+        items = queue_items_from_source(matches[0])
+        if parsed.inner:
+            found = [item for item in items if inner_item_key(item.item_key) == parsed.inner]
+        else:
+            found = items if len(items) == 1 else []
+        if len(found) != 1:
+            raise PlanningError(RESELECT_MESSAGE)
+        return found[0]
+
+    stable_key = parsed.key
+    if len(candidates) > 1:
+        if stable_key:
+            pooled = [
                 item
-                for item in items
-                if item.source_type == "gallery_item"
-                and item.resolved_url
-                and media_item_key(item.resolved_url) == stable_key
+                for candidate in candidates
+                for item in queue_items_from_source(candidate)
             ]
+            matches = _legacy_matches(pooled, stable_key)
+            if len(matches) == 1:
+                return matches[0]
+        raise PlanningError(RESELECT_MESSAGE)
+
+    items = queue_items_from_source(source)
+    if stable_key:
+        matches = _legacy_matches(items, stable_key)
         if len(matches) != 1:
             raise PlanningError(
                 "The selected media item is no longer identifiable in this source. "

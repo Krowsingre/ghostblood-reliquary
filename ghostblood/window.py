@@ -443,6 +443,7 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         self.preview_page.prepare_requested.connect(self.prepare_preview)  # type: ignore[attr-defined]
         self.preview_page.download_requested.connect(self._download_from_preview)  # type: ignore[attr-defined]
         self.preview_page.item_requested.connect(self._preview_item_requested)  # type: ignore[attr-defined]
+        self.preview_page.snatch_sign_in_requested.connect(self._snatch_sign_in)  # type: ignore[attr-defined]
         self.preview_page.quality_requested.connect(self._preview_quality_requested)  # type: ignore[attr-defined]
         self.preview_page.close_requested.connect(self._close_preview_page)  # type: ignore[attr-defined]
         self.preview_page.expand_requested.connect(lambda: self.show_page("preview"))
@@ -2280,14 +2281,20 @@ class GhostbloodWindow(SendAfterDownloadMixin, DownloadWorkflowMixin, QWidget):
         page.clear_media()  # type: ignore[attr-defined]
         page.set_loading(True, "Resolving original source")  # type: ignore[attr-defined]
         _title, url = self._preview_items[index]
+        self._launch_preview_resolver(url, quality or self._preview_queue_quality)
+
+    def _launch_preview_resolver(self, url: str, quality: str, source=None) -> None:
+        """Start Preview's resolver; with ``source``, play that found file as is."""
+        page = self.preview_page
         token = self._preview_token
         resolver = PreviewResolver(
             self.profile_store,
             url,
             self._preview_media_mode,
-            quality or self._preview_queue_quality,
+            quality,
             self,
             session_store=self.site_session_store,
+            source=source,
         )
         resolver.status_changed.connect(page.set_progress_text)  # type: ignore[attr-defined]
         resolver.resolved.connect(lambda res, t=token: self._preview_resolved(res, t))

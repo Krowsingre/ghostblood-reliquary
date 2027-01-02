@@ -21,7 +21,7 @@ from .parallel_queue import MAX_PARALLEL, ParallelPlan, looks_throttled, partial
 from .download_location import DownloadLocationPlan, safe_output_component
 from .operation_registry import CACHE_CLEAR_SET, DOWNLOAD_SET, INSPECT_SET, CoordinationMixin
 from .downloader import (
-    DownloadFailureKind, DownloadRequest, DownloadResult, DownloadWorker, ProgressUpdate, SourceInspector,
+    DownloadFailureKind, DownloadRequest, DownloadResult, DownloadWorker, PlayerInspector, ProgressUpdate, SourceInspector,
     append_history_record, append_history_records, cancelled_history_record, clear_history_file,
     export_history_file, failed_history_record, history_record, read_history,
     update_completed_history_output,
@@ -58,36 +58,6 @@ def _format_duration(seconds: object) -> str:
     return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes}:{secs:02d}"
 
 
-def chosen_video_note(result: ResolvedSource) -> str:
-    """Say which video was picked when a page holds several.
-
-    Until Ghostblood has a choose-a-video step, the longest known video is
-    downloaded; the user is told so instead of finding out afterward.
-    """
-    candidates = tuple(result.target_candidates or ())
-    if not result.requires_target_selection or len(candidates) < 2:
-        return ""
-    chosen_url = str(result.resolved_url or "")
-    chosen = next(
-        (item for item in candidates if str(item.get("url") or "") == chosen_url),
-        candidates[0],
-    )
-    title = " ".join(
-        str(
-            chosen.get("title")
-            or (chosen.get("metadata") or {}).get("title")
-            or result.media_title
-            or ""
-        ).split()
-    )
-    duration = _format_duration(chosen.get("duration_seconds"))
-    label = title or "the longest video"
-    if title and duration:
-        label = f"{title} ({duration})"
-    elif duration:
-        label = f"{label} ({duration})"
-    return f"{len(candidates)} videos on this page. Downloading {label}."
-
 _DIRECT_KINDS = {"direct-media", "hls", "dash"}
 
 
@@ -101,15 +71,30 @@ def snatch_needs_confirmation(result: ResolvedSource) -> bool:
     """
     if not result.success:
         return False
-    candidates = tuple(result.target_candidates or ())
-    if result.requires_target_selection and len(candidates) > 1:
+    if len(_page_candidates(result)) > 1:
+        return True
+    if result.restrictions or result.discovery_incomplete:
+        # Players were skipped or not checked: say so before downloading.
         return True
     return result.method in _DIRECT_KINDS and bool(result.diagnostics)
 
 
+def _page_candidates(result: ResolvedSource) -> tuple[ResolvedSource, ...]:
+    if result.candidates:
+        return tuple(result.candidates)
+    return ()
+
+
 def _snatch_title(result: ResolvedSource, descriptor: dict | None = None) -> str:
     descriptor = descriptor or {}
-    title = " ".join(str(descriptor.get("title") or result.media_title or "").split())
+    title = " ".join(
+        str(
+            descriptor.get("title")
+            or (result.source_title if result.is_grouped else "")
+            or result.media_title
+            or ""
+        ).split()
+    )
     if title:
         return title
     url = str(descriptor.get("url") or result.resolved_url or result.original_url)
@@ -117,48 +102,126 @@ def _snatch_title(result: ResolvedSource, descriptor: dict | None = None) -> str
 
 
 def snatch_variants(result: ResolvedSource) -> list[tuple[str, ResolvedSource]]:
-    """One (title, single-target ResolvedSource) per file found on the page."""
-    candidates = tuple(result.target_candidates or ())
-    single = replace(result, target_candidates=(), requires_target_selection=False)
-    if not (result.requires_target_selection and len(candidates) > 1):
+    """One (title, complete ResolvedSource) per file found on the page.
+
+    Each candidate is used exactly as discovery built it: its own handler,
+    entries, headers, cookie file and formats. Nothing is copied from the first
+    candidate to the others.
+    """
+    candidates = _page_candidates(result)
+    descriptors = tuple(result.target_candidates or ())
+    if len(candidates) <= 1:
+        single = replace(result, target_candidates=(), requires_target_selection=False)
         return [(_snatch_title(result), single)]
     variants: list[tuple[str, ResolvedSource]] = []
-    for descriptor in candidates:
-        descriptor = dict(descriptor)
-        url = str(descriptor.get("url") or "").strip()
-        if not url:
-            continue
-        title = _snatch_title(result, descriptor)
-        if url == str(result.resolved_url or ""):
-            variants.append((title, single))
-            continue
-        variants.append(
-            (
-                title,
-                replace(
-                    single,
-                    resolved_url=url,
-                    method=str(descriptor.get("method") or result.method),
-                    protocol=str(descriptor.get("protocol") or result.protocol),
-                    media_title=title,
-                    media_items=(
-                        {
-                            "url": url,
-                            "direct": True,
-                            "metadata": dict(descriptor.get("metadata") or {}),
-                        },
-                    ),
-                    entries=(),
-                    request_headers=tuple(descriptor.get("request_headers") or result.request_headers),
-                    cookie_file=str(descriptor.get("cookie_file") or result.cookie_file),
-                    temporary_source=bool(descriptor.get("temporary_source", result.temporary_source)),
-                    available_formats=tuple(descriptor.get("available_formats") or result.available_formats),
-                    has_audio=descriptor.get("has_audio", result.has_audio),
-                    has_video=descriptor.get("has_video", result.has_video),
-                ),
-            )
+    for index, candidate in enumerate(candidates):
+        descriptor = dict(descriptors[index]) if index < len(descriptors) else {}
+        title = _snatch_title(candidate, descriptor)
+        if candidate.is_grouped:
+            count = len(candidate.media_items or candidate.entries or ())
+            if count > 1:
+                title = f"{title} ({count} files)"
+        variants.append((title, candidate))
+    return variants
+
+
+def snatch_notes(result: ResolvedSource, count: int) -> list[str]:
+    """The informational lines under the picker (no actions in this update)."""
+    lines: list[str] = []
+    if count > 1:
+        lines.append(f"{count} videos available")
+    sign_in = sum(1 for state, _host in result.restrictions if state != ResolutionState.DRM_PROTECTED.value)
+    drm = sum(1 for state, _host in result.restrictions if state == ResolutionState.DRM_PROTECTED.value)
+    if sign_in:
+        lines.append(
+            "1 additional player requires sign-in."
+            if sign_in == 1
+            else f"{sign_in} additional players require sign-in."
         )
-    return variants or [(_snatch_title(result), single)]
+    if drm:
+        lines.append(
+            "1 additional player is DRM protected."
+            if drm == 1
+            else f"{drm} additional players are DRM protected."
+        )
+    if result.discovery_incomplete:
+        lines.append("Some players could not be checked.")
+    return lines
+
+
+_SIGN_IN_STATES = {
+    ResolutionState.AUTHENTICATION_REQUIRED.value,
+    ResolutionState.SESSION_EXPIRED.value,
+}
+
+
+def snatch_sign_in_player(result: ResolvedSource) -> str:
+    """The first player on the page that a sign-in could open, or "".
+
+    A DRM-protected player never qualifies: signing in can't make it
+    downloadable, so the picker never offers it.
+    """
+    for state, url in getattr(result, "restricted_players", ()) or ():
+        if state in _SIGN_IN_STATES and urlparse(str(url or "")).scheme in {"http", "https"}:
+            return str(url)
+    return ""
+
+
+def snatch_sign_in_line(result: ResolvedSource, notes: list[str]) -> int:
+    """Index of the note that gets the "Sign in" link, or -1."""
+    if not snatch_sign_in_player(result):
+        return -1
+    for index, line in enumerate(notes):
+        if "sign-in" in line:
+            return index
+    return -1
+
+
+def merge_player_files(saved: ResolvedSource, player_url: str, found: ResolvedSource) -> ResolvedSource:
+    """The picker's page result with the files of one player added to it.
+
+    Every file already offered stays, in the same place, so whatever the user
+    was looking at stays selected. The player's restriction is taken away.
+    """
+    existing = list(_page_candidates(saved)) or [replace(saved, candidates=())]
+    descriptors = list(saved.target_candidates or ())
+    while len(descriptors) < len(existing):
+        descriptors.append({})
+    known = {c.selection_key for c in existing if str(c.selection_key or "").startswith("v3:")}
+    new_files = list(_page_candidates(found)) or [replace(found, candidates=())]
+    new_descriptors = list(found.target_candidates or ())
+    for index, candidate in enumerate(new_files):
+        if candidate.selection_key and candidate.selection_key in known:
+            continue
+        existing.append(replace(candidate, original_url=saved.original_url, candidates=()))
+        descriptors.append(dict(new_descriptors[index]) if index < len(new_descriptors) else {})
+    host = (urlparse(player_url).hostname or "").casefold()
+    players = tuple(
+        (state, url) for state, url in (saved.restricted_players or ()) if url != player_url
+    )
+    still_restricted_hosts = {
+        (urlparse(url).hostname or "").casefold() for _state, url in players
+    }
+    restrictions = tuple(
+        (state, item_host)
+        for state, item_host in (saved.restrictions or ())
+        if not (item_host.casefold() == host and host not in still_restricted_hosts)
+    )
+    primary = existing[0]
+    return replace(
+        primary,
+        candidates=tuple(existing),
+        target_candidates=tuple(descriptors),
+        requires_target_selection=len(existing) > 1,
+        restrictions=restrictions,
+        restricted_players=players,
+        discovery_incomplete=saved.discovery_incomplete,
+    )
+
+
+def snatch_preview_direct(variant: ResolvedSource) -> bool:
+    """True when the found file itself can be played (no engine needed)."""
+    return variant.method in _DIRECT_KINDS and not variant.is_grouped
 
 
 def snatch_preview_resolution(variant: ResolvedSource, mode: str, title: str) -> PreviewResolution:
@@ -643,14 +706,23 @@ class DownloadWorkflowMixin(CoordinationMixin):
 
     # ----- confirm-and-pick for media found on a page -----------------------
 
-    def _begin_snatch_confirmation(self, source_url: str, result: ResolvedSource) -> None:
+    def _begin_snatch_confirmation(
+        self,
+        source_url: str,
+        result: ResolvedSource,
+        *,
+        start_index: int = 0,
+        extra_notes: tuple[str, ...] = (),
+    ) -> None:
         variants = snatch_variants(result)
         mode = self.pages["home"].media_mode()  # type: ignore[attr-defined]
         self._snatch = {
             "source_url": source_url,
             "variants": variants,
             "mode": mode,
+            "result": result,
         }
+        start_index = start_index if 0 <= start_index < len(variants) else 0
         self._append_message_log(
             f"[{getattr(self, '_attempt_id', 'd0')}] Found {len(variants)} file(s) on a page; asking the user to confirm."
         )
@@ -659,16 +731,126 @@ class DownloadWorkflowMixin(CoordinationMixin):
         self._stop_preview_stream()  # type: ignore[attr-defined]
         page.clear_media()  # type: ignore[attr-defined]
         self._preview_items = [(title, str(v.resolved_url or v.original_url)) for title, v in variants]
-        self._preview_index = 0
+        self._preview_index = start_index
         self._preview_context = "snatch"
         self._preview_media_mode = mode
         self._preview_overrides = {}
         self._sync_preview_preferences()  # type: ignore[attr-defined]
         if self._current_page_id != "preview":
             self.show_page("preview", remember=True)
-        page.set_snatch_mode(True)  # type: ignore[attr-defined]
-        page.set_queue([title for title, _v in variants], 0, "Highest")  # type: ignore[attr-defined]
-        self._play_snatch_item(0)
+        notes = snatch_notes(result, len(variants)) + [str(n) for n in extra_notes if n]
+        page.set_snatch_mode(  # type: ignore[attr-defined]
+            True, notes, sign_in_line=snatch_sign_in_line(result, notes)
+        )
+        page.set_queue([title for title, _v in variants], start_index, "Highest")  # type: ignore[attr-defined]
+        self._play_snatch_item(start_index)
+
+    # ----- signing in to an embedded player's own site, from the picker -----
+
+    def _snatch_sign_in(self) -> None:
+        """The picker's "Sign in": sign in to one player's site, keep the rest."""
+        snatch = getattr(self, "_snatch", None)
+        worker = getattr(self, "_signin_worker", None)
+        if snatch is None or (worker is not None and worker.isRunning()):
+            return
+        result = snatch["result"]
+        player = snatch_sign_in_player(result)
+        if not player:
+            return
+        self._picker_sign_in = {
+            "result": result,
+            "source_url": snatch["source_url"],
+            "index": self._preview_index,
+            "player": player,
+        }
+        # Put the picker away without losing it: the inspection that found
+        # these files is still waiting for the user's choice.
+        self._snatch = None
+        self._cancel_preview_worker()  # type: ignore[attr-defined]
+        self._stop_preview_stream()  # type: ignore[attr-defined]
+        self.preview_page.clear_media()  # type: ignore[attr-defined]
+        self.preview_page.set_snatch_mode(False)  # type: ignore[attr-defined]
+        host = _display_site(player)
+        self._signin_url = player
+        self._signin_urls = [player]
+        self._append_message_log(
+            f"[{getattr(self, '_attempt_id', 'd0')}] A player on the page is hosted on {host}; "
+            "the user asked to sign in there."
+        )
+        self.show_home()
+        home = self.pages["home"]
+        home.end_progress("Ready")  # type: ignore[attr-defined]
+        browsers = installed_cookie_browsers()
+        home.show_sign_in(  # type: ignore[attr-defined]
+            host,
+            f"This sign-in is for {host}, where one of the page's players is hosted. "
+            "Nothing is sent to the page's own site.",
+            browsers,
+            browsers[0] if browsers else "",
+            find_browser() is not None,
+        )
+
+    def _picker_sign_in_active(self) -> bool:
+        return getattr(self, "_picker_sign_in", None) is not None
+
+    def _restore_picker(self, extra_notes: tuple[str, ...] = (), result: ResolvedSource | None = None) -> None:
+        saved = getattr(self, "_picker_sign_in", None)
+        self._picker_sign_in = None
+        if saved is None:
+            return
+        self._begin_snatch_confirmation(
+            saved["source_url"],
+            result or saved["result"],
+            start_index=saved["index"],
+            extra_notes=extra_notes,
+        )
+
+    def _recheck_picker_player(self) -> None:
+        """After signing in: check only that player again, then reopen the picker."""
+        saved = getattr(self, "_picker_sign_in", None)
+        if saved is None:
+            return
+        home = self.pages["home"]
+        self._set_download_controls(False)
+        home.begin_progress("Checking the player again")  # type: ignore[attr-defined]
+        inspector = PlayerInspector(
+            self.profile_store,
+            saved["source_url"],
+            saved["player"],
+            home.media_mode(),  # type: ignore[attr-defined]
+            self,
+            session_store=self.site_session_store,
+        )
+        inspector.status_changed.connect(home.set_progress_stage)  # type: ignore[attr-defined]
+        inspector.finished_result.connect(self._picker_player_checked)
+        inspector.finished.connect(inspector.deleteLater)
+        self.source_inspector = inspector
+        inspector.start()
+
+    def _picker_player_checked(self, result: ResolvedSource) -> None:
+        self.source_inspector = None
+        saved = getattr(self, "_picker_sign_in", None)
+        if saved is None:
+            return
+        player = saved["player"]
+        host = _display_site(player)
+        attempt = getattr(self, "_attempt_id", "d0")
+        home = self.pages["home"]
+        home.end_progress("Ready")  # type: ignore[attr-defined]
+        if result.success:
+            merged = merge_player_files(saved["result"], player, result)
+            added = len(_page_candidates(merged) or (merged,)) - len(
+                _page_candidates(saved["result"]) or (saved["result"],)
+            )
+            self._append_message_log(f"[{attempt}] Signed in to {host}; the player gave {added} more file(s).")
+            self._restore_picker(result=merged)
+            return
+        if result.state == ResolutionState.CANCELLED:
+            self._append_message_log(f"[{attempt}] Checking the player on {host} again was cancelled.")
+            self._restore_picker()
+            return
+        self._append_message_log(f"[{attempt}] Signed in to {host}, but its player still gave no file.")
+        self._restore_picker((f"Signed in, but {host} still would not give access.",))
 
     def _play_snatch_item(self, index: int) -> None:
         snatch = getattr(self, "_snatch", None)
@@ -681,8 +863,17 @@ class DownloadWorkflowMixin(CoordinationMixin):
         page = self.preview_page
         page.clear_media()  # type: ignore[attr-defined]
         title, variant = snatch["variants"][index]
-        resolution = snatch_preview_resolution(variant, snatch["mode"], title)
-        self._preview_resolved(resolution, self._preview_token)  # type: ignore[attr-defined]
+        if snatch_preview_direct(variant):
+            resolution = snatch_preview_resolution(variant, snatch["mode"], title)
+            self._preview_resolved(resolution, self._preview_token)  # type: ignore[attr-defined]
+            return
+        # A player or gallery found on the page: Preview goes through its own
+        # engine, exactly as normal Preview does. A failure shows on this file
+        # only; the other files stay available.
+        page.set_loading(True, "Resolving original source")  # type: ignore[attr-defined]
+        self._launch_preview_resolver(  # type: ignore[attr-defined]
+            str(variant.resolved_url or variant.original_url), "Highest", source=variant
+        )
 
     def _finish_snatch(self, download_all: bool, index: int) -> None:
         snatch = self._snatch
@@ -861,6 +1052,11 @@ class DownloadWorkflowMixin(CoordinationMixin):
         self._append_message_log(log)
         if result.outcome is Outcome.CANCELLED:
             return
+        if result.outcome is Outcome.SIGNED_IN and self._picker_sign_in_active():
+            # Only the player's own site keeps this sign-in.
+            self.site_session_store.add_browser_cookies(result.cookies, only_for=[self._signin_url])
+            home.hide_sign_in(on_finished=self._recheck_picker_player)  # type: ignore[attr-defined]
+            return
         if result.outcome is Outcome.SIGNED_IN:
             self.site_session_store.add_browser_cookies(result.cookies)
             self._signin_tried.add(self._signin_url)
@@ -905,6 +1101,14 @@ class DownloadWorkflowMixin(CoordinationMixin):
             home.sign_in.show_error("No supported browser was found on this computer.")  # type: ignore[attr-defined]
             return
         choice = browser if browser in browsers else browsers[0]
+        if self._picker_sign_in_active():
+            set_browser_cookie_source(choice, [self._signin_url])
+            self._append_message_log(
+                f"[{getattr(self, '_attempt_id', 'd0')}] Using the sign-in of {choice} for "
+                f"{_display_site(self._signin_url)} only."
+            )
+            home.hide_sign_in(on_finished=self._recheck_picker_player)  # type: ignore[attr-defined]
+            return
         # GB-016: only for the sites that asked for a sign-in, not every later item.
         set_browser_cookie_source(choice, [self._signin_url, *self._signin_urls])
         self._signin_tried.add(self._signin_url)
@@ -967,10 +1171,15 @@ class DownloadWorkflowMixin(CoordinationMixin):
             notice += f" Ignored {count} cookie{'s' if count != 1 else ''} for other sites."
         home.sign_in.show_loaded(notice)  # type: ignore[attr-defined]
         retry_urls = list(getattr(self, "_signin_urls", []))
+        picker = self._picker_sign_in_active()
         QTimer.singleShot(
             self.COOKIE_NOTICE_MS,
             lambda: home.hide_sign_in(  # type: ignore[attr-defined]
-                on_finished=lambda: self._inspect_download_sources(retry_urls)
+                on_finished=(
+                    self._recheck_picker_player
+                    if picker
+                    else (lambda: self._inspect_download_sources(retry_urls))
+                )
             ) if home.sign_in_active() else None,  # type: ignore[attr-defined]
         )
 
@@ -1003,6 +1212,11 @@ class DownloadWorkflowMixin(CoordinationMixin):
         if worker is not None:
             worker.cancel()
         self._signin_worker = None
+        if self._picker_sign_in_active():
+            # Cancelling a player's sign-in goes back to the picker with every
+            # file it offered, and the same one in view.
+            self.pages["home"].hide_sign_in(on_finished=self._restore_picker)  # type: ignore[attr-defined]
+            return
         self._reset_source_inspection()
         home = self.pages["home"]
         home.hide_sign_in(  # type: ignore[attr-defined]
@@ -1031,9 +1245,6 @@ class DownloadWorkflowMixin(CoordinationMixin):
         source_title = str(result.source_title or result.media_title or "").strip()
         if len(resolved_items) > 1 and source_title:
             self._inspection_titles.append(source_title)
-        note = chosen_video_note(result)
-        if note:
-            self._inspection_notes.append(note)
         self._inspection_items.extend(resolved_items)
         home.set_live_source(
             source_url, any(item.is_live for item in resolved_items)

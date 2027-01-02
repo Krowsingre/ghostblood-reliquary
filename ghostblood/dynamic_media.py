@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import json
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlparse
 
 from .source_resolver import DynamicMediaCandidate
@@ -117,13 +118,25 @@ def _page_cookies(header: str, url: str) -> list[dict[str, Any]]:
 
 _PRIME_SCRIPT = r"""
 (() => {
-  for (const node of document.querySelectorAll('video,audio')) {
-    try {
-      node.muted = true;
-      const promise = node.play();
-      if (promise && promise.catch) promise.catch(() => {});
-    } catch (_) {}
-  }
+  // Start every muted player, in this document and in every embedded player
+  // frame the page itself can reach (same-site frames share this document's
+  // process; other sites' frames are primed through their own session).
+  const walk = (doc, depth) => {
+    for (const node of doc.querySelectorAll('video,audio')) {
+      try {
+        node.muted = true;
+        const promise = node.play();
+        if (promise && promise.catch) promise.catch(() => {});
+      } catch (_) {}
+    }
+    if (depth >= 3) return;
+    for (const frame of doc.querySelectorAll('iframe,frame')) {
+      let child = null;
+      try { child = frame.contentDocument; } catch (_) {}
+      if (child) walk(child, depth + 1);
+    }
+  };
+  walk(document, 0);
   return true;
 })()
 """
@@ -152,53 +165,118 @@ _COLLECT_SCRIPT = r"""
       group_key: hints.group_key || '',
     });
   };
-  let mediaIndex = 0;
-  for (const node of document.querySelectorAll('video,audio')) {
-    const hints = {
-      title: node.getAttribute('title') || pageTitle,
-      thumbnail: node.poster || pageThumb,
-      duration_seconds: Number.isFinite(node.duration) ? node.duration : null,
-      width: Number.isFinite(node.videoWidth) && node.videoWidth > 0 ? node.videoWidth : null,
-      height: Number.isFinite(node.videoHeight) && node.videoHeight > 0 ? node.videoHeight : null,
-      group_key: 'media-' + mediaIndex,
-    };
-    push(node.currentSrc, location.href, 'dom-media', hints);
-    push(node.src, location.href, 'dom-media', hints);
-    for (const child of node.querySelectorAll('source')) {
-      push(child.src, location.href, 'dom-source', hints);
+  // Each document gets a frame tag (top, top.f0, top.f0.f1 ...), and every
+  // player's group key starts with it, so media-0 in one frame never merges
+  // with media-0 in another.
+  const walk = (doc, tag, depth) => {
+    let here = location.href;
+    try { here = doc.location.href || here; } catch (_) {}
+    let mediaIndex = 0;
+    for (const node of doc.querySelectorAll('video,audio')) {
+      const hints = {
+        title: node.getAttribute('title') || pageTitle,
+        thumbnail: node.poster || pageThumb,
+        duration_seconds: Number.isFinite(node.duration) ? node.duration : null,
+        width: Number.isFinite(node.videoWidth) && node.videoWidth > 0 ? node.videoWidth : null,
+        height: Number.isFinite(node.videoHeight) && node.videoHeight > 0 ? node.videoHeight : null,
+        group_key: tag + '/media-' + mediaIndex,
+      };
+      push(node.currentSrc, here, 'dom-media', hints);
+      push(node.src, here, 'dom-media', hints);
+      for (const child of node.querySelectorAll('source')) {
+        push(child.src, here, 'dom-source', hints);
+      }
+      mediaIndex += 1;
     }
-    mediaIndex += 1;
-  }
-  try {
-    for (const entry of performance.getEntriesByType('resource')) {
-      push(
-        entry.name,
-        location.href,
-        'performance:' + (entry.initiatorType || 'resource'),
-        {title: pageTitle, thumbnail: pageThumb}
-      );
+    try {
+      for (const entry of doc.defaultView.performance.getEntriesByType('resource')) {
+        push(
+          entry.name,
+          here,
+          'performance:' + (entry.initiatorType || 'resource'),
+          {title: pageTitle, thumbnail: pageThumb}
+        );
+      }
+    } catch (_) {}
+    let frameIndex = 0;
+    for (const frame of doc.querySelectorAll('iframe,frame')) {
+      const childTag = tag + '.f' + frameIndex;
+      frameIndex += 1;
+      push(frame.src || '', here, 'frame', {group_key: childTag});
+      if (depth >= 3) continue;
+      let child = null;
+      try { child = frame.contentDocument; } catch (_) {}
+      if (child) walk(child, childTag, depth + 1);
     }
-  } catch (_) {}
+  };
+  walk(document, __FRAME_TAG__, 0);
   return out;
 })()
 """
+
+# Embedded players hosted on another site run as separate browser targets;
+# at most this many are followed per page.
+MAX_FOLLOWED_FRAMES = 8
+# Player addresses (iframe src) handed back for the engines to try.
+MAX_RETURNED_FRAMES = 8
+
+
+def _collect_script(tag: str) -> str:
+    return _COLLECT_SCRIPT.replace("__FRAME_TAG__", json.dumps(tag))
+
+
+class _Cancelled(Exception):
+    pass
 
 
 def discover_dynamic_media(
     url: str,
     headers: dict[str, str],
     timeout_ms: int = DEFAULT_DISCOVERY_TIMEOUT_MS,
+    *,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> tuple[DynamicMediaCandidate, ...]:
+    """Observe ``url`` in a hidden browser and report the media it loads.
+
+    Embedded players are followed too: players from another site are attached
+    as their own targets (their network traffic, play and collect scripts run
+    there), and players on the same site are walked from the page's document.
+    Every player address seen is returned as well, with source ``"frame"``, so
+    the engines can try it. ``cancel_check`` is polled at least every half
+    second; on Cancel the browser is closed and nothing is returned.
+    """
     from .hidden_browser import BrowserUnavailable, CDPError, HiddenBrowser, find_browser
 
-    if not find_browser():
+    cancelled = cancel_check or (lambda: False)
+
+    def check() -> None:
+        if cancelled():
+            raise _Cancelled()
+
+    if not find_browser() or cancelled():
         return ()
     deadline = time.monotonic() + max(1_000, int(timeout_ms)) / 1000.0
     observed: dict[str, _ObservedCandidate] = {}
+    frames: dict[str, _ObservedCandidate] = {}
     order = 0
 
     def observe(item_url: str, referer: str, resource_type: str, source: str, **hints: Any) -> None:
         nonlocal order
+        if source == "frame":
+            # Every player address is kept for the engines, whatever it ends
+            # in: a page can be served from an address ending in .mp4. One that
+            # looks like a file is also offered as a file.
+            if item_url not in frames and _is_page_url(item_url):
+                order += 1
+                frames[item_url] = _ObservedCandidate(
+                    url=item_url,
+                    referer=referer if referer.startswith(("http://", "https://")) else url,
+                    source="frame", score=0, order=order,
+                    group_key=str(hints.get("group_key") or "").strip(),
+                )
+            if _candidate_score(item_url) <= 0:
+                return
+            source = "frame-media"
         score = _candidate_score(item_url, resource_type, source)
         if score <= 0:
             return
@@ -218,6 +296,8 @@ def discover_dynamic_media(
         )
         prior = observed.get(item_url)
         if prior is None or candidate.score > prior.score:
+            if prior is not None:
+                candidate.group_key = candidate.group_key or prior.group_key
             observed[item_url] = candidate
         else:
             prior.title = prior.title or candidate.title
@@ -227,22 +307,83 @@ def discover_dynamic_media(
             prior.height = prior.height or candidate.height
             prior.group_key = prior.group_key or candidate.group_key
 
-    def absorb(events: list[dict[str, Any]]) -> None:
-        for event in events:
-            if event.get("method") != "Network.requestWillBeSent":
-                continue
-            params = event.get("params", {})
-            request = params.get("request", {})
-            observe(
-                str(request.get("url") or ""),
-                str(params.get("documentURL") or url),
-                str(params.get("type") or ""),
-                "network",
-            )
-
     try:
         with HiddenBrowser() as browser:
+            # Player frames from other sites: session id -> frame tag.
+            followed: dict[str, str] = {}
+            pending: list[tuple[str, dict[str, Any]]] = []
+            # Tags are never reused, even after a frame goes away, so two
+            # players can't end up with the same group keys.
+            attached = [0]
+
+            def follow(session: str, info: dict[str, Any]) -> None:
+                if session in followed or attached[0] >= MAX_FOLLOWED_FRAMES:
+                    return
+                attached[0] += 1
+                tag = f"t{attached[0]}"
+                followed[session] = tag
+                frame_url = str(info.get("url") or "")
+                observe(frame_url, url, "", "frame", group_key=tag)
+                for method, params in (
+                    ("Network.enable", {}),
+                    ("Network.setUserAgentOverride", browser.user_agent_override),
+                    ("Target.setAutoAttach", _AUTO_ATTACH),
+                    ("Runtime.runIfWaitingForDebugger", {}),
+                ):
+                    if method == "Network.setUserAgentOverride" and not params:
+                        continue
+                    try:
+                        browser.call(method, params, timeout=5, session=session)
+                    except CDPError:
+                        pass  # the frame went away; its traffic seen so far still counts
+
+            def absorb(events: list[dict[str, Any]]) -> None:
+                for event in events:
+                    method = event.get("method")
+                    params = event.get("params", {}) or {}
+                    if method == "Target.attachedToTarget":
+                        info = params.get("targetInfo", {}) or {}
+                        session = str(params.get("sessionId") or "")
+                        if session and info.get("type") == "iframe":
+                            pending.append((session, info))
+                        continue
+                    if method == "Target.detachedFromTarget":
+                        followed.pop(str(params.get("sessionId") or ""), None)
+                        continue
+                    if method != "Network.requestWillBeSent":
+                        continue
+                    request = params.get("request", {})
+                    observe(
+                        str(request.get("url") or ""),
+                        str(params.get("documentURL") or url),
+                        str(params.get("type") or ""),
+                        "network",
+                    )
+                while pending:
+                    follow(*pending.pop(0))
+
+            def run_everywhere(script_for: Callable[[str], str], timeout: float) -> list[Any]:
+                values: list[Any] = []
+                for session, tag in [("", "top"), *followed.items()]:
+                    check()
+                    try:
+                        value = browser.evaluate(
+                            script_for(tag),
+                            timeout=min(timeout, max(1.0, remaining())),
+                            session=session or None,
+                        )
+                    except CDPError:
+                        continue
+                    if isinstance(value, list):
+                        values.extend(value)
+                return values
+
+            remaining = lambda: max(0.0, deadline - time.monotonic())  # noqa: E731
             browser.call("Network.enable")
+            try:
+                browser.call("Target.setAutoAttach", _AUTO_ATTACH, timeout=5, session=browser.page_session)
+            except CDPError:
+                pass  # an older browser: same-site players are still walked from the page
             extra = _safe_headers(headers)
             # GB-016: extra headers go to every origin the page touches, so a
             # Cookie header there would leak to third parties. Cookies are set
@@ -254,20 +395,32 @@ def discover_dynamic_media(
                 browser.call("Network.setCookies", {"cookies": cookies})
             if extra:
                 browser.call("Network.setExtraHTTPHeaders", {"headers": extra})
+            check()
             browser.call("Page.navigate", {"url": url})
-            remaining = lambda: max(0.0, deadline - time.monotonic())  # noqa: E731
-            browser.wait_until_loaded(min(remaining(), 12.0))
-            try:
-                browser.evaluate(_PRIME_SCRIPT, timeout=5)
-            except CDPError:
-                pass
-            absorb(browser.drain_events(min(SETTLE_DELAY_MS / 1000.0, remaining())))
-            try:
-                values = browser.evaluate(_COLLECT_SCRIPT, timeout=min(8.0, max(1.0, remaining())))
-            except CDPError:
-                values = None
+            load_deadline = time.monotonic() + min(remaining(), 12.0)
+            # Let the navigation commit before asking for readyState, so the
+            # blank start page can't answer "complete".
+            absorb(browser.drain_events(0.4))
+            while time.monotonic() < load_deadline:
+                check()
+                try:
+                    if browser.evaluate("document.readyState", timeout=2) == "complete":
+                        break
+                except CDPError:
+                    pass  # the page is changing under us
+                absorb(browser.drain_events(0.3))
+            check()
             absorb(browser.drain_events())
-            for item in values if isinstance(values, list) else []:
+            run_everywhere(lambda _tag: _PRIME_SCRIPT, 5.0)
+            settle_until = time.monotonic() + min(SETTLE_DELAY_MS / 1000.0, remaining())
+            while time.monotonic() < settle_until:
+                check()
+                absorb(browser.drain_events(min(0.5, max(0.01, settle_until - time.monotonic()))))
+            check()
+            absorb(browser.drain_events())
+            values = run_everywhere(_collect_script, 8.0)
+            absorb(browser.drain_events())
+            for item in values:
                 if isinstance(item, dict):
                     observe(
                         str(item.get("url") or ""),
@@ -281,18 +434,27 @@ def discover_dynamic_media(
                         height=item.get("height"),
                         group_key=item.get("group_key"),
                     )
-    except (BrowserUnavailable, CDPError, OSError):
+    except (BrowserUnavailable, CDPError, OSError, _Cancelled):
         return ()
 
     ordered = sorted(observed.values(), key=lambda item: (-item.score, item.order))
+    players = sorted(frames.values(), key=lambda item: item.order)
     return tuple(
         DynamicMediaCandidate(
             url=item.url, referer=item.referer, source=item.source, score=item.score,
             title=item.title, thumbnail=item.thumbnail, duration_seconds=item.duration_seconds,
             width=item.width, height=item.height, group_key=item.group_key,
         )
-        for item in ordered[:MAX_RETURNED_CANDIDATES]
+        for item in [*ordered[:MAX_RETURNED_CANDIDATES], *players[:MAX_RETURNED_FRAMES]]
     )
+
+
+_AUTO_ATTACH = {"autoAttach": True, "waitForDebuggerOnStart": False, "flatten": True}
+
+
+def _is_page_url(url: str) -> bool:
+    parsed = urlparse(str(url or ""))
+    return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
 
 
 def _positive_float(value: object) -> float | None:

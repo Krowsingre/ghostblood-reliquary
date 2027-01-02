@@ -8,7 +8,7 @@ import json
 import subprocess
 import threading
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -67,9 +67,13 @@ class PreviewResolver(QThread):
         parent=None,
         *,
         session_store: SiteSessionStore | None = None,
+        source: ResolvedSource | None = None,
     ) -> None:
         super().__init__(parent)
         self.profile_store = profile_store
+        # A file already found on a page (the picker): previewed through its own
+        # handler without resolving the page again.
+        self.source = source
         self.url = str(url or "").strip()
         self.mode = mode
         self.quality = quality
@@ -86,6 +90,19 @@ class PreviewResolver(QThread):
                 process.terminate()
             except OSError:
                 pass
+
+            def finish(current: subprocess.Popen[str] = process) -> None:
+                # A process that ignores terminate is killed after 2 s, off the
+                # GUI thread, so Cancel never waits on it.
+                try:
+                    current.wait(timeout=2)
+                except Exception:
+                    try:
+                        current.kill()
+                    except OSError:
+                        pass
+
+            threading.Thread(target=finish, name="preview-stop", daemon=True).start()
 
     def run(self) -> None:
         try:
@@ -109,7 +126,7 @@ class PreviewResolver(QThread):
             self.resolved.emit(result)
 
     def _run_capture(
-        self, args: list[str], *, split_stderr: bool = False
+        self, args: list[str], *, split_stderr: bool = False, timeout: float = 120
     ) -> tuple[int, str] | tuple[int, str, str]:
         if self._cancel_requested:
             return (130, "", "") if split_stderr else (130, "")
@@ -123,7 +140,10 @@ class PreviewResolver(QThread):
             creationflags=(subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0),
         )
         try:
-            stdout, stderr = self._process.communicate(timeout=120)
+            if self._cancel_requested:
+                # cancel() ran between the check above and this process starting.
+                self._process.terminate()
+            stdout, stderr = self._process.communicate(timeout=max(1.0, float(timeout)))
             if split_stderr:
                 return self._process.returncode, stdout, stderr or ""
             if self._process.returncode == 0:
@@ -138,13 +158,15 @@ class PreviewResolver(QThread):
         finally:
             self._process = None
 
-    def _run_capture_split(self, args: list[str]) -> tuple[int, str, str]:
-        result = self._run_capture(args, split_stderr=True)
+    def _run_capture_split(self, args: list[str], timeout: float = 120) -> tuple[int, str, str]:
+        result = self._run_capture(args, split_stderr=True, timeout=timeout)
         assert len(result) == 3
         return result
 
     def _resolve(self) -> PreviewResolution | None:
         profiles = self.profile_store.load()
+        if self.source is not None:
+            return self._resolve_found(profiles, self.source)
         resolver = SourceResolver(
             run_capture=self._run_capture,
             run_capture_split=self._run_capture_split,
@@ -159,6 +181,49 @@ class PreviewResolver(QThread):
             return None
         if not source.success:
             raise RuntimeError(source.error or "Preview source could not be resolved.")
+        if len(source.candidates) > 1:
+            # Several files on one page: the download picker chooses among them.
+            source = source.candidates[0]
+        return self._route(profiles, source)
+
+    def _resolve_found(
+        self, profiles: list[DownloadProfile], source: ResolvedSource
+    ) -> PreviewResolution | None:
+        """Preview one candidate from the picker through its own handler."""
+        if source.is_grouped:
+            items = source.media_items or source.entries
+            if not items:
+                raise RuntimeError("This group has no file to preview.")
+            first = dict(items[0])
+            target = str(first.get("url") or "").strip()
+            headers = tuple(first.get("request_headers") or source.request_headers)
+            if first.get("direct"):
+                entry = replace(
+                    source,
+                    is_grouped=False,
+                    method="direct-media",
+                    resolved_url=target,
+                    request_headers=headers,
+                    media_items=(first,),
+                    entries=(),
+                    has_audio=first.get("has_audio", source.has_audio),
+                    has_video=first.get("has_video", source.has_video),
+                )
+                return self._resolve_direct(entry)
+            entry = replace(
+                source,
+                is_grouped=False,
+                resolved_url=target,
+                request_headers=headers,
+                media_items=(first,),
+                entries=(),
+            )
+            return self._route(profiles, entry)
+        return self._route(profiles, source)
+
+    def _route(
+        self, profiles: list[DownloadProfile], source: ResolvedSource
+    ) -> PreviewResolution | None:
         if source.method == "direct-media" and source.resolved_url:
             # The resolver already found the media itself. Preview it directly
             # (the downloader would fetch the same address with the same
