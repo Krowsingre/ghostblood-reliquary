@@ -1,6 +1,8 @@
 # Plan: Bunkr video download failure (29 Dec 2026)
 
-This is a diagnosis and plan for review. It changes no app code, and no fix has been approved yet.
+This is a diagnosis and plan for review.
+
+**Status (2 Jan 2027):** Option 1 is built (without the extra Bunkr wording: the failure shows gallery-dl's own error). The HTTP error itself still depends on gallery-dl (Options 2 and 3).
 
 I checked it against `main` at **7eb2946** (v1.2.13-alpha). Line numbers are for that commit.
 

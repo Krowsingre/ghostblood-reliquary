@@ -51,6 +51,7 @@ These are starting values (`source_resolver.py`), and each one is separate.
 | Hidden-browser observations | 3, of which 1 is kept for the parent page |
 | Files offered | 12, counted after duplicates and renditions are merged |
 | Whole search | 45 s; 18 s of it is kept for the parent page's browser observation |
+| One browser look | 12 s for an embedded player; up to 30 s for the parent page, always leaving 6 s of the deadline to check what it found |
 
 Every command, fetch and browser step gets the time that's left, at most its
 usual limit. When a limit or the deadline stops the search, the files found so
@@ -99,6 +100,27 @@ When a player refused because it needs a sign-in (not DRM), its line ends in a
   access."
 - A DRM-protected player never gets a Sign in link.
 - A page that itself needs a sign-in uses the existing sign-in card, as before.
+
+## Players that start late
+
+Some players are built by a script well after the page has loaded (issue 15:
+the first playlist request came about 11 s after load). So a look is not one
+fixed pause (`dynamic_media.py`):
+
+- After the page loads, the browser is looked at every second: new players
+  and players given a new source are started (muted, once each) and collected.
+- Once media has been seen, the look ends when nothing new (no new file, no
+  new player) has turned up for 4 s, so an early advertisement can't end it
+  before the main player. Before any media, it ends when the page has made no
+  script, data or media requests and added no player for 4 s.
+- The time limit above is absolute and never reset. A look cut short by it
+  keeps what it found and the picker says "Some players could not be
+  checked."
+- The look says why it ended (`DiscoveryObservation.reason`): settled, time
+  limit, the page failed to load, no browser, or the browser stopped. The
+  failure text tells them apart instead of always saying no media was found.
+- A settled page ends about 4 s after its media appeared, so it costs little
+  more than before.
 
 ## Embedded players in the hidden browser
 

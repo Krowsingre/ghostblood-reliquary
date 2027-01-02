@@ -746,6 +746,8 @@ class GalleryHandlerBackedResolverTests(unittest.TestCase):
                 return 1, "Unsupported URL"
             if args[0] == "gallery-dl" and "--resolve-json" in args:
                 return 0, ""
+            if args[0] == "gallery-dl" and "--simulate" in args:
+                return 0, ""
             return 1, "Unsupported URL"
 
         resolver = SourceResolver(
@@ -756,8 +758,59 @@ class GalleryHandlerBackedResolverTests(unittest.TestCase):
         result = resolver.resolve(default_profiles(), "https://opaque.test/post", "audio")
         self.assertTrue(result.success, result.error)
         self.assertTrue(result.media_items[0]["handler_backed"])
-        self.assertFalse(any("--simulate" in args for args in calls))
+        # An empty but successful --resolve-json is checked with --simulate.
+        self.assertTrue(any("--simulate" in args for args in calls))
         self.assertFalse(any("--dump-json" in args for args in calls))
+
+    def test_gallery_resolve_json_empty_success_then_simulate_failure_is_not_ready(self):
+        # gallery-dl's Bunkr file extractor catches its own error: --resolve-json
+        # exits 0 with no files, while --simulate exits 4 with the real error.
+        calls = []
+        bunkr_error = "[bunkr][error] HttpError: '404 Not Found' for 'https://bunkr.sx/sign'"
+
+        def capture(args):
+            calls.append(args)
+            if args[0] == "yt-dlp":
+                return 1, "Unsupported URL"
+            if args[0] == "gallery-dl" and "--resolve-json" in args:
+                return 0, ""
+            if args[0] == "gallery-dl" and "--simulate" in args:
+                return 4, bunkr_error
+            return 1, "Unsupported URL"
+
+        resolver = SourceResolver(
+            run_capture=capture,
+            which_executable=lambda name: name,
+            fetch_callback=self._html,
+        )
+        result = resolver.resolve(default_profiles(), "https://files.test/f/abc", "video")
+        self.assertFalse(result.success)
+        self.assertNotEqual(result.state, ResolutionState.DOWNLOADABLE)
+        self.assertTrue(any("--simulate" in args for args in calls))
+        gallery = [d for d in result.diagnostics if d.method == "gallery-dl"]
+        self.assertTrue(gallery)
+        self.assertIn("404 Not Found", gallery[0].detail)
+
+    def test_gallery_resolve_json_with_records_skips_simulation(self):
+        calls = []
+        direct = "https://cdn.gallery.test/file.mp4"
+
+        def capture(args):
+            calls.append(args)
+            if args[0] == "yt-dlp":
+                return 1, "Unsupported URL"
+            if args[0] == "gallery-dl" and "--resolve-json" in args:
+                return 0, json.dumps([[3, direct, {"filename": "file", "extension": "mp4"}]])
+            return 1, "Unsupported URL"
+
+        resolver = SourceResolver(
+            run_capture=capture,
+            which_executable=lambda name: name,
+            fetch_callback=self._html,
+        )
+        resolver.resolve(default_profiles(), "https://gallery.test/post/1", "video")
+        self.assertTrue(any("--resolve-json" in args for args in calls))
+        self.assertFalse(any("--simulate" in args for args in calls))
 
     def test_gallery_simulation_failure_remains_unavailable(self):
         calls = []

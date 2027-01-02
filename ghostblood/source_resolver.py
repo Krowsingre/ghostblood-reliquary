@@ -1049,6 +1049,13 @@ MAX_SELECTABLE_CANDIDATES = MAX_DYNAMIC_TARGETS
 # Time kept back for the parent page's browser observation and the files it
 # finds, so slow engines on iframes can't use all of the deadline first.
 PARENT_OBSERVATION_RESERVE_S = DYNAMIC_DISCOVERY_TIMEOUT_MS / 1000.0 + 6.0
+# The parent page's own browser look may run this long when the deadline has
+# room, so a player a script starts well after the page loads is still seen.
+# Time is always left for checking what it finds; embedded players keep the
+# shorter DYNAMIC_DISCOVERY_TIMEOUT_MS. The look ends early once the page is
+# done (see dynamic_media), so a settled page costs no more than before.
+PARENT_OBSERVATION_CEILING_MS = 30_000
+OBSERVATION_VALIDATION_ALLOWANCE_S = 6.0
 CANCEL_POLL_S = 0.2
 
 _ORIGIN_FRAME = 0
@@ -1064,6 +1071,52 @@ _RESTRICTED_STATES = frozenset(
         ResolutionState.SESSION_EXPIRED,
     }
 )
+
+
+def _observation_timeout_ms(remaining_s: float, *, parent: bool) -> int:
+    """How long one hidden-browser look may run, in milliseconds.
+
+    The parent page may use up to ``PARENT_OBSERVATION_CEILING_MS`` while
+    ``OBSERVATION_VALIDATION_ALLOWANCE_S`` of the deadline is left for
+    checking its finds; when there isn't room for that, or for an embedded
+    player, the look keeps the usual ``DYNAMIC_DISCOVERY_TIMEOUT_MS`` limit.
+    """
+    usual = min(DYNAMIC_DISCOVERY_TIMEOUT_MS, remaining_s * 1000 - 500)
+    if parent:
+        extended = min(
+            PARENT_OBSERVATION_CEILING_MS,
+            (remaining_s - OBSERVATION_VALIDATION_ALLOWANCE_S) * 1000,
+        )
+        usual = max(usual, extended)
+    return int(max(1_000, usual))
+
+
+def _keep_observation(value: Any) -> tuple:
+    """A callback's candidates as a tuple, keeping why the look ended when the
+    callback said (``dynamic_media.DiscoveryObservation``)."""
+    if isinstance(value, tuple) and hasattr(value, "reason"):
+        return value
+    return tuple(value or ())
+
+
+def _empty_observation_diagnostic(reason: str, detail: str = "") -> "ResolverDiagnostic":
+    """Say why a hidden-browser look found nothing, so a page still loading,
+    a page that failed to load and a page with no media read differently."""
+    if reason == "time-limit":
+        text = "runtime observation reached its time limit before the page requested any media"
+    elif reason == "load-failed":
+        text = "the page failed to load in the hidden browser" + (f": {detail}" if detail else "")
+    elif reason == "no-browser":
+        text = "no supported browser was available for runtime observation"
+    elif reason == "browser-error":
+        text = "the hidden browser stopped during runtime observation" + (f": {detail}" if detail else "")
+    else:
+        return ResolverDiagnostic(
+            "dynamic-media",
+            ResolutionState.UNSUPPORTED,
+            "runtime observation found no downloadable media request",
+        )
+    return ResolverDiagnostic("dynamic-media", ResolutionState.SOURCE_FAILED, text[:220])
 
 
 class _DiscoveryCancelled(Exception):
@@ -1890,12 +1943,18 @@ class SourceResolver:
         # prerequisite for handler-backed execution.
         records = _gallery_metadata_records(output) if code == 0 else []
         handler_backed = not records
-        if handler_backed and code != 0:
+        if handler_backed:
             # Restore the original handler-authority rule: if gallery-dl can
             # successfully simulate the source, Ghostblood may stage the
             # original URL through gallery-dl even when preflight cannot
             # enumerate a direct media URL. Final staging reconciliation and
             # ffprobe verification remain the safety boundary.
+            #
+            # The check also runs when --resolve-json exited 0 with no files:
+            # an extractor that catches its own error (gallery-dl's Bunkr file
+            # extractor does) still exits 0 in data mode, while --simulate and
+            # the real download exit non-zero with the same error. Without this
+            # the source was offered as ready and failed only at download.
             fallback_code, fallback_output, fallback_stderr = self._capture(
                 [
                     executable,
@@ -2368,9 +2427,7 @@ class SourceResolver:
         self._status_callback("Delving beyond the veil")
         self._budget_parent_phase = parent
         try:
-            timeout_ms = int(
-                max(1_000, min(DYNAMIC_DISCOVERY_TIMEOUT_MS, budget.remaining(parent=parent) * 1000 - 500))
-            )
+            timeout_ms = _observation_timeout_ms(budget.remaining(parent=parent), parent=parent)
             try:
                 candidates = self._call_interruptibly(
                     lambda: self._call_discover(callback, page_url, headers, timeout_ms),
@@ -2390,14 +2447,14 @@ class SourceResolver:
                 return
 
             self._check_discovery_cancel()
+            ended = str(getattr(candidates, "reason", "") or "")
+            ended_detail = str(getattr(candidates, "detail", "") or "").strip()
+            if ended == "time-limit":
+                # Cut short: what was found is kept, and the picker says some
+                # players could not be checked.
+                budget.incomplete = True
             if not candidates:
-                collection.note(
-                    ResolverDiagnostic(
-                        "dynamic-media",
-                        ResolutionState.UNSUPPORTED,
-                        "runtime observation found no downloadable media request",
-                    )
-                )
+                collection.note(_empty_observation_diagnostic(ended, ended_detail))
                 return
 
             seen: set[str] = set()
@@ -2520,8 +2577,8 @@ class SourceResolver:
         timeout_ms: int,
     ) -> tuple[DynamicMediaCandidate, ...]:
         if _accepts_keyword(callback, "cancel_check"):
-            return tuple(callback(page_url, headers, timeout_ms, cancel_check=self._cancel_check))  # type: ignore[call-arg]
-        return tuple(callback(page_url, headers, timeout_ms))
+            return _keep_observation(callback(page_url, headers, timeout_ms, cancel_check=self._cancel_check))  # type: ignore[call-arg]
+        return _keep_observation(callback(page_url, headers, timeout_ms))
 
     def _call_interruptibly(self, work: Callable[[], Any], timeout: float) -> Any:
         """Run blocking work that Cancel must be able to abandon within a second."""

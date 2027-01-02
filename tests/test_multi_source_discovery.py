@@ -1000,5 +1000,229 @@ class HiddenBrowserFollowsPlayersTests(unittest.TestCase):
         self.assertTrue({"player1", "player2", "same"} <= players, players)
 
 
+# ----- late players (issue 15) ------------------------------------------------
+
+
+class ObservationTimeTests(unittest.TestCase):
+    def test_parent_page_may_look_longer_but_keeps_time_to_check_finds(self) -> None:
+        from ghostblood.source_resolver import (
+            DYNAMIC_DISCOVERY_TIMEOUT_MS,
+            OBSERVATION_VALIDATION_ALLOWANCE_S,
+            PARENT_OBSERVATION_CEILING_MS,
+            _observation_timeout_ms,
+        )
+
+        self.assertEqual(_observation_timeout_ms(45.0, parent=True), PARENT_OBSERVATION_CEILING_MS)
+        # Less room: the look ends the allowance before the deadline.
+        self.assertEqual(
+            _observation_timeout_ms(25.0, parent=True),
+            int((25.0 - OBSERVATION_VALIDATION_ALLOWANCE_S) * 1000),
+        )
+        # No room for an extension: the usual limit, never less.
+        self.assertEqual(_observation_timeout_ms(14.0, parent=True), DYNAMIC_DISCOVERY_TIMEOUT_MS)
+        # Embedded players keep the short limit.
+        self.assertEqual(_observation_timeout_ms(45.0, parent=False), DYNAMIC_DISCOVERY_TIMEOUT_MS)
+        self.assertEqual(_observation_timeout_ms(0.2, parent=False), 1_000)
+
+    def test_the_parent_page_gets_the_longer_look(self) -> None:
+        from ghostblood.source_resolver import DYNAMIC_DISCOVERY_TIMEOUT_MS
+
+        web = FakeWeb({PAGE: html(PAGE, "<html>player</html>")})
+        asked: list[int] = []
+
+        def discover(url, _headers, timeout_ms):
+            asked.append(timeout_ms)
+            return ()
+
+        resolver(web, FakeEngines(), dynamic_discover_callback=discover).resolve(default_profiles(), PAGE, "video")
+        self.assertTrue(asked)
+        self.assertGreater(asked[0], DYNAMIC_DISCOVERY_TIMEOUT_MS)
+
+    def test_reasons_an_empty_look_ended_read_differently(self) -> None:
+        from ghostblood.source_resolver import _empty_observation_diagnostic
+
+        texts = {
+            reason: _empty_observation_diagnostic(reason, "net::ERR_CONNECTION_REFUSED").detail
+            for reason in ("settled", "time-limit", "load-failed", "no-browser", "browser-error")
+        }
+        self.assertEqual(len(set(texts.values())), 5, texts)
+        self.assertIn("no downloadable media", texts["settled"])
+        self.assertIn("time limit", texts["time-limit"])
+        self.assertIn("ERR_CONNECTION_REFUSED", texts["load-failed"])
+
+    def test_a_look_cut_short_keeps_its_finds_and_says_the_search_was_incomplete(self) -> None:
+        from ghostblood.dynamic_media import DiscoveryObservation
+
+        clip = "https://cdn.test/movie.mp4"
+        web = FakeWeb({PAGE: html(PAGE, "<html>player</html>"), clip: media(clip)})
+
+        def discover(_url, _headers, _timeout_ms):
+            return DiscoveryObservation(
+                (DynamicMediaCandidate(clip, referer=PAGE, source="network:Media"),), "time-limit"
+            )
+
+        result = resolver(web, FakeEngines(), dynamic_discover_callback=discover).resolve(default_profiles(), PAGE, "video")
+        self.assertTrue(result.success, result.error)
+        self.assertEqual(result.resolved_url, clip)
+        self.assertTrue(result.discovery_incomplete)
+
+    def test_a_page_that_failed_to_load_is_not_reported_as_having_no_media(self) -> None:
+        from ghostblood.dynamic_media import DiscoveryObservation
+
+        web = FakeWeb({PAGE: html(PAGE, "<html>player</html>")})
+
+        def discover(_url, _headers, _timeout_ms):
+            return DiscoveryObservation((), "load-failed", "net::ERR_CONNECTION_RESET")
+
+        result = resolver(web, FakeEngines(), dynamic_discover_callback=discover).resolve(default_profiles(), PAGE, "video")
+        self.assertFalse(result.success)
+        details = " ".join(d.detail for d in result.diagnostics if d.method == "dynamic-media")
+        self.assertIn("failed to load", details)
+        self.assertNotIn("no downloadable media", details)
+
+
+class _LatePlayerHandler:
+    """Pages whose players a script builds after the page has loaded."""
+
+    @classmethod
+    def make(cls):
+        from http.server import BaseHTTPRequestHandler
+
+        pages = {
+            # Metadata is fetched, then the player appears 6 s after load.
+            "/late": (
+                "<html><head><title>Late</title></head><body><div id='p'></div><script>"
+                "let n=0;const t=setInterval(()=>{fetch('/meta?'+(n++));},1000);"
+                "setTimeout(()=>{clearInterval(t);const v=document.createElement('video');"
+                "v.muted=true;v.src='/late/master.m3u8';document.getElementById('p').appendChild(v);},6000);"
+                "</script></body></html>"
+            ),
+            # An advertisement plays at once; the main player is built later and
+            # only then given its source.
+            "/ad-then-player": (
+                "<html><body><video src='/ads/ad.mp4' autoplay muted></video><div id='p'></div><script>"
+                "setTimeout(()=>{const v=document.createElement('video');v.muted=true;"
+                "document.getElementById('p').appendChild(v);"
+                "setTimeout(()=>{v.src='/main/movie.mp4';},1500);},3000);"
+                "</script></body></html>"
+            ),
+            # No media at all, but never-ending background traffic.
+            "/busy": (
+                "<html><body><script>setInterval(()=>{fetch('/beacon?'+Date.now());},300);</script>"
+                "</body></html>"
+            ),
+            "/fast": "<html><body><video src='/fast/clip.mp4' muted></video></body></html>",
+            # The advert's element is replaced by the main video's element.
+            "/swap": (
+                "<html><body><div id='p'><video src='/ads/spot.mp4' muted></video></div><script>"
+                "setTimeout(()=>{const p=document.getElementById('p');p.innerHTML='';"
+                "const v=document.createElement('video');v.muted=true;v.src='/main/feature.mp4';"
+                "p.appendChild(v);},3000);</script></body></html>"
+            ),
+        }
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                from urllib.parse import urlparse
+
+                path = urlparse(self.path).path
+                body = pages.get(path)
+                if body is None:
+                    # Metadata, beacons and media: small answers, media never plays.
+                    self.send_response(200 if path in {"/meta", "/beacon"} else 404)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(body.encode())
+
+        return Handler
+
+
+class LatePlayerBrowserTests(unittest.TestCase):
+    """Real hidden-browser looks at local pages (no live site)."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import os
+        from http.server import ThreadingHTTPServer
+
+        from ghostblood.hidden_browser import find_browser
+
+        if not find_browser():
+            raise unittest.SkipTest("no Chromium-based browser")
+        os.environ.setdefault("GHOSTBLOOD_BROWSER_NO_SANDBOX", "1")
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), _LatePlayerHandler.make())
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def look(self, path: str, timeout_ms: int):
+        from ghostblood.dynamic_media import discover_dynamic_media
+
+        started = time.monotonic()
+        found = discover_dynamic_media(f"http://127.0.0.1:{self.server.server_port}{path}", {}, timeout_ms)
+        return found, time.monotonic() - started
+
+    def test_a_player_built_after_the_page_loaded_is_found(self) -> None:
+        found, _elapsed = self.look("/late", 30_000)
+        self.assertIn("master.m3u8", {item.url.rsplit("/", 1)[-1] for item in found})
+        self.assertEqual(found.reason, "settled")
+
+    def test_an_early_advertisement_does_not_end_the_look_before_the_main_player(self) -> None:
+        found, _elapsed = self.look("/ad-then-player", 30_000)
+        names = [item.url.rsplit("/", 1)[-1] for item in found if item.source != "frame"]
+        self.assertIn("ad.mp4", names)
+        self.assertIn("movie.mp4", names)
+        self.assertEqual(len(names), len(set(names)), names)
+
+    def test_a_replaced_player_element_is_never_grouped_with_the_one_before_it(self) -> None:
+        found, _elapsed = self.look("/swap", 30_000)
+        keys = {
+            item.url.rsplit("/", 1)[-1]: item.group_key
+            for item in found
+            if item.source != "frame"
+        }
+        self.assertIn("spot.mp4", keys)
+        self.assertIn("feature.mp4", keys)
+        self.assertNotEqual(keys["spot.mp4"], keys["feature.mp4"])
+
+    def test_background_traffic_cannot_keep_a_page_without_media_open(self) -> None:
+        found, elapsed = self.look("/busy", 6_000)
+        # Its beacons may be offered (the probe rejects them later); what matters
+        # is that the look stops at its limit and says it was cut short.
+        self.assertFalse(any(item.url.endswith((".mp4", ".m3u8")) for item in found))
+        self.assertEqual(found.reason, "time-limit")
+        self.assertLess(elapsed, 6.0 + 8.0)  # the limit, plus browser start and close
+
+    def test_a_settled_page_finishes_well_before_its_limit(self) -> None:
+        found, elapsed = self.look("/fast", 30_000)
+        self.assertIn("clip.mp4", {item.url.rsplit("/", 1)[-1] for item in found})
+        self.assertEqual(found.reason, "settled")
+        self.assertLess(elapsed, 20.0)
+
+    def test_a_page_that_cannot_load_says_so(self) -> None:
+        import socket
+
+        from ghostblood.dynamic_media import discover_dynamic_media
+
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            closed_port = probe.getsockname()[1]
+        found = discover_dynamic_media(f"http://127.0.0.1:{closed_port}/", {}, 10_000)
+        self.assertEqual(tuple(found), ())
+        self.assertEqual(found.reason, "load-failed")
+        self.assertTrue(found.detail)
+
+
 if __name__ == "__main__":
     unittest.main()
