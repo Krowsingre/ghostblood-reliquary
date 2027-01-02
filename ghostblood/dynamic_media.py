@@ -235,8 +235,19 @@ _COLLECT_SCRIPT = r"""
   const walk = (doc, tag, depth) => {
     let here = location.href;
     try { here = doc.location.href || here; } catch (_) {}
-    let mediaIndex = 0;
+    // Each media element keeps the number it was first given, across the
+    // repeated looks: a player that replaces another element (an advert
+    // swapped for the main video) gets a new number, so the two are never
+    // taken for renditions of one file.
+    let view = null;
+    try { view = doc.defaultView; } catch (_) {}
+    const counter = view || {};
     for (const node of doc.querySelectorAll('video,audio')) {
+      if (node.__ghostbloodMediaId === undefined) {
+        counter.__ghostbloodMediaSeq = (counter.__ghostbloodMediaSeq || 0) + 1;
+        node.__ghostbloodMediaId = counter.__ghostbloodMediaSeq - 1;
+      }
+      const mediaIndex = node.__ghostbloodMediaId;
       const hints = {
         title: node.getAttribute('title') || pageTitle,
         thumbnail: node.poster || pageThumb,
@@ -250,7 +261,6 @@ _COLLECT_SCRIPT = r"""
       for (const child of node.querySelectorAll('source')) {
         push(child.src, here, 'dom-source', hints);
       }
-      mediaIndex += 1;
     }
     try {
       for (const entry of doc.defaultView.performance.getEntriesByType('resource')) {

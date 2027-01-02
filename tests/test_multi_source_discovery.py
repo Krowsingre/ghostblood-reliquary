@@ -1112,6 +1112,13 @@ class _LatePlayerHandler:
                 "</body></html>"
             ),
             "/fast": "<html><body><video src='/fast/clip.mp4' muted></video></body></html>",
+            # The advert's element is replaced by the main video's element.
+            "/swap": (
+                "<html><body><div id='p'><video src='/ads/spot.mp4' muted></video></div><script>"
+                "setTimeout(()=>{const p=document.getElementById('p');p.innerHTML='';"
+                "const v=document.createElement('video');v.muted=true;v.src='/main/feature.mp4';"
+                "p.appendChild(v);},3000);</script></body></html>"
+            ),
         }
 
         class Handler(BaseHTTPRequestHandler):
@@ -1177,6 +1184,17 @@ class LatePlayerBrowserTests(unittest.TestCase):
         self.assertIn("ad.mp4", names)
         self.assertIn("movie.mp4", names)
         self.assertEqual(len(names), len(set(names)), names)
+
+    def test_a_replaced_player_element_is_never_grouped_with_the_one_before_it(self) -> None:
+        found, _elapsed = self.look("/swap", 30_000)
+        keys = {
+            item.url.rsplit("/", 1)[-1]: item.group_key
+            for item in found
+            if item.source != "frame"
+        }
+        self.assertIn("spot.mp4", keys)
+        self.assertIn("feature.mp4", keys)
+        self.assertNotEqual(keys["spot.mp4"], keys["feature.mp4"])
 
     def test_background_traffic_cannot_keep_a_page_without_media_open(self) -> None:
         found, elapsed = self.look("/busy", 6_000)
