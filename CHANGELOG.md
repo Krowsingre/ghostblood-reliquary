@@ -1,3 +1,9 @@
+## Unreleased - Late players and failed gallery-dl sources
+
+- A page whose player a script builds after the page has loaded is now watched until the player appears, not for a fixed 2.5 seconds. The hidden browser looks again every second, starts new players as they appear, and stops once nothing new has turned up for a few seconds. The page's own look may take up to 30 seconds when the 45-second search has room, and always leaves time to check what it found. An early advertisement no longer ends the look before the main player.
+- When a page can't be searched fully, the failure says why: the page failed to load, the time limit was reached before the page asked for any media, or no browser was available, instead of always "no downloadable media request".
+- A link gallery-dl recognises but can't get (for example a Bunkr file whose signed link the site refused) now fails when the link is checked, with gallery-dl's own error, instead of showing "1 item(s) ready" and failing only at download. Ghostblood then still looks at the page itself.
+
 ## v1.2.14 Alpha - Pages with several media files
 
 - A link to a page with several videos (players in frames, video tags, links in scripts, files a player loads, advertisements) now offers every one of them in the picker. Before, Ghostblood stopped at the first file it could play, which was often an advertisement, and never reached the real players. Nothing is filtered out; embedded players are shown first.

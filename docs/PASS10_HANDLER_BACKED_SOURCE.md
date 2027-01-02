@@ -9,3 +9,5 @@ Handler-backed items do not receive a direct-media item key. Refresh and redownl
 Pre-setup source and planning failures use the existing Home radio-status display. `Target not found.` remains visible until the user presses `Okay`; the URL and media selection remain intact, and the same function bar then returns to the normal Audio/Video plus Download state.
 
 Native Windows validation is still required for the rendered radio-message hold state and a real handler-backed remote source.
+
+Update (Jan 2027, Bunkr): the `--simulate` check also runs when `--resolve-json` exits 0 with no file records. gallery-dl's Bunkr file extractor catches its own error and still exits 0 in data mode, while `--simulate` and the real download exit 4 with that error. See `docs/plans/2026-12-29-bunkr-download-failure-plan.md`.

@@ -16,6 +16,24 @@ from .source_resolver import DynamicMediaCandidate
 
 DEFAULT_DISCOVERY_TIMEOUT_MS = 12_000
 SETTLE_DELAY_MS = 2_500
+# After the first settle, the page is looked at again this often until it is
+# done or the time limit. A page is done when nothing new has turned up for
+# QUIET_AFTER_MEDIA_S once media was seen, or, before any media, when the page
+# has been idle (no script, data or media requests, no new players) for
+# IDLE_BEFORE_MEDIA_S. Neither ever passes the absolute time limit.
+OBSERVE_INTERVAL_S = 1.0
+QUIET_AFTER_MEDIA_S = 4.0
+IDLE_BEFORE_MEDIA_S = 4.0
+# Request types that mean a player is still being built.
+_ACTIVITY_TYPES = {"Document", "Script", "XHR", "Fetch", "Media", "Manifest"}
+
+# Why an observation ended; see ``DiscoveryObservation.reason``.
+REASON_SETTLED = "settled"
+REASON_TIME_LIMIT = "time-limit"
+REASON_LOAD_FAILED = "load-failed"
+REASON_NO_BROWSER = "no-browser"
+REASON_CANCELLED = "cancelled"
+REASON_BROWSER_ERROR = "browser-error"
 MAX_RETURNED_CANDIDATES = 24
 
 _MEDIA_EXTENSIONS = {
@@ -88,6 +106,28 @@ class _ObservedCandidate:
 
 
 
+class DiscoveryObservation(tuple):
+    """The candidates of one observation, plus why it ended.
+
+    A plain tuple to every caller that only wants the candidates; ``reason``
+    is one of the ``REASON_*`` values and ``detail`` a short explanation
+    (for example the browser's own load error).
+    """
+
+    reason: str
+    detail: str
+
+    def __new__(cls, items=(), reason: str = REASON_SETTLED, detail: str = ""):
+        value = super().__new__(cls, tuple(items))
+        value.reason = reason
+        value.detail = detail
+        return value
+
+    @property
+    def incomplete(self) -> bool:
+        return self.reason == REASON_TIME_LIMIT
+
+
 _BLOCKED_HEADERS = {"host", "content-length", "connection", "accept-encoding"}
 
 
@@ -123,6 +163,11 @@ _PRIME_SCRIPT = r"""
   // process; other sites' frames are primed through their own session).
   const walk = (doc, depth) => {
     for (const node of doc.querySelectorAll('video,audio')) {
+      // Once per element and source: a player created or given a new source
+      // later is started when it appears, one already tried is left alone.
+      const key = (node.currentSrc || node.src || '') + '#' + node.querySelectorAll('source').length;
+      if (node.__ghostbloodPrimed === key) continue;
+      node.__ghostbloodPrimed = key;
       try {
         node.muted = true;
         const promise = node.play();
@@ -138,6 +183,25 @@ _PRIME_SCRIPT = r"""
   };
   walk(document, 0);
   return true;
+})()
+"""
+
+# How many players the page has now (media elements and frames, nested
+# same-site frames included), so a player added later extends the look.
+_STATE_SCRIPT = r"""
+(() => {
+  let players = 0;
+  const walk = (doc, depth) => {
+    players += doc.querySelectorAll('video,audio,iframe,frame').length;
+    if (depth >= 3) return;
+    for (const frame of doc.querySelectorAll('iframe,frame')) {
+      let child = null;
+      try { child = frame.contentDocument; } catch (_) {}
+      if (child) walk(child, depth + 1);
+    }
+  };
+  walk(document, 0);
+  return [players];
 })()
 """
 
@@ -235,7 +299,7 @@ def discover_dynamic_media(
     timeout_ms: int = DEFAULT_DISCOVERY_TIMEOUT_MS,
     *,
     cancel_check: Callable[[], bool] | None = None,
-) -> tuple[DynamicMediaCandidate, ...]:
+) -> "DiscoveryObservation":
     """Observe ``url`` in a hidden browser and report the media it loads.
 
     Embedded players are followed too: players from another site are attached
@@ -244,6 +308,14 @@ def discover_dynamic_media(
     Every player address seen is returned as well, with source ``"frame"``, so
     the engines can try it. ``cancel_check`` is polled at least every half
     second; on Cancel the browser is closed and nothing is returned.
+
+    The page is watched until it is done, not for one fixed pause: players a
+    script builds after the page has loaded are started and collected when
+    they appear (see ``OBSERVE_INTERVAL_S`` and the quiet and idle periods),
+    and ``timeout_ms`` is the absolute limit. The result is a
+    ``DiscoveryObservation``: its ``reason`` says whether the page settled,
+    the time limit cut the look short (candidates so far are kept), the page
+    failed to load, or no browser could be used.
     """
     from .hidden_browser import BrowserUnavailable, CDPError, HiddenBrowser, find_browser
 
@@ -253,12 +325,20 @@ def discover_dynamic_media(
         if cancelled():
             raise _Cancelled()
 
-    if not find_browser() or cancelled():
-        return ()
+    if cancelled():
+        return DiscoveryObservation((), REASON_CANCELLED)
+    if not find_browser():
+        return DiscoveryObservation((), REASON_NO_BROWSER, "no supported browser is installed")
     deadline = time.monotonic() + max(1_000, int(timeout_ms)) / 1000.0
     observed: dict[str, _ObservedCandidate] = {}
     frames: dict[str, _ObservedCandidate] = {}
     order = 0
+    # When something new last turned up, and when the page last did work that
+    # means a player may still be coming.
+    last_new = [0.0]
+    last_activity = [0.0]
+    reason = REASON_SETTLED
+    detail = ""
 
     def observe(item_url: str, referer: str, resource_type: str, source: str, **hints: Any) -> None:
         nonlocal order
@@ -267,6 +347,7 @@ def discover_dynamic_media(
             # in: a page can be served from an address ending in .mp4. One that
             # looks like a file is also offered as a file.
             if item_url not in frames and _is_page_url(item_url):
+                last_new[0] = time.monotonic()
                 order += 1
                 frames[item_url] = _ObservedCandidate(
                     url=item_url,
@@ -295,6 +376,8 @@ def discover_dynamic_media(
             group_key=str(hints.get("group_key") or "").strip(),
         )
         prior = observed.get(item_url)
+        if prior is None:
+            last_new[0] = time.monotonic()
         if prior is None or candidate.score > prior.score:
             if prior is not None:
                 candidate.group_key = candidate.group_key or prior.group_key
@@ -352,6 +435,8 @@ def discover_dynamic_media(
                         continue
                     if method != "Network.requestWillBeSent":
                         continue
+                    if str(params.get("type") or "") in _ACTIVITY_TYPES:
+                        last_activity[0] = time.monotonic()
                     request = params.get("request", {})
                     observe(
                         str(request.get("url") or ""),
@@ -396,7 +481,10 @@ def discover_dynamic_media(
             if extra:
                 browser.call("Network.setExtraHTTPHeaders", {"headers": extra})
             check()
-            browser.call("Page.navigate", {"url": url})
+            navigation = browser.call("Page.navigate", {"url": url}) or {}
+            load_error = str(navigation.get("errorText") or "").strip()
+            if load_error:
+                return DiscoveryObservation((), REASON_LOAD_FAILED, load_error)
             load_deadline = time.monotonic() + min(remaining(), 12.0)
             # Let the navigation commit before asking for readyState, so the
             # blank start page can't answer "complete".
@@ -411,41 +499,83 @@ def discover_dynamic_media(
                 absorb(browser.drain_events(0.3))
             check()
             absorb(browser.drain_events())
+            loaded_at = time.monotonic()
+            last_activity[0] = max(last_activity[0], loaded_at)
+
+            def collect() -> None:
+                for item in run_everywhere(_collect_script, 8.0):
+                    if isinstance(item, dict):
+                        observe(
+                            str(item.get("url") or ""),
+                            str(item.get("referer") or url),
+                            "",
+                            str(item.get("source") or "dom"),
+                            title=item.get("title"),
+                            thumbnail=item.get("thumbnail"),
+                            duration_seconds=item.get("duration_seconds"),
+                            width=item.get("width"),
+                            height=item.get("height"),
+                            group_key=item.get("group_key"),
+                        )
+
+            def player_count() -> int:
+                total = 0
+                for value in run_everywhere(lambda _tag: _STATE_SCRIPT, 3.0):
+                    if isinstance(value, (int, float)):
+                        total += int(value)
+                return total
+
             run_everywhere(lambda _tag: _PRIME_SCRIPT, 5.0)
-            settle_until = time.monotonic() + min(SETTLE_DELAY_MS / 1000.0, remaining())
-            while time.monotonic() < settle_until:
+            players_seen = player_count()
+            settle_until = loaded_at + SETTLE_DELAY_MS / 1000.0
+            while True:
+                # Wait for the next look, keeping the network events coming.
+                look_at = min(deadline, time.monotonic() + OBSERVE_INTERVAL_S)
+                while time.monotonic() < look_at:
+                    check()
+                    absorb(browser.drain_events(min(0.5, max(0.01, look_at - time.monotonic()))))
                 check()
-                absorb(browser.drain_events(min(0.5, max(0.01, settle_until - time.monotonic()))))
-            check()
-            absorb(browser.drain_events())
-            values = run_everywhere(_collect_script, 8.0)
-            absorb(browser.drain_events())
-            for item in values:
-                if isinstance(item, dict):
-                    observe(
-                        str(item.get("url") or ""),
-                        str(item.get("referer") or url),
-                        "",
-                        str(item.get("source") or "dom"),
-                        title=item.get("title"),
-                        thumbnail=item.get("thumbnail"),
-                        duration_seconds=item.get("duration_seconds"),
-                        width=item.get("width"),
-                        height=item.get("height"),
-                        group_key=item.get("group_key"),
-                    )
-    except (BrowserUnavailable, CDPError, OSError, _Cancelled):
-        return ()
+                absorb(browser.drain_events())
+                collect()
+                absorb(browser.drain_events())
+                now = time.monotonic()
+                if now >= deadline - 0.05:
+                    reason = REASON_TIME_LIMIT
+                    break
+                # New players (or a player given a new source) are started now
+                # and count as new, so an early advertisement can't end the look.
+                count = player_count()
+                if count > players_seen:
+                    last_new[0] = now
+                players_seen = max(players_seen, count)
+                run_everywhere(lambda _tag: _PRIME_SCRIPT, 5.0)
+                if now < settle_until:
+                    continue
+                if observed:
+                    if now - last_new[0] >= QUIET_AFTER_MEDIA_S:
+                        break
+                elif now - max(last_new[0], last_activity[0]) >= IDLE_BEFORE_MEDIA_S:
+                    break
+    except _Cancelled:
+        return DiscoveryObservation((), REASON_CANCELLED)
+    except (BrowserUnavailable, CDPError, OSError) as exc:
+        if not observed and not frames:
+            reason = REASON_NO_BROWSER if isinstance(exc, BrowserUnavailable) else REASON_BROWSER_ERROR
+            return DiscoveryObservation((), reason, str(exc)[:180])
+        # The browser went away mid-look: what it had already seen still counts.
+        reason, detail = REASON_BROWSER_ERROR, str(exc)[:180]
 
     ordered = sorted(observed.values(), key=lambda item: (-item.score, item.order))
     players = sorted(frames.values(), key=lambda item: item.order)
-    return tuple(
-        DynamicMediaCandidate(
+    return DiscoveryObservation(
+        (DynamicMediaCandidate(
             url=item.url, referer=item.referer, source=item.source, score=item.score,
             title=item.title, thumbnail=item.thumbnail, duration_seconds=item.duration_seconds,
             width=item.width, height=item.height, group_key=item.group_key,
         )
-        for item in [*ordered[:MAX_RETURNED_CANDIDATES], *players[:MAX_RETURNED_FRAMES]]
+        for item in [*ordered[:MAX_RETURNED_CANDIDATES], *players[:MAX_RETURNED_FRAMES]]),
+        reason,
+        detail,
     )
 
 
